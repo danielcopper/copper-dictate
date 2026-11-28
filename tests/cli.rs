@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 /// A directory standing in for `HOME`, `XDG_CONFIG_HOME` and `XDG_RUNTIME_DIR`, removed on drop.
 struct Sandbox(PathBuf);
@@ -21,6 +22,17 @@ impl Sandbox {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
+    }
+
+    /// Writes a configuration the daemon starts with, its final server unreachable.
+    fn write_config(&self) {
+        let config = self.path().join("config/copper-dictate/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            "[final]\nendpoint = \"http://127.0.0.1:9/v1/audio/transcriptions\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -84,6 +96,62 @@ fn cancel_without_a_running_daemon_fails_and_says_so() {
 }
 
 #[test]
+fn install_desktop_names_this_binary_and_enables_the_unit_with_systemctl() {
+    let sandbox = Sandbox::new("install-desktop");
+    let bin = sandbox.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let calls = sandbox.path().join("systemctl-calls");
+    let systemctl = bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = sandbox
+        .command(&["install-desktop"])
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let binary = env!("CARGO_BIN_EXE_copper-dictate");
+    let entry = fs::read_to_string(
+        sandbox
+            .path()
+            .join(".local/share/applications/copper-dictate.desktop"),
+    )
+    .unwrap();
+    assert!(
+        entry.contains(&format!("\nExec={binary} toggle\n")),
+        "{entry}"
+    );
+    assert!(
+        entry.contains(&format!("\nExec={binary} cancel\n")),
+        "{entry}"
+    );
+    let unit = fs::read_to_string(
+        sandbox
+            .path()
+            .join("config/systemd/user/copper-dictate.service"),
+    )
+    .unwrap();
+    assert!(
+        unit.contains(&format!("\nExecStart={binary} daemon\n")),
+        "{unit}"
+    );
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        "--user enable copper-dictate.service\n"
+    );
+}
+
+#[test]
 fn toggle_without_a_runtime_directory_fails_and_says_why() {
     let sandbox = Sandbox::new("no-runtime");
 
@@ -132,7 +200,16 @@ fn the_daemon_does_not_start_with_a_missing_field_and_names_it() {
 }
 
 /// The daemon's stderr up to the line that says where it listens, after which it is stopped.
-fn lines_until_listening(mut daemon: Command) -> Vec<String> {
+fn lines_until_listening(daemon: Command) -> Vec<String> {
+    let (mut daemon, lines) = start_daemon(daemon);
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    lines
+}
+
+/// Starts the daemon and waits until it says where it listens: the daemon, and its stderr
+/// up to that line.
+fn start_daemon(mut daemon: Command) -> (Child, Vec<String>) {
     let mut daemon = daemon.stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = BufReader::new(daemon.stderr.take().unwrap());
     let mut lines = Vec::new();
@@ -147,21 +224,31 @@ fn lines_until_listening(mut daemon: Command) -> Vec<String> {
             break;
         }
     }
+    (daemon, lines)
+}
+
+#[test]
+fn cancel_with_no_dictation_fails_and_says_there_is_nothing_to_cancel() {
+    let sandbox = Sandbox::new("cancel-nothing");
+    sandbox.write_config();
+    let (mut daemon, _) = start_daemon(sandbox.command(&["daemon"]));
+
+    let output = sandbox.run(&["cancel"]);
+
     daemon.kill().unwrap();
     daemon.wait().unwrap();
-    lines
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "copper-dictate: there is no dictation to cancel\n"
+    );
 }
 
 #[test]
 fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_insert() {
     let sandbox = Sandbox::new("no-wayland");
-    let config = sandbox.path().join("config/copper-dictate/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(
-        &config,
-        "[final]\nendpoint = \"http://127.0.0.1:9/v1/audio/transcriptions\"\nmodel = \"m\"\n",
-    )
-    .unwrap();
+    sandbox.write_config();
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     let expected = [
         "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only toggle's output\n".to_owned(),

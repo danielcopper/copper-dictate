@@ -1,19 +1,25 @@
+pub(crate) mod autostart;
 mod contents;
 mod data_control;
 mod kde;
 mod keyboard;
 mod remote_desktop;
+mod shortcuts;
 
 use std::fmt::Display;
-use std::io;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustix::event::{PollFd, Timespec, poll};
+use thiserror::Error;
 
 use crate::config::InsertionConfig;
 use crate::log;
-use crate::session::Insertion;
-use crate::xdg::Env;
+use crate::platform::autostart::ServiceManager;
+use crate::session::{BoxError, Insertion};
+use crate::xdg::{self, Env};
 
 /// Where the desktop offers no way to insert: the final text reaches only `toggle`'s output.
 pub(crate) struct NoInsertion;
@@ -45,6 +51,103 @@ fn cannot_insert(reason: impl Display) {
     ));
 }
 
+#[derive(Debug, Error)]
+enum InstallError {
+    #[error("the binary's path {0} is not absolute")]
+    RelativeBinary(PathBuf),
+    #[error(
+        "the binary's path {0} is not UTF-8 without control characters, which a desktop entry needs"
+    )]
+    UnwritableBinary(PathBuf),
+    #[error(
+        "neither XDG_DATA_HOME nor HOME is set to an absolute path, so the desktop entry has no place"
+    )]
+    NoDataHome,
+    #[error(
+        "neither XDG_CONFIG_HOME nor HOME is set to an absolute path, so the unit has no place"
+    )]
+    NoConfigHome,
+    #[error("cannot write {path}: {source}")]
+    Write { path: PathBuf, source: io::Error },
+    #[error("cannot enable the unit {unit}: {source}")]
+    Enable { unit: PathBuf, source: BoxError },
+}
+
+/// Writes the desktop entry with the shortcuts and the user unit that starts the daemon with
+/// the desktop session, both naming `binary`, and enables the unit; false when a step fails.
+pub(crate) fn install_desktop(
+    env: Env<'_>,
+    binary: &Path,
+    services: &dyn ServiceManager,
+    err: &mut dyn Write,
+) -> bool {
+    match install(env, binary, services) {
+        Ok((entry, unit)) => {
+            let _ = log::write(
+                err,
+                format_args!(
+                    "wrote the shortcuts to {}: {} starts and stops a dictation, {} cancels it; \
+                     Plasma binds them once it notices the entry, at the latest after the next login",
+                    entry.display(),
+                    shortcuts::TOGGLE_SHORTCUT,
+                    shortcuts::CANCEL_SHORTCUT,
+                ),
+            );
+            let _ = log::write(
+                err,
+                format_args!(
+                    "wrote and enabled {}: the daemon starts with the next desktop session; \
+                     `systemctl --user start {}` starts it now",
+                    unit.display(),
+                    autostart::UNIT,
+                ),
+            );
+            true
+        }
+        Err(error) => {
+            let _ = log::write(err, error);
+            false
+        }
+    }
+}
+
+fn install(
+    env: Env<'_>,
+    binary: &Path,
+    services: &dyn ServiceManager,
+) -> Result<(PathBuf, PathBuf), InstallError> {
+    if !binary.is_absolute() {
+        return Err(InstallError::RelativeBinary(binary.to_owned()));
+    }
+    let program = binary
+        .to_str()
+        .filter(|path| !path.contains(char::is_control))
+        .ok_or_else(|| InstallError::UnwritableBinary(binary.to_owned()))?;
+    let entry =
+        shortcuts::desktop_entry_path(&xdg::data_home(env).ok_or(InstallError::NoDataHome)?);
+    let unit = autostart::unit_path(&xdg::config_home(env).ok_or(InstallError::NoConfigHome)?);
+    write_file(&entry, &shortcuts::desktop_entry(program))?;
+    write_file(&unit, &autostart::unit(program))?;
+    services
+        .enable(autostart::UNIT)
+        .map_err(|source| InstallError::Enable {
+            unit: unit.clone(),
+            source,
+        })?;
+    Ok((entry, unit))
+}
+
+fn write_file(path: &Path, content: &str) -> Result<(), InstallError> {
+    let io_error = |source| InstallError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io_error)?;
+    }
+    fs::write(path, content).map_err(io_error)
+}
+
 /// Waits until one of the descriptors is ready or the deadline passes, and says whether one
 /// is; a wait a signal interrupts ends with none ready.
 fn poll_until(fds: &mut [PollFd<'_>], until: Option<Instant>) -> io::Result<bool> {
@@ -61,12 +164,298 @@ fn poll_until(fds: &mut [PollFd<'_>], until: Option<Instant>) -> io::Result<bool
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
     use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use rustix::event::{PollFd, PollFlags};
 
-    use super::poll_until;
+    use super::{install_desktop, poll_until};
+    use crate::platform::autostart::ServiceManager;
+    use crate::session::BoxError;
+    use crate::test_support::TempDir;
+
+    const BINARY: &str = "/opt/copper-dictate/bin/copper-dictate";
+
+    #[derive(Default)]
+    struct FakeServiceManager {
+        enabled: RefCell<Vec<String>>,
+        failure: Option<&'static str>,
+    }
+
+    impl ServiceManager for FakeServiceManager {
+        fn enable(&self, unit: &str) -> Result<(), BoxError> {
+            if let Some(failure) = self.failure {
+                return Err(failure.into());
+            }
+            self.enabled.borrow_mut().push(unit.to_owned());
+            Ok(())
+        }
+    }
+
+    /// Runs `install-desktop` with the variables given: (succeeded, stderr).
+    fn install(
+        vars: &[(&str, &Path)],
+        binary: &Path,
+        services: &FakeServiceManager,
+    ) -> (bool, String) {
+        let env = |name: &str| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| OsString::from(value))
+        };
+        let mut err = Vec::new();
+        let succeeded = install_desktop(&env, binary, services, &mut err);
+        (succeeded, String::from_utf8(err).unwrap())
+    }
+
+    /// The value of `key` in the section `[section]` of a desktop entry or a unit.
+    fn value<'a>(file: &'a str, section: &str, key: &str) -> Option<&'a str> {
+        let header = format!("[{section}]");
+        file.lines()
+            .skip_while(|line| *line != header)
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    #[test]
+    fn both_files_name_the_binarys_absolute_path_and_the_entry_holds_both_shortcuts() {
+        let home = TempDir::new();
+        let data = home.path().join("data");
+        let config = home.path().join("config");
+        let services = FakeServiceManager::default();
+
+        let (succeeded, err) = install(
+            &[("XDG_DATA_HOME", &data), ("XDG_CONFIG_HOME", &config)],
+            Path::new(BINARY),
+            &services,
+        );
+
+        assert!(succeeded, "{err}");
+        let entry = fs::read_to_string(data.join("applications/copper-dictate.desktop")).unwrap();
+        assert_eq!(value(&entry, "Desktop Entry", "Type"), Some("Application"));
+        assert_eq!(
+            value(&entry, "Desktop Entry", "Actions"),
+            Some("toggle;cancel;")
+        );
+        assert_eq!(
+            value(&entry, "Desktop Entry", "X-KDE-GlobalShortcutType"),
+            Some("Service")
+        );
+        assert_eq!(value(&entry, "Desktop Entry", "NoDisplay"), Some("true"));
+        assert_eq!(
+            value(&entry, "Desktop Action toggle", "Exec"),
+            Some(format!("{BINARY} toggle").as_str())
+        );
+        assert_eq!(
+            value(&entry, "Desktop Action toggle", "X-KDE-Shortcuts"),
+            Some("Meta+H")
+        );
+        assert_eq!(
+            value(&entry, "Desktop Action cancel", "Exec"),
+            Some(format!("{BINARY} cancel").as_str())
+        );
+        assert_eq!(
+            value(&entry, "Desktop Action cancel", "X-KDE-Shortcuts"),
+            Some("Meta+Shift+H")
+        );
+        let unit = fs::read_to_string(config.join("systemd/user/copper-dictate.service")).unwrap();
+        assert_eq!(
+            value(&unit, "Service", "ExecStart"),
+            Some(format!("{BINARY} daemon").as_str())
+        );
+        assert_eq!(value(&unit, "Service", "Restart"), Some("on-failure"));
+        assert_eq!(
+            value(&unit, "Unit", "PartOf"),
+            Some("graphical-session.target")
+        );
+        assert_eq!(
+            value(&unit, "Unit", "After"),
+            Some("graphical-session.target")
+        );
+        assert_eq!(
+            value(&unit, "Install", "WantedBy"),
+            Some("graphical-session.target")
+        );
+        assert_eq!(*services.enabled.borrow(), ["copper-dictate.service"]);
+    }
+
+    #[test]
+    fn without_the_xdg_variables_both_files_go_below_home() {
+        let home = TempDir::new();
+        let services = FakeServiceManager::default();
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &services);
+
+        assert!(succeeded, "{err}");
+        assert!(
+            home.path()
+                .join(".local/share/applications/copper-dictate.desktop")
+                .is_file()
+        );
+        assert!(
+            home.path()
+                .join(".config/systemd/user/copper-dictate.service")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn a_second_run_names_the_new_binary_in_both_files() {
+        let home = TempDir::new();
+        let services = FakeServiceManager::default();
+        install(
+            &[("HOME", home.path())],
+            Path::new("/old/copper-dictate"),
+            &services,
+        );
+
+        install(&[("HOME", home.path())], Path::new(BINARY), &services);
+
+        let entry = fs::read_to_string(
+            home.path()
+                .join(".local/share/applications/copper-dictate.desktop"),
+        )
+        .unwrap();
+        let unit = fs::read_to_string(
+            home.path()
+                .join(".config/systemd/user/copper-dictate.service"),
+        )
+        .unwrap();
+        assert!(!entry.contains("/old/") && !unit.contains("/old/"));
+        assert_eq!(
+            value(&unit, "Service", "ExecStart"),
+            Some(format!("{BINARY} daemon").as_str())
+        );
+    }
+
+    #[test]
+    fn the_run_says_what_it_wrote_and_how_to_start_the_daemon_now() {
+        let home = TempDir::new();
+        let data = home.path().join("data");
+        let config = home.path().join("config");
+
+        let (_, err) = install(
+            &[("XDG_DATA_HOME", &data), ("XDG_CONFIG_HOME", &config)],
+            Path::new(BINARY),
+            &FakeServiceManager::default(),
+        );
+
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "{err}");
+        assert!(
+            lines[0].starts_with(&format!(
+                "copper-dictate: wrote the shortcuts to {}: Meta+H starts and stops a dictation, Meta+Shift+H cancels it;",
+                data.join("applications/copper-dictate.desktop").display()
+            )),
+            "{err}"
+        );
+        assert!(
+            lines[1].starts_with(&format!(
+                "copper-dictate: wrote and enabled {}:",
+                config.join("systemd/user/copper-dictate.service").display()
+            )),
+            "{err}"
+        );
+        assert!(
+            lines[1].ends_with("`systemctl --user start copper-dictate.service` starts it now"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_unit_that_cannot_be_enabled_fails_the_run_and_says_why() {
+        let home = TempDir::new();
+        let services = FakeServiceManager {
+            failure: Some("no user manager"),
+            ..FakeServiceManager::default()
+        };
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &services);
+
+        assert!(!succeeded);
+        assert_eq!(
+            err,
+            format!(
+                "copper-dictate: cannot enable the unit {}: no user manager\n",
+                home.path()
+                    .join(".config/systemd/user/copper-dictate.service")
+                    .display()
+            )
+        );
+    }
+
+    #[test]
+    fn without_a_home_nothing_is_written_or_enabled() {
+        let services = FakeServiceManager::default();
+
+        let (succeeded, err) = install(&[], Path::new(BINARY), &services);
+
+        assert!(!succeeded);
+        assert_eq!(
+            err,
+            "copper-dictate: neither XDG_DATA_HOME nor HOME is set to an absolute path, so the desktop entry has no place\n"
+        );
+        assert!(services.enabled.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_binary_path_a_desktop_entry_cannot_hold_is_refused() {
+        let home = TempDir::new();
+        let services = FakeServiceManager::default();
+        let not_utf8 = PathBuf::from(OsStr::from_bytes(b"/opt/\xff/copper-dictate"));
+
+        for binary in [
+            Path::new("copper-dictate"),
+            Path::new("/opt/line\nbreak/copper-dictate"),
+            &not_utf8,
+        ] {
+            let (succeeded, err) = install(&[("HOME", home.path())], binary, &services);
+
+            assert!(!succeeded, "{binary:?}");
+            assert!(
+                err.starts_with("copper-dictate: the binary's path "),
+                "{err}"
+            );
+        }
+        assert!(!home.path().join(".local").exists());
+        assert!(services.enabled.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_binary_path_with_a_space_is_quoted_in_both_files() {
+        let home = TempDir::new();
+
+        install(
+            &[("HOME", home.path())],
+            Path::new("/opt/my apps/copper-dictate"),
+            &FakeServiceManager::default(),
+        );
+
+        let entry = fs::read_to_string(
+            home.path()
+                .join(".local/share/applications/copper-dictate.desktop"),
+        )
+        .unwrap();
+        let unit = fs::read_to_string(
+            home.path()
+                .join(".config/systemd/user/copper-dictate.service"),
+        )
+        .unwrap();
+        assert_eq!(
+            value(&entry, "Desktop Action cancel", "Exec"),
+            Some(r#""/opt/my apps/copper-dictate" cancel"#)
+        );
+        assert_eq!(
+            value(&unit, "Service", "ExecStart"),
+            Some(r#""/opt/my apps/copper-dictate" daemon"#)
+        );
+    }
 
     #[test]
     fn a_wait_ends_at_its_deadline_when_nothing_is_ready() {

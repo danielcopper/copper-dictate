@@ -21,6 +21,11 @@ pub(crate) fn config_home(env: Env<'_>) -> Option<PathBuf> {
         .or_else(|| absolute(env("HOME")).map(|home| home.join(".config")))
 }
 
+pub(crate) fn data_home(env: Env<'_>) -> Option<PathBuf> {
+    absolute(env("XDG_DATA_HOME"))
+        .or_else(|| absolute(env("HOME")).map(|home| home.join(".local").join("share")))
+}
+
 pub(crate) fn state_home(env: Env<'_>) -> Option<PathBuf> {
     absolute(env("XDG_STATE_HOME"))
         .or_else(|| absolute(env("HOME")).map(|home| home.join(".local").join("state")))
