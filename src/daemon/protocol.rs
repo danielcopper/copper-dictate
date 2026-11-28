@@ -19,11 +19,12 @@ pub(crate) fn socket_path(env: Env<'_>) -> Result<PathBuf, NoRuntimeDir> {
         .ok_or(NoRuntimeDir)
 }
 
-/// What `toggle` sends the daemon.
+/// What `toggle` and `cancel` send the daemon.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Request {
     Toggle,
+    Cancel,
 }
 
 /// The daemon's answer to a request.
@@ -35,6 +36,9 @@ pub(crate) enum Reply {
         text: String,
         #[serde(default)]
         glitches: u32,
+    },
+    Cancelled {
+        message: String,
     },
     Error {
         message: String,
@@ -203,8 +207,19 @@ mod tests {
             r#"{"command":"toggle"}"#
         );
         assert_eq!(
+            serde_json::to_string(&Request::Cancel).unwrap(),
+            r#"{"command":"cancel"}"#
+        );
+        assert_eq!(
             serde_json::to_string(&Reply::Recording).unwrap(),
             r#"{"event":"recording"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Reply::Cancelled {
+                message: "gone".to_owned()
+            })
+            .unwrap(),
+            r#"{"event":"cancelled","message":"gone"}"#
         );
         assert_eq!(
             serde_json::to_string(&Reply::Text {

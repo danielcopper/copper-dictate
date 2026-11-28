@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 
 use crate::audio::microphone::Microphone;
 use crate::config::Config;
-use crate::daemon::protocol;
+use crate::daemon::protocol::{self, Request};
 use crate::servers::final_server::HttpFinalServer;
 use crate::session::{AudioSource, BoxError, Insertion, Session};
 use crate::xdg::Env;
@@ -37,6 +37,8 @@ enum Command {
     Daemon,
     /// Start a recording, or stop the running one and print its final text
     Toggle,
+    /// Discard the running dictation: its recording, or the final text its transcription returns
+    Cancel,
 }
 
 fn main() -> ExitCode {
@@ -50,20 +52,28 @@ fn main() -> ExitCode {
                 false
             }
         },
-        Command::Toggle => match protocol::socket_path(&env) {
-            Ok(socket) => {
-                daemon::toggle::run(&socket, &mut io::stdout().lock(), &mut io::stderr().lock())
-            }
-            Err(error) => {
-                log::eprint(error);
-                false
-            }
-        },
+        Command::Toggle => send(&env, &Request::Toggle),
+        Command::Cancel => send(&env, &Request::Cancel),
     };
     if succeeded {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn send(env: Env<'_>, request: &Request) -> bool {
+    match protocol::socket_path(env) {
+        Ok(socket) => daemon::client::run(
+            &socket,
+            request,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        ),
+        Err(error) => {
+            log::eprint(error);
+            false
+        }
     }
 }
 
@@ -103,6 +113,7 @@ mod tests {
     use crate::session::Outcome;
     use crate::test_support::{
         FakeHttpServer, FakeInsertion, FakeMicrophone, final_server_config, source_files,
+        wait_until,
     };
 
     const ROLES: [&str; 4] = ["audio", "daemon", "platform", "servers"];
@@ -118,7 +129,7 @@ mod tests {
     #[test]
     fn the_daemons_session_stops_at_the_configured_limit_and_sends_to_the_configured_endpoint() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"at the limit"}"#.to_owned())]);
-        let (microphone, _events) = FakeMicrophone::new(vec![1; 160]);
+        let (microphone, events) = FakeMicrophone::new(vec![1; 160]);
         let config = Config {
             final_server: final_server_config(&fake.url, None),
             max_recording: Duration::from_millis(300),
@@ -133,6 +144,10 @@ mod tests {
         );
 
         assert_eq!(session.toggle(), Outcome::Started);
+        assert_eq!(events.recv_timeout(Duration::from_secs(10)), Ok("start"));
+        assert_eq!(events.recv_timeout(Duration::from_secs(10)), Ok("stop"));
+        wait_until(|| session.waits_at_the_limit());
+        session.toggle();
 
         let request = fake.requests.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(request.path, "/v1/audio/transcriptions");

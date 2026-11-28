@@ -72,6 +72,18 @@ fn toggle_without_a_running_daemon_fails_and_says_so() {
 }
 
 #[test]
+fn cancel_without_a_running_daemon_fails_and_says_so() {
+    let sandbox = Sandbox::new("cancel");
+
+    let output = sandbox.run(&["cancel"]);
+
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("the daemon is not running"), "{stderr}");
+}
+
+#[test]
 fn toggle_without_a_runtime_directory_fails_and_says_why() {
     let sandbox = Sandbox::new("no-runtime");
 

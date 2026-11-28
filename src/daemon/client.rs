@@ -8,7 +8,7 @@ use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_mes
 use crate::log;
 
 #[derive(Debug, Error)]
-enum ToggleError {
+enum ClientError {
     #[error(
         "the daemon is not running (no daemon listens at {0}); start it with `copper-dictate daemon`"
     )]
@@ -21,8 +21,15 @@ enum ToggleError {
     Answer(#[from] serde_json::Error),
 }
 
-pub(crate) fn run(socket: &Path, out: &mut dyn Write, err: &mut dyn Write) -> bool {
-    match send(socket) {
+/// Sends `toggle`'s or `cancel`'s request and reports the daemon's answer; false when it is
+/// an error.
+pub(crate) fn run(
+    socket: &Path,
+    request: &Request,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> bool {
+    match send(socket, request) {
         Ok(Reply::Text { text, glitches }) => match writeln!(out, "{text}") {
             Ok(()) => {
                 warn_of_glitches(glitches, err);
@@ -35,6 +42,10 @@ pub(crate) fn run(socket: &Path, out: &mut dyn Write, err: &mut dyn Write) -> bo
         },
         Ok(Reply::Recording) => {
             let _ = log::write(err, "recording; toggle again to stop");
+            true
+        }
+        Ok(Reply::Cancelled { message }) => {
+            let _ = log::write(err, message);
             true
         }
         Ok(Reply::Error { message }) => {
@@ -62,19 +73,19 @@ fn warn_of_glitches(glitches: u32, err: &mut dyn Write) {
     );
 }
 
-fn send(socket: &Path) -> Result<Reply, ToggleError> {
+fn send(socket: &Path, request: &Request) -> Result<Reply, ClientError> {
     let stream = UnixStream::connect(socket).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            ToggleError::NotRunning(socket.to_owned())
+            ClientError::NotRunning(socket.to_owned())
         }
-        _ => ToggleError::Io(error),
+        _ => ClientError::Io(error),
     })?;
-    write_message(&stream, &Request::Toggle)?;
+    write_message(&stream, request)?;
     match read_message(&mut BufReader::new(&stream)) {
         Ok(Some(reply)) => Ok(reply),
-        Ok(None) => Err(ToggleError::NoAnswer),
-        Err(ReadError::Io(error)) => Err(ToggleError::Io(error)),
-        Err(ReadError::Json(error)) => Err(ToggleError::Answer(error)),
+        Ok(None) => Err(ClientError::NoAnswer),
+        Err(ReadError::Io(error)) => Err(ClientError::Io(error)),
+        Err(ReadError::Json(error)) => Err(ClientError::Answer(error)),
     }
 }
 
@@ -86,6 +97,7 @@ mod tests {
     use std::thread;
 
     use super::run;
+    use crate::daemon::protocol::Request;
     use crate::test_support::TempDir;
 
     fn daemon_answering(answer: &'static [u8]) -> (TempDir, PathBuf) {
@@ -119,7 +131,7 @@ mod tests {
         let (_runtime_dir, socket) = daemon_answering(b"");
         let mut err = Vec::new();
 
-        assert!(!run(&socket, &mut Vec::new(), &mut err));
+        assert!(!run(&socket, &Request::Toggle, &mut Vec::new(), &mut err));
 
         assert_eq!(
             String::from_utf8(err).unwrap(),
@@ -132,7 +144,7 @@ mod tests {
         let (_runtime_dir, socket) = daemon_answering(b"not json\n");
         let mut err = Vec::new();
 
-        assert!(!run(&socket, &mut Vec::new(), &mut err));
+        assert!(!run(&socket, &Request::Toggle, &mut Vec::new(), &mut err));
 
         let err = String::from_utf8(err).unwrap();
         assert!(
@@ -142,11 +154,27 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_reply_is_reported_on_stderr_and_succeeds() {
+        let (_runtime_dir, socket) =
+            daemon_answering(b"{\"event\":\"cancelled\",\"message\":\"discarded\"}\n");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        assert!(run(&socket, &Request::Cancel, &mut out, &mut err));
+
+        assert_eq!(out, b"");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "copper-dictate: discarded\n"
+        );
+    }
+
+    #[test]
     fn a_final_text_that_cannot_be_printed_is_reported() {
         let (_runtime_dir, socket) = daemon_answering(b"{\"event\":\"text\",\"text\":\"hi\"}\n");
         let mut err = Vec::new();
 
-        assert!(!run(&socket, &mut BrokenOutput, &mut err));
+        assert!(!run(&socket, &Request::Toggle, &mut BrokenOutput, &mut err));
 
         let err = String::from_utf8(err).unwrap();
         assert!(
@@ -162,7 +190,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
 
-        let succeeded = run(&socket, &mut out, &mut err);
+        let succeeded = run(&socket, &Request::Toggle, &mut out, &mut err);
 
         assert!(!succeeded);
         assert_eq!(out, b"");
@@ -177,7 +205,7 @@ mod tests {
         drop(UnixListener::bind(&socket).unwrap());
         let mut err = Vec::new();
 
-        assert!(!run(&socket, &mut Vec::new(), &mut err));
+        assert!(!run(&socket, &Request::Toggle, &mut Vec::new(), &mut err));
         assert!(
             String::from_utf8(err)
                 .unwrap()
