@@ -169,45 +169,43 @@ fn check_daemon(
 ) -> bool {
     let written = unit.display();
     let journal = format!("`journalctl --user -u {}` shows why", autostart::UNIT);
-    let state = state(programs);
-    let holder = match state {
-        Ok(State::Inactive | State::Restarted) => protocol::socket_path(env)
-            .ok()
-            .filter(|socket| client::listens(socket)),
-        Ok(State::Runs) | Err(_) => None,
-    };
-    let (runs, message) = match (state, holder) {
-        (_, Some(socket)) => (
-            false,
-            format!(
-                "wrote, enabled and started {written}, but the daemon is not running, since a \
-                 daemon the unit did not start holds the socket {}: stop that one, then run \
-                 `systemctl --user restart {}`",
-                socket.display(),
-                autostart::UNIT,
-            ),
-        ),
-        (Ok(State::Runs), None) => (
+    let (runs, message) = match state(programs) {
+        Ok(State::Runs) => (
             true,
             format!(
                 "wrote, enabled and started {written}: the daemon runs and starts with every \
                  desktop session"
             ),
         ),
-        (Ok(State::Inactive), None) => (
-            false,
-            format!(
-                "wrote, enabled and started {written}, but the daemon is not running: {journal}"
+        Ok(State::Inactive) => match protocol::socket_path(env)
+            .ok()
+            .filter(|socket| client::listens(socket))
+        {
+            Some(socket) => (
+                false,
+                format!(
+                    "wrote, enabled and started {written}, but the daemon is not running, since a \
+                     daemon the unit did not start holds the socket {}: stop that one, then run \
+                     `systemctl --user restart {}`",
+                    socket.display(),
+                    autostart::UNIT,
+                ),
             ),
-        ),
-        (Ok(State::Restarted), None) => (
+            None => (
+                false,
+                format!(
+                    "wrote, enabled and started {written}, but the daemon is not running: {journal}"
+                ),
+            ),
+        },
+        Ok(State::Restarted) => (
             false,
             format!(
                 "wrote, enabled and started {written}, but the daemon is not running: systemd \
                  restarted it during the wait; {journal}"
             ),
         ),
-        (Err(error), None) => (
+        Err(error) => (
             false,
             format!(
                 "wrote, enabled and started {written}, but cannot check that the daemon runs: \
@@ -785,31 +783,16 @@ mod tests {
         );
     }
 
-    fn foreign_daemon(runtime: &Path) -> (UnixListener, PathBuf) {
-        let socket = protocol::socket_path(&|name: &str| {
-            (name == "XDG_RUNTIME_DIR").then(|| OsString::from(runtime))
-        })
-        .unwrap();
-        fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        (UnixListener::bind(&socket).unwrap(), socket)
-    }
-
-    fn hand_over(home: &Path, socket: &Path) -> String {
-        format!(
-            "copper-dictate: wrote, enabled and started {}, but the daemon is not running, \
-             since a daemon the unit did not start holds the socket {}: stop that one, \
-             then run `systemctl --user restart copper-dictate.service`",
-            home.join(".config/systemd/user/copper-dictate.service")
-                .display(),
-            socket.display(),
-        )
-    }
-
     #[test]
     fn a_daemon_the_unit_did_not_start_holding_the_socket_is_named_with_how_to_hand_over() {
         let home = TempDir::new();
         let runtime = home.path().join("runtime");
-        let (_daemon, socket) = foreign_daemon(&runtime);
+        let socket = protocol::socket_path(&|name: &str| {
+            (name == "XDG_RUNTIME_DIR").then(|| OsString::from(&runtime))
+        })
+        .unwrap();
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _daemon = UnixListener::bind(&socket).unwrap();
         let programs = FakePrograms {
             inactive: true,
             ..FakePrograms::default()
@@ -824,31 +807,18 @@ mod tests {
         assert!(!succeeded);
         assert_eq!(
             err.lines().last(),
-            Some(hand_over(home.path(), &socket).as_str())
-        );
-    }
-
-    #[test]
-    fn a_unit_restarting_during_the_wait_while_a_daemon_it_did_not_start_holds_the_socket_names_that_one()
-     {
-        let home = TempDir::new();
-        let runtime = home.path().join("runtime");
-        let (_daemon, socket) = foreign_daemon(&runtime);
-        let programs = FakePrograms {
-            restarts: 1,
-            ..FakePrograms::default()
-        };
-
-        let (succeeded, err) = install(
-            &[("HOME", home.path()), ("XDG_RUNTIME_DIR", &runtime)],
-            Path::new(BINARY),
-            &programs,
-        );
-
-        assert!(!succeeded);
-        assert_eq!(
-            err.lines().last(),
-            Some(hand_over(home.path(), &socket).as_str())
+            Some(
+                format!(
+                    "copper-dictate: wrote, enabled and started {}, but the daemon is not running, \
+                     since a daemon the unit did not start holds the socket {}: stop that one, \
+                     then run `systemctl --user restart copper-dictate.service`",
+                    home.path()
+                        .join(".config/systemd/user/copper-dictate.service")
+                        .display(),
+                    socket.display(),
+                )
+                .as_str()
+            )
         );
     }
 
