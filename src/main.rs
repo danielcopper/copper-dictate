@@ -41,8 +41,8 @@ enum Command {
     /// Discard the running dictation: its recording, or the final text its transcription returns
     Cancel,
     /// Set up the shortcuts on KDE Plasma and the start of the daemon with the desktop session: write the desktop
-    /// entry and the systemd user unit, both naming this binary, enable and start the unit, and rebuild KDE's
-    /// application database
+    /// entry and the systemd user unit, both naming this binary, enable and restart the unit, rebuild KDE's
+    /// application database, and check that the daemon runs
     InstallDesktop,
 }
 

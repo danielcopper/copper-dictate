@@ -2,6 +2,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -9,6 +11,9 @@ use crate::log;
 use crate::platform::{autostart, shortcuts};
 use crate::session::BoxError;
 use crate::xdg::{self, Env};
+
+/// Long enough for a daemon that fails at its start to have used up systemd's restarts.
+const START_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
 enum InstallError {
@@ -28,34 +33,49 @@ enum InstallError {
     NoConfigHome,
     #[error("cannot write {path}: {source}")]
     Write { path: PathBuf, source: io::Error },
-    #[error("cannot enable and start the unit {unit}: {source}")]
+    #[error("cannot enable the unit {unit}: {source}")]
     Enable { unit: PathBuf, source: BoxError },
+    #[error("cannot start the unit {unit}: {source}")]
+    Start { unit: PathBuf, source: BoxError },
 }
 
 /// The programs `install-desktop` runs in the user's session; tests replace them.
 pub(crate) trait SetupPrograms {
-    fn enable_and_start(&self, unit: &str) -> Result<(), BoxError>;
+    fn enable(&self, unit: &str) -> Result<(), BoxError>;
+    fn restart(&self, unit: &str) -> Result<(), BoxError>;
     fn rebuild_application_database(&self) -> Result<(), BoxError>;
+    fn wait_for_start(&self);
+    fn is_active(&self, unit: &str) -> Result<bool, BoxError>;
 }
 
 pub(crate) struct SystemPrograms;
 
 impl SetupPrograms for SystemPrograms {
-    fn enable_and_start(&self, unit: &str) -> Result<(), BoxError> {
-        run("systemctl", &["--user", "enable", "--now", unit])
+    fn enable(&self, unit: &str) -> Result<(), BoxError> {
+        run("systemctl", &["--user", "enable", unit])
+    }
+
+    fn restart(&self, unit: &str) -> Result<(), BoxError> {
+        run("systemctl", &["--user", "restart", unit])
     }
 
     fn rebuild_application_database(&self) -> Result<(), BoxError> {
         run("kbuildsycoca6", &[])
     }
+
+    fn wait_for_start(&self) {
+        thread::sleep(START_WAIT);
+    }
+
+    fn is_active(&self, unit: &str) -> Result<bool, BoxError> {
+        Ok(output("systemctl", &["--user", "is-active", unit])?
+            .status
+            .success())
+    }
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), BoxError> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    let output = output(program, args)?;
     if output.status.success() {
         return Ok(());
     }
@@ -69,49 +89,97 @@ fn run(program: &str, args: &[&str]) -> Result<(), BoxError> {
     .into())
 }
 
-/// False when a step before the rebuild fails.
+fn output(program: &str, args: &[&str]) -> Result<std::process::Output, BoxError> {
+    Ok(Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?)
+}
+
+struct Installed {
+    entry: PathBuf,
+    unit: PathBuf,
+    path_changed: bool,
+}
+
+/// False when a step before the rebuild fails or the daemon does not run after its start.
 pub(crate) fn install_desktop(
     env: Env<'_>,
     binary: &Path,
     programs: &dyn SetupPrograms,
     err: &mut dyn Write,
 ) -> bool {
-    match install(env, binary, programs) {
-        Ok((entry, unit)) => {
-            let shortcuts = format!(
-                "they default to {} to start and stop a dictation and {} to cancel it",
-                shortcuts::TOGGLE_SHORTCUT,
-                shortcuts::CANCEL_SHORTCUT,
-            );
-            let _ = match programs.rebuild_application_database() {
-                Ok(()) => log::write(
-                    err,
-                    format_args!(
-                        "wrote the shortcuts to {} and rebuilt KDE's application database: {shortcuts}",
-                        entry.display(),
-                    ),
-                ),
-                Err(error) => log::write(
-                    err,
-                    format_args!(
-                        "wrote the shortcuts to {}: {shortcuts}, and work from the next login, since \
-                         KDE's application database could not be rebuilt: {error}",
-                        entry.display(),
-                    ),
-                ),
-            };
+    let installed = match install(env, binary, programs) {
+        Ok(installed) => installed,
+        Err(error) => {
+            let _ = log::write(err, error);
+            return false;
+        }
+    };
+    let shortcuts = format!(
+        "they default to {} to start and stop a dictation and {} to cancel it",
+        shortcuts::TOGGLE_SHORTCUT,
+        shortcuts::CANCEL_SHORTCUT,
+    );
+    let _ = match programs.rebuild_application_database() {
+        Ok(()) => log::write(
+            err,
+            format_args!(
+                "wrote the shortcuts to {} and rebuilt KDE's application database: {shortcuts}",
+                installed.entry.display(),
+            ),
+        ),
+        Err(error) => log::write(
+            err,
+            format_args!(
+                "wrote the shortcuts to {}: {shortcuts}, and work from the next login, since \
+                 KDE's application database could not be rebuilt: {error}",
+                installed.entry.display(),
+            ),
+        ),
+    };
+    if installed.path_changed {
+        let _ = log::write(
+            err,
+            format_args!(
+                "the shortcuts run {} from the next login, since KDE's shortcut service keeps \
+                 the entry it already knows until then",
+                binary.display(),
+            ),
+        );
+    }
+    programs.wait_for_start();
+    let written = installed.unit.display();
+    let journal = format!("`journalctl --user -u {}` shows why", autostart::UNIT);
+    match programs.is_active(autostart::UNIT) {
+        Ok(true) => {
             let _ = log::write(
                 err,
                 format_args!(
-                    "wrote, enabled and started {}: the daemon runs now and starts with every \
+                    "wrote, enabled and started {written}: the daemon runs and starts with every \
                      desktop session",
-                    unit.display(),
                 ),
             );
             true
         }
+        Ok(false) => {
+            let _ = log::write(
+                err,
+                format_args!(
+                    "wrote, enabled and started {written}, but the daemon is not running: {journal}"
+                ),
+            );
+            false
+        }
         Err(error) => {
-            let _ = log::write(err, error);
+            let _ = log::write(
+                err,
+                format_args!(
+                    "wrote, enabled and started {written}, but cannot check that the daemon runs: \
+                     {error}; {journal} if it does not"
+                ),
+            );
             false
         }
     }
@@ -121,7 +189,7 @@ fn install(
     env: Env<'_>,
     binary: &Path,
     programs: &dyn SetupPrograms,
-) -> Result<(PathBuf, PathBuf), InstallError> {
+) -> Result<Installed, InstallError> {
     if !binary.is_absolute() {
         return Err(InstallError::RelativeBinary(binary.to_owned()));
     }
@@ -132,15 +200,27 @@ fn install(
     let entry =
         shortcuts::desktop_entry_path(&xdg::data_home(env).ok_or(InstallError::NoDataHome)?);
     let unit = autostart::unit_path(&xdg::config_home(env).ok_or(InstallError::NoConfigHome)?);
+    let path_changed =
+        fs::read_to_string(&entry).is_ok_and(|previous| !shortcuts::runs(&previous, program));
     write_file(&entry, &shortcuts::desktop_entry(program))?;
     write_file(&unit, &autostart::unit(program))?;
     programs
-        .enable_and_start(autostart::UNIT)
+        .enable(autostart::UNIT)
         .map_err(|source| InstallError::Enable {
             unit: unit.clone(),
             source,
         })?;
-    Ok((entry, unit))
+    programs
+        .restart(autostart::UNIT)
+        .map_err(|source| InstallError::Start {
+            unit: unit.clone(),
+            source,
+        })?;
+    Ok(Installed {
+        entry,
+        unit,
+        path_changed,
+    })
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), InstallError> {
@@ -170,31 +250,47 @@ mod tests {
 
     #[derive(Default)]
     struct FakePrograms {
-        started: RefCell<Vec<String>>,
+        calls: RefCell<Vec<String>>,
         /// Per rebuild, whether `entry` was on disk by then.
         rebuilds: RefCell<Vec<bool>>,
         entry: Option<PathBuf>,
-        start_failure: Option<&'static str>,
+        enable_failure: Option<&'static str>,
+        restart_failure: Option<&'static str>,
         rebuild_failure: Option<&'static str>,
+        inactive: bool,
+        is_active_failure: Option<&'static str>,
+    }
+
+    impl FakePrograms {
+        fn call(&self, call: String, failure: Option<&'static str>) -> Result<(), BoxError> {
+            self.calls.borrow_mut().push(call);
+            failure.map_or(Ok(()), |failure| Err(failure.into()))
+        }
     }
 
     impl SetupPrograms for FakePrograms {
-        fn enable_and_start(&self, unit: &str) -> Result<(), BoxError> {
-            if let Some(failure) = self.start_failure {
-                return Err(failure.into());
-            }
-            self.started.borrow_mut().push(unit.to_owned());
-            Ok(())
+        fn enable(&self, unit: &str) -> Result<(), BoxError> {
+            self.call(format!("enable {unit}"), self.enable_failure)
+        }
+
+        fn restart(&self, unit: &str) -> Result<(), BoxError> {
+            self.call(format!("restart {unit}"), self.restart_failure)
         }
 
         fn rebuild_application_database(&self) -> Result<(), BoxError> {
             self.rebuilds
                 .borrow_mut()
                 .push(self.entry.as_ref().is_some_and(|entry| entry.is_file()));
-            match self.rebuild_failure {
-                Some(failure) => Err(failure.into()),
-                None => Ok(()),
-            }
+            self.call("rebuild".to_owned(), self.rebuild_failure)
+        }
+
+        fn wait_for_start(&self) {
+            self.calls.borrow_mut().push("wait".to_owned());
+        }
+
+        fn is_active(&self, unit: &str) -> Result<bool, BoxError> {
+            self.call(format!("is-active {unit}"), self.is_active_failure)?;
+            Ok(!self.inactive)
         }
     }
 
@@ -264,6 +360,7 @@ mod tests {
             value(&unit, "Service", "ExecStart"),
             Some(format!("{BINARY} daemon").as_str())
         );
+        assert_eq!(value(&unit, "Service", "Type"), Some("exec"));
         assert_eq!(value(&unit, "Service", "Restart"), Some("on-failure"));
         assert_eq!(
             value(&unit, "Unit", "PartOf"),
@@ -280,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn the_unit_is_enabled_and_started_and_the_application_database_rebuilt_once_the_entry_is_written()
+    fn the_unit_is_enabled_and_restarted_the_database_rebuilt_once_the_entry_is_written_and_the_daemon_checked_after_a_wait()
      {
         let home = TempDir::new();
         let programs = FakePrograms {
@@ -294,7 +391,16 @@ mod tests {
         let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
 
         assert!(succeeded, "{err}");
-        assert_eq!(*programs.started.borrow(), ["copper-dictate.service"]);
+        assert_eq!(
+            *programs.calls.borrow(),
+            [
+                "enable copper-dictate.service",
+                "restart copper-dictate.service",
+                "rebuild",
+                "wait",
+                "is-active copper-dictate.service",
+            ]
+        );
         assert_eq!(*programs.rebuilds.borrow(), [true]);
     }
 
@@ -348,6 +454,61 @@ mod tests {
     }
 
     #[test]
+    fn a_second_run_restarts_the_daemon_again() {
+        let home = TempDir::new();
+        let programs = FakePrograms::default();
+
+        for _ in 0..2 {
+            let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+            assert!(succeeded, "{err}");
+        }
+
+        let restarts = programs
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.starts_with("restart "))
+            .count();
+        assert_eq!(restarts, 2);
+    }
+
+    #[test]
+    fn a_second_run_with_a_moved_binary_says_the_shortcuts_run_it_from_the_next_login() {
+        let home = TempDir::new();
+        let programs = FakePrograms::default();
+        install(
+            &[("HOME", home.path())],
+            Path::new("/old/copper-dictate"),
+            &programs,
+        );
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(succeeded, "{err}");
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 3, "{err}");
+        assert_eq!(
+            lines[1],
+            format!(
+                "copper-dictate: the shortcuts run {BINARY} from the next login, since KDE's \
+                 shortcut service keeps the entry it already knows until then"
+            )
+        );
+    }
+
+    #[test]
+    fn a_second_run_with_the_same_binary_says_nothing_of_the_next_login() {
+        let home = TempDir::new();
+        let programs = FakePrograms::default();
+        install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(succeeded, "{err}");
+        assert!(!err.contains("next login"), "{err}");
+    }
+
+    #[test]
     fn the_run_says_what_it_wrote_and_that_the_daemon_runs_and_the_shortcuts_are_bound() {
         let home = TempDir::new();
         let data = home.path().join("data");
@@ -364,7 +525,7 @@ mod tests {
             format!(
                 "copper-dictate: wrote the shortcuts to {} and rebuilt KDE's application database: \
                  they default to Meta+H to start and stop a dictation and Meta+Shift+H to cancel it\n\
-                 copper-dictate: wrote, enabled and started {}: the daemon runs now and starts with \
+                 copper-dictate: wrote, enabled and started {}: the daemon runs and starts with \
                  every desktop session\n",
                 data.join("applications/copper-dictate.desktop").display(),
                 config.join("systemd/user/copper-dictate.service").display(),
@@ -397,14 +558,17 @@ mod tests {
             lines[1].starts_with("copper-dictate: wrote, enabled and started "),
             "{err}"
         );
-        assert_eq!(*programs.started.borrow(), ["copper-dictate.service"]);
+        assert_eq!(
+            programs.calls.borrow().last().map(String::as_str),
+            Some("is-active copper-dictate.service")
+        );
     }
 
     #[test]
-    fn a_unit_that_cannot_be_enabled_and_started_fails_the_run_and_says_why() {
+    fn a_unit_that_cannot_be_enabled_fails_the_run_before_its_start_and_says_why() {
         let home = TempDir::new();
         let programs = FakePrograms {
-            start_failure: Some("no user manager"),
+            enable_failure: Some("no user manager"),
             ..FakePrograms::default()
         };
 
@@ -414,10 +578,89 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "copper-dictate: cannot enable and start the unit {}: no user manager\n",
+                "copper-dictate: cannot enable the unit {}: no user manager\n",
                 home.path()
                     .join(".config/systemd/user/copper-dictate.service")
                     .display()
+            )
+        );
+        assert_eq!(*programs.calls.borrow(), ["enable copper-dictate.service"]);
+    }
+
+    #[test]
+    fn a_unit_that_cannot_be_restarted_fails_the_run_and_says_why() {
+        let home = TempDir::new();
+        let programs = FakePrograms {
+            restart_failure: Some("unit failed to start"),
+            ..FakePrograms::default()
+        };
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(!succeeded);
+        assert_eq!(
+            err,
+            format!(
+                "copper-dictate: cannot start the unit {}: unit failed to start\n",
+                home.path()
+                    .join(".config/systemd/user/copper-dictate.service")
+                    .display()
+            )
+        );
+        assert!(programs.rebuilds.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_daemon_not_running_after_the_wait_fails_the_run_and_names_the_journal() {
+        let home = TempDir::new();
+        let programs = FakePrograms {
+            inactive: true,
+            ..FakePrograms::default()
+        };
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(!succeeded);
+        assert!(!err.contains(": the daemon runs"), "{err}");
+        assert_eq!(
+            err.lines().last(),
+            Some(
+                format!(
+                    "copper-dictate: wrote, enabled and started {}, but the daemon is not running: \
+                     `journalctl --user -u copper-dictate.service` shows why",
+                    home.path()
+                        .join(".config/systemd/user/copper-dictate.service")
+                        .display()
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn a_daemon_whose_state_cannot_be_checked_fails_the_run_and_names_the_journal() {
+        let home = TempDir::new();
+        let programs = FakePrograms {
+            is_active_failure: Some("cannot run systemctl: not found"),
+            ..FakePrograms::default()
+        };
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(!succeeded);
+        assert!(!err.contains(": the daemon runs"), "{err}");
+        assert_eq!(
+            err.lines().last(),
+            Some(
+                format!(
+                    "copper-dictate: wrote, enabled and started {}, but cannot check that the \
+                     daemon runs: cannot run systemctl: not found; \
+                     `journalctl --user -u copper-dictate.service` shows why if it does not",
+                    home.path()
+                        .join(".config/systemd/user/copper-dictate.service")
+                        .display()
+                )
+                .as_str()
             )
         );
     }
@@ -433,7 +676,7 @@ mod tests {
             err,
             "copper-dictate: neither XDG_DATA_HOME nor HOME is set to an absolute path, so the desktop entry has no place\n"
         );
-        assert!(programs.started.borrow().is_empty());
+        assert!(programs.calls.borrow().is_empty());
         assert!(programs.rebuilds.borrow().is_empty());
     }
 
@@ -457,7 +700,7 @@ mod tests {
             );
         }
         assert!(!home.path().join(".local").exists());
-        assert!(programs.started.borrow().is_empty());
+        assert!(programs.calls.borrow().is_empty());
         assert!(programs.rebuilds.borrow().is_empty());
     }
 

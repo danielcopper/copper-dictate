@@ -102,14 +102,17 @@ dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle`
 run it again after moving the binary. It writes the desktop entry `$XDG_DATA_HOME/applications/copper-dictate.desktop`
 (`~/.local/share/applications/` when the variable is unset), whose two actions run `toggle` on Meta+H and `cancel` on
 Meta+Shift+H, and rebuilds KDE's application database with `kbuildsycoca6`, so Plasma's global shortcut service binds
-them at once; where `kbuildsycoca6` is missing or fails, it says so, and the shortcuts work from the next login. The
-desktop's shortcut settings list them under copper-dictate, and a shortcut changed there stays changed when
-`install-desktop` runs again. It also writes the systemd user unit
-`$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset) and
-enables and starts it: the daemon runs at once, starts with every desktop session (`graphical-session.target`), stops
-with it, and restarts after a crash. `journalctl --user -u copper-dictate` shows its log. Once the unit runs the daemon,
-a change to `config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon
-does not see your shell's environment, so give it the API key with `api_key_file`.
+them at once; where `kbuildsycoca6` is missing or fails, it says so, and the shortcuts work from the next login. After a
+move of the binary, the shortcuts run the new path only from the next login, since the shortcut service keeps an entry
+it already knows; `install-desktop` says so. The desktop's shortcut settings list them under copper-dictate, and a
+shortcut changed there stays changed when `install-desktop` runs again. It also writes the systemd user unit
+`$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset), enables
+it and restarts it, so a daemon already running gives way to this binary's. The daemon starts with every desktop session
+(`graphical-session.target`), stops with it, and restarts after a crash. A second after the start, `install-desktop`
+checks that the daemon runs; when it does not, for one with an incomplete configuration, the run fails and names
+`journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a change to
+`config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon does not see
+your shell's environment, so give it the API key with `api_key_file`.
 
 ### Insertion at the cursor
 

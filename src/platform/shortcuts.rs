@@ -37,6 +37,14 @@ X-KDE-Shortcuts={CANCEL_SHORTCUT}
     )
 }
 
+pub(crate) fn runs(entry: &str, binary: &str) -> bool {
+    let program = exec_word(binary);
+    ["toggle", "cancel"].iter().all(|action| {
+        let exec = format!("Exec={program} {action}");
+        entry.lines().any(|line| line == exec)
+    })
+}
+
 /// One word of an `Exec` key as the Desktop Entry Specification quotes it: in double quotes
 /// when it holds a reserved character, and with the string escape of the backslash on top.
 fn exec_word(word: &str) -> String {

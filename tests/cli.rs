@@ -112,7 +112,8 @@ fn cancel_without_a_running_daemon_fails_and_says_so() {
 }
 
 #[test]
-fn install_desktop_names_this_binary_starts_the_unit_and_rebuilds_the_application_database() {
+fn install_desktop_names_this_binary_restarts_the_unit_rebuilds_the_application_database_and_checks_the_daemon()
+ {
     let sandbox = Sandbox::new("install-desktop");
     let calls = sandbox.path().join("calls");
     for program in ["systemctl", "kbuildsycoca6"] {
@@ -154,7 +155,10 @@ fn install_desktop_names_this_binary_starts_the_unit_and_rebuilds_the_applicatio
     );
     assert_eq!(
         fs::read_to_string(calls).unwrap(),
-        "systemctl --user enable --now copper-dictate.service\nkbuildsycoca6\n"
+        "systemctl --user enable copper-dictate.service\n\
+         systemctl --user restart copper-dictate.service\n\
+         kbuildsycoca6\n\
+         systemctl --user is-active copper-dictate.service\n"
     );
 }
 
@@ -208,7 +212,28 @@ fn install_desktop_fails_when_systemctl_fails_and_says_why() {
     assert!(!output.status.success(), "{stderr}");
     assert!(
         stderr.ends_with(
-            "`systemctl --user enable --now copper-dictate.service` failed (exit status: 1): no user manager\n"
+            "`systemctl --user enable copper-dictate.service` failed (exit status: 1): no user manager\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_fails_when_the_daemon_is_not_active_after_its_start_and_names_the_journal() {
+    let sandbox = Sandbox::new("inactive-unit");
+    sandbox.fake_program(
+        "systemctl",
+        "if [ \"$2\" = is-active ]; then echo failed; exit 3; fi",
+    );
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(
+            ", but the daemon is not running: `journalctl --user -u copper-dictate.service` shows why\n"
         ),
         "{stderr}"
     );

@@ -15,6 +15,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
+Type=exec
 ExecStart={program} daemon
 Restart=on-failure
 
