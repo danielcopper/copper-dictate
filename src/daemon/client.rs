@@ -10,7 +10,8 @@ use crate::log;
 #[derive(Debug, Error)]
 enum ClientError {
     #[error(
-        "the daemon is not running (no daemon listens at {0}); start it with `copper-dictate daemon`"
+        "the daemon is not running (no daemon listens at {0}); start it with `systemctl --user start \
+         copper-dictate` after `copper-dictate install-desktop`, or with `copper-dictate daemon`"
     )]
     NotRunning(PathBuf),
     #[error("the daemon closed the connection without an answer; is it still running?")]
@@ -184,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn without_a_daemon_it_fails_and_says_the_daemon_is_not_running() {
+    fn without_a_daemon_it_fails_and_says_how_to_start_one() {
         let runtime_dir = TempDir::new();
         let socket = runtime_dir.path().join("daemon.sock");
         let mut out = Vec::new();
@@ -194,8 +195,15 @@ mod tests {
 
         assert!(!succeeded);
         assert_eq!(out, b"");
-        let err = String::from_utf8(err).unwrap();
-        assert!(err.contains("the daemon is not running"), "{err}");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!(
+                "copper-dictate: the daemon is not running (no daemon listens at {}); start it with \
+                 `systemctl --user start copper-dictate` after `copper-dictate install-desktop`, or \
+                 with `copper-dictate daemon`\n",
+                socket.display()
+            )
+        );
     }
 
     #[test]

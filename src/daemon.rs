@@ -60,12 +60,12 @@ fn serve_connections(
                 let session = Arc::clone(session);
                 thread::spawn(move || {
                     if let Err(error) = handle(&connection, &session) {
-                        log::eprint(format_args!("a toggle's connection failed: {error}"));
+                        log::eprint(format_args!("a client's connection failed: {error}"));
                     }
                 });
             }
             Err(error) => {
-                log::eprint(format_args!("cannot accept a toggle's connection: {error}"));
+                log::eprint(format_args!("cannot accept a client's connection: {error}"));
                 // Errors such as running out of file descriptors last a while; the pause keeps
                 // the loop from spinning through them.
                 thread::sleep(ACCEPT_RETRY);
