@@ -107,7 +107,8 @@ login. After a move of the binary, the shortcuts run the new path only from the 
 keeps an entry it already knows; `install-desktop` says so. The desktop's shortcut settings list them under
 copper-dictate, and a shortcut changed there stays changed when `install-desktop` runs again. It also writes the systemd
 user unit `$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset),
-enables it and restarts it, so a daemon already running gives way to this binary's. The daemon starts with every desktop
+enables it and restarts it, so a daemon the unit already runs gives way to this binary's; a daemon started by hand keeps
+the socket, and the run then fails and says to stop that one and restart the unit. The daemon starts with every desktop
 session (`graphical-session.target`), stops with it, and restarts after a crash. A second after the start,
 `install-desktop` checks that the daemon runs; when it does not, for one with an incomplete configuration, the run fails
 and names `journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a

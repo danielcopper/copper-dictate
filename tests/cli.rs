@@ -314,6 +314,32 @@ fn the_toggle_shortcut_prints_no_final_text_but_still_its_warnings_and_errors() 
 }
 
 #[test]
+fn install_desktop_names_a_daemon_the_unit_did_not_start_that_holds_the_socket() {
+    let sandbox = Sandbox::new("foreign-daemon");
+    let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _daemon = UnixListener::bind(&socket).unwrap();
+    sandbox.fake_program(
+        "systemctl",
+        "if [ \"$2\" = is-active ]; then echo failed; exit 3; fi",
+    );
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(&format!(
+            ", but the daemon is not running, since a daemon the unit did not start holds the \
+             socket {}: stop that one, then run `systemctl --user restart copper-dictate.service`\n",
+            socket.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn install_desktop_fails_when_the_unit_restarted_during_the_wait() {
     let sandbox = Sandbox::new("restarted-unit");
     sandbox.fake_program("systemctl", "if [ \"$2\" = show ]; then echo 2; fi");

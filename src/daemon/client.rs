@@ -61,6 +61,10 @@ pub(crate) fn run(
     }
 }
 
+pub(crate) fn listens(socket: &Path) -> bool {
+    connect(socket).is_ok()
+}
+
 fn warn_of_glitches(glitches: u32, err: &mut dyn Write) {
     let times = match glitches {
         0 => return,
@@ -75,13 +79,17 @@ fn warn_of_glitches(glitches: u32, err: &mut dyn Write) {
     );
 }
 
-fn send(socket: &Path, request: &Request) -> Result<Reply, ClientError> {
-    let stream = UnixStream::connect(socket).map_err(|error| match error.kind() {
+fn connect(socket: &Path) -> Result<UnixStream, ClientError> {
+    UnixStream::connect(socket).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             ClientError::NotRunning(socket.to_owned())
         }
         _ => ClientError::Io(error),
-    })?;
+    })
+}
+
+fn send(socket: &Path, request: &Request) -> Result<Reply, ClientError> {
+    let stream = connect(socket)?;
     write_message(&stream, request)?;
     match read_message(&mut BufReader::new(&stream)) {
         Ok(Some(reply)) => Ok(reply),
@@ -98,7 +106,7 @@ mod tests {
     use std::path::PathBuf;
     use std::thread;
 
-    use super::run;
+    use super::{listens, run};
     use crate::daemon::protocol::Request;
     use crate::test_support::TempDir;
 
@@ -205,6 +213,19 @@ mod tests {
                 socket.display()
             )
         );
+    }
+
+    #[test]
+    fn a_daemon_listens_only_where_a_socket_is_bound() {
+        let runtime_dir = TempDir::new();
+        let socket = runtime_dir.path().join("daemon.sock");
+        assert!(!listens(&socket));
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(listens(&socket));
+
+        drop(listener);
+        assert!(!listens(&socket));
     }
 
     #[test]

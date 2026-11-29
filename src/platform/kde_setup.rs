@@ -6,6 +6,7 @@ use std::thread;
 
 use thiserror::Error;
 
+use crate::daemon::{client, protocol};
 use crate::log;
 use crate::platform::{autostart, shortcuts};
 use crate::session::BoxError;
@@ -163,49 +164,63 @@ pub(crate) fn install_desktop(
         ),
     };
     programs.wait_for_start();
-    let written = written.unit.display();
+    check_daemon(env, programs, &written.unit, err)
+}
+
+fn check_daemon(
+    env: Env<'_>,
+    programs: &dyn SetupPrograms,
+    unit: &Path,
+    err: &mut dyn Write,
+) -> bool {
+    let written = unit.display();
     let journal = format!("`journalctl --user -u {}` shows why", autostart::UNIT);
-    match state(programs) {
-        Ok(State::Runs) => {
-            let _ = log::write(
-                err,
-                format_args!(
-                    "wrote, enabled and started {written}: the daemon runs and starts with every \
-                     desktop session",
+    let (runs, message) = match state(programs) {
+        Ok(State::Runs) => (
+            true,
+            format!(
+                "wrote, enabled and started {written}: the daemon runs and starts with every \
+                 desktop session"
+            ),
+        ),
+        Ok(State::Inactive) => match protocol::socket_path(env)
+            .ok()
+            .filter(|socket| client::listens(socket))
+        {
+            Some(socket) => (
+                false,
+                format!(
+                    "wrote, enabled and started {written}, but the daemon is not running, since a \
+                     daemon the unit did not start holds the socket {}: stop that one, then run \
+                     `systemctl --user restart {}`",
+                    socket.display(),
+                    autostart::UNIT,
                 ),
-            );
-            true
-        }
-        Ok(State::Inactive) => {
-            let _ = log::write(
-                err,
-                format_args!(
+            ),
+            None => (
+                false,
+                format!(
                     "wrote, enabled and started {written}, but the daemon is not running: {journal}"
                 ),
-            );
-            false
-        }
-        Ok(State::Restarted) => {
-            let _ = log::write(
-                err,
-                format_args!(
-                    "wrote, enabled and started {written}, but the daemon is not running: systemd \
-                     restarted it during the wait; {journal}"
-                ),
-            );
-            false
-        }
-        Err(error) => {
-            let _ = log::write(
-                err,
-                format_args!(
-                    "wrote, enabled and started {written}, but cannot check that the daemon runs: \
-                     {error}; {journal} if it does not"
-                ),
-            );
-            false
-        }
-    }
+            ),
+        },
+        Ok(State::Restarted) => (
+            false,
+            format!(
+                "wrote, enabled and started {written}, but the daemon is not running: systemd \
+                 restarted it during the wait; {journal}"
+            ),
+        ),
+        Err(error) => (
+            false,
+            format!(
+                "wrote, enabled and started {written}, but cannot check that the daemon runs: \
+                 {error}; {journal} if it does not"
+            ),
+        ),
+    };
+    let _ = log::write(err, message);
+    runs
 }
 
 enum State {
@@ -278,9 +293,11 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
 
     use super::{SetupPrograms, install_desktop};
+    use crate::daemon::protocol;
     use crate::session::BoxError;
     use crate::test_support::TempDir;
 
@@ -714,6 +731,45 @@ mod tests {
                     home.path()
                         .join(".config/systemd/user/copper-dictate.service")
                         .display()
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn a_daemon_the_unit_did_not_start_holding_the_socket_is_named_with_how_to_hand_over() {
+        let home = TempDir::new();
+        let runtime = home.path().join("runtime");
+        let socket = protocol::socket_path(&|name: &str| {
+            (name == "XDG_RUNTIME_DIR").then(|| OsString::from(&runtime))
+        })
+        .unwrap();
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _daemon = UnixListener::bind(&socket).unwrap();
+        let programs = FakePrograms {
+            inactive: true,
+            ..FakePrograms::default()
+        };
+
+        let (succeeded, err) = install(
+            &[("HOME", home.path()), ("XDG_RUNTIME_DIR", &runtime)],
+            Path::new(BINARY),
+            &programs,
+        );
+
+        assert!(!succeeded);
+        assert_eq!(
+            err.lines().last(),
+            Some(
+                format!(
+                    "copper-dictate: wrote, enabled and started {}, but the daemon is not running, \
+                     since a daemon the unit did not start holds the socket {}: stop that one, \
+                     then run `systemctl --user restart copper-dictate.service`",
+                    home.path()
+                        .join(".config/systemd/user/copper-dictate.service")
+                        .display(),
+                    socket.display(),
                 )
                 .as_str()
             )
