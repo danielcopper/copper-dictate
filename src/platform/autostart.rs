@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const UNIT: &str = "copper-dictate.service";
+
+/// Long enough for systemd to have restarted a daemon that fails at its start, since the unit
+/// keeps the default `RestartSec` of 100 ms.
+pub(crate) const START_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) fn unit_path(config_home: &Path) -> PathBuf {
     config_home.join("systemd").join("user").join(UNIT)

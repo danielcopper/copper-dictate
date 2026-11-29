@@ -3,7 +3,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
 
 use thiserror::Error;
 
@@ -11,9 +10,6 @@ use crate::log;
 use crate::platform::{autostart, shortcuts};
 use crate::session::BoxError;
 use crate::xdg::{self, Env};
-
-/// Long enough for a daemon that fails at its start to have used up systemd's restarts.
-const START_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
 enum InstallError {
@@ -64,7 +60,7 @@ impl SetupPrograms for SystemPrograms {
     }
 
     fn wait_for_start(&self) {
-        thread::sleep(START_WAIT);
+        thread::sleep(autostart::START_WAIT);
     }
 
     fn is_active(&self, unit: &str) -> Result<bool, BoxError> {
