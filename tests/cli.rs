@@ -482,7 +482,7 @@ fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_inser
     sandbox.write_config();
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     let expected = [
-        "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only toggle's output\n".to_owned(),
+        "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only the output of a toggle run without --no-print\n".to_owned(),
         format!("copper-dictate: listening at {}\n", socket.display()),
     ];
 

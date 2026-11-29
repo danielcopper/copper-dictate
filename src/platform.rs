@@ -21,7 +21,8 @@ use crate::xdg::Env;
 pub(crate) use autostart::UNIT;
 pub(crate) use kde_setup::{SystemPrograms, install_desktop};
 
-/// Where the desktop offers no way to insert: the final text reaches only `toggle`'s output.
+/// Where the desktop offers no way to insert: the final text reaches only the output of a
+/// `toggle` run without `--no-print`.
 pub(crate) struct NoInsertion;
 
 impl Insertion for NoInsertion {
@@ -47,7 +48,8 @@ pub(crate) fn insertion(env: Env<'_>, config: &InsertionConfig) -> Box<dyn Inser
 
 fn cannot_insert(reason: impl Display) {
     log::eprint(format_args!(
-        "cannot insert at the cursor: {reason}; the final text reaches only toggle's output"
+        "cannot insert at the cursor: {reason}; the final text reaches only the output of a \
+         toggle run without --no-print"
     ));
 }
 
