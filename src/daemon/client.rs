@@ -6,12 +6,14 @@ use thiserror::Error;
 
 use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_message};
 use crate::log;
+use crate::platform;
 
 #[derive(Debug, Error)]
 enum ClientError {
     #[error(
         "the daemon is not running (no daemon listens at {0}); start it with `systemctl --user start \
-         copper-dictate` after `copper-dictate install-desktop`, or with `copper-dictate daemon`"
+         {unit}` if `copper-dictate install-desktop` set it up, or with `copper-dictate daemon`",
+        unit = platform::UNIT
     )]
     NotRunning(PathBuf),
     #[error("the daemon closed the connection without an answer; is it still running?")]
@@ -198,8 +200,8 @@ mod tests {
             String::from_utf8(err).unwrap(),
             format!(
                 "copper-dictate: the daemon is not running (no daemon listens at {}); start it with \
-                 `systemctl --user start copper-dictate` after `copper-dictate install-desktop`, or \
-                 with `copper-dictate daemon`\n",
+                 `systemctl --user start copper-dictate.service` if `copper-dictate install-desktop` \
+                 set it up, or with `copper-dictate daemon`\n",
                 socket.display()
             )
         );

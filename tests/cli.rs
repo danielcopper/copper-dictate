@@ -20,8 +20,6 @@ impl Sandbox {
         &self.0
     }
 
-    /// Writes `script` as the program `name` to the sandbox's `bin` directory, the only one
-    /// `install_desktop` puts on `PATH`.
     fn fake_program(&self, name: &str, script: &str) {
         let bin = self.path().join("bin");
         fs::create_dir_all(&bin).unwrap();

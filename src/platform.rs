@@ -18,6 +18,7 @@ use crate::log;
 use crate::session::Insertion;
 use crate::xdg::Env;
 
+pub(crate) use autostart::UNIT;
 pub(crate) use kde_setup::{SystemPrograms, install_desktop};
 
 /// Where the desktop offers no way to insert: the final text reaches only `toggle`'s output.
