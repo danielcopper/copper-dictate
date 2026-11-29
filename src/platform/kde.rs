@@ -43,13 +43,15 @@ impl PasteError {
 #[derive(Debug, Error)]
 enum Trouble {
     #[error(
-        "cannot insert this final text at the cursor: {0}; it reaches only the output of a toggle \
-         run without --no-print, and the next dictation tries again"
+        "cannot insert this final text at the cursor: {0}; it reaches only {output}, and the next \
+         dictation tries again",
+        output = platform::PRINTING_TOGGLE_OUTPUT
     )]
     NotPasted(PasteError),
     #[error(
-        "the paste key was sent, but then {0}; if the final text is not at the cursor, only the \
-         output of a toggle run without --no-print has it"
+        "the paste key was sent, but then {0}; if the final text is not at the cursor, only \
+         {output} has it",
+        output = platform::PRINTING_TOGGLE_OUTPUT
     )]
     AfterTheKey(PasteError),
     #[error("the {0}'s previous contents do not come back after the insertion: {1}")]
