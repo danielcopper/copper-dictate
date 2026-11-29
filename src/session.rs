@@ -549,6 +549,44 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_transcription_that_ends_during_the_next_one_returns_cancelled_and_inserts_nothing()
+     {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let (final_server, release) =
+            FakeFinalServer::answering(&[Ok("discarded"), Ok("next")]).held();
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(final_server),
+            Box::new(insertion),
+            NO_LIMIT,
+        );
+        session.toggle();
+        let cancelled = thread::spawn({
+            let session = session.clone();
+            move || session.toggle()
+        });
+        wait_until(|| received.lock().unwrap().len() == 1);
+        session.cancel();
+        assert_eq!(session.toggle(), Outcome::Started);
+        let next = thread::spawn({
+            let session = session.clone();
+            move || session.toggle()
+        });
+        wait_until(|| received.lock().unwrap().len() == 2);
+
+        release.send(()).unwrap();
+        assert_eq!(cancelled.join().unwrap(), Outcome::Cancelled);
+        assert!(inserted.lock().unwrap().is_empty());
+        release.send(()).unwrap();
+
+        assert_eq!(next.join().unwrap(), text("next"));
+        assert_eq!(*inserted.lock().unwrap(), ["next"]);
+    }
+
+    #[test]
     fn a_cancel_with_no_dictation_cancels_nothing() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server = FakeFinalServer::answering(&[Ok("kept")]);
