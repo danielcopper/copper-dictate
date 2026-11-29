@@ -509,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn a_second_run_with_the_same_binary_in_a_path_that_needs_quoting_says_nothing_of_the_next_login()
+     {
+        let home = TempDir::new();
+        let programs = FakePrograms::default();
+        let binary = Path::new("/opt/my apps/copper-dictate");
+        install(&[("HOME", home.path())], binary, &programs);
+
+        let (succeeded, err) = install(&[("HOME", home.path())], binary, &programs);
+
+        assert!(succeeded, "{err}");
+        assert!(!err.contains("next login"), "{err}");
+    }
+
+    #[test]
     fn the_run_says_what_it_wrote_and_that_the_daemon_runs_and_the_shortcuts_are_bound() {
         let home = TempDir::new();
         let data = home.path().join("data");
