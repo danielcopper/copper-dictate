@@ -1,7 +1,13 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+
+/// A fake `systemctl` that succeeds and reports no restarts.
+const SYSTEMCTL_OK: &str = "if [ \"$2\" = show ]; then echo 0; fi";
 
 /// A directory standing in for `HOME`, `XDG_CONFIG_HOME` and `XDG_RUNTIME_DIR`, removed on drop.
 struct Sandbox(PathBuf);
@@ -19,8 +25,35 @@ impl Sandbox {
         &self.0
     }
 
+    fn fake_program(&self, name: &str, script: &str) {
+        let bin = self.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = bin.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Runs `install-desktop` with only the sandbox's `bin` directory on `PATH`.
+    fn install_desktop(&self) -> Output {
+        self.command(&["install-desktop"])
+            .env("PATH", self.path().join("bin"))
+            .output()
+            .unwrap()
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
+    }
+
+    /// Writes a configuration the daemon starts with, its final server unreachable.
+    fn write_config(&self) {
+        let config = self.path().join("config/copper-dictate/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            "[final]\nendpoint = \"http://127.0.0.1:9/v1/audio/transcriptions\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -72,6 +105,284 @@ fn toggle_without_a_running_daemon_fails_and_says_so() {
 }
 
 #[test]
+fn cancel_without_a_running_daemon_fails_and_says_so() {
+    let sandbox = Sandbox::new("cancel");
+
+    let output = sandbox.run(&["cancel"]);
+
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("the daemon is not running"), "{stderr}");
+}
+
+#[test]
+fn install_desktop_names_this_binary_restarts_the_unit_rebuilds_the_application_database_and_checks_the_daemon()
+ {
+    let sandbox = Sandbox::new("install-desktop");
+    let calls = sandbox.path().join("calls");
+    for program in ["systemctl", "kbuildsycoca6"] {
+        sandbox.fake_program(
+            program,
+            &format!(
+                "echo {program} \"$@\" >> '{}'\n{SYSTEMCTL_OK}",
+                calls.display()
+            ),
+        );
+    }
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("next login"), "{stderr}");
+    let binary = env!("CARGO_BIN_EXE_copper-dictate");
+    let entry = fs::read_to_string(
+        sandbox
+            .path()
+            .join(".local/share/applications/copper-dictate.desktop"),
+    )
+    .unwrap();
+    assert!(
+        entry.contains(&format!("\nExec={binary} toggle --no-print\n")),
+        "{entry}"
+    );
+    assert!(
+        entry.contains(&format!("\nExec={binary} cancel\n")),
+        "{entry}"
+    );
+    let unit = fs::read_to_string(
+        sandbox
+            .path()
+            .join("config/systemd/user/copper-dictate.service"),
+    )
+    .unwrap();
+    assert!(
+        unit.contains(&format!("\nExecStart={binary} daemon\n")),
+        "{unit}"
+    );
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        "systemctl --user enable copper-dictate.service\n\
+         systemctl --user restart copper-dictate.service\n\
+         kbuildsycoca6\n\
+         systemctl --user is-active copper-dictate.service\n\
+         systemctl --user show -p NRestarts --value copper-dictate.service\n"
+    );
+}
+
+#[test]
+fn install_desktop_without_kbuildsycoca6_succeeds_and_says_the_shortcuts_work_from_the_next_login()
+{
+    let sandbox = Sandbox::new("no-sycoca");
+    sandbox.fake_program("systemctl", SYSTEMCTL_OK);
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "from the next login, since KDE's application database could not be rebuilt: cannot run kbuildsycoca6:"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_with_a_failing_kbuildsycoca6_succeeds_and_says_the_shortcuts_work_from_the_next_login()
+ {
+    let sandbox = Sandbox::new("failing-sycoca");
+    sandbox.fake_program("systemctl", SYSTEMCTL_OK);
+    sandbox.fake_program("kbuildsycoca6", "echo 'no database here' >&2\nexit 1");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "from the next login, since KDE's application database could not be rebuilt: \
+             `kbuildsycoca6` failed (exit status: 1): no database here\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_fails_when_systemctl_fails_and_says_why() {
+    let sandbox = Sandbox::new("failing-systemctl");
+    sandbox.fake_program("systemctl", "echo 'no user manager' >&2\nexit 1");
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(
+            "`systemctl --user enable copper-dictate.service` failed (exit status: 1): no user manager\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_fails_when_the_daemon_is_not_active_after_its_start_and_names_the_journal() {
+    let sandbox = Sandbox::new("inactive-unit");
+    sandbox.fake_program(
+        "systemctl",
+        "if [ \"$2\" = is-active ]; then echo failed; exit 3; fi",
+    );
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(
+            ", but the daemon is not running: `journalctl --user -u copper-dictate.service` shows why\n"
+        ),
+        "{stderr}"
+    );
+}
+
+/// Answers each connection at the sandbox's socket with the next answer, after reading its request.
+fn fake_daemon(sandbox: &Sandbox, answers: &'static [&'static str]) -> thread::JoinHandle<()> {
+    let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            BufReader::new(&stream)
+                .read_line(&mut String::new())
+                .unwrap();
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+    })
+}
+
+#[test]
+fn the_toggle_shortcut_prints_no_final_text_but_still_its_warnings_and_errors() {
+    let sandbox = Sandbox::new("shortcut-toggle");
+    sandbox.fake_program("systemctl", SYSTEMCTL_OK);
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+    assert!(sandbox.install_desktop().status.success());
+    let entry = fs::read_to_string(
+        sandbox
+            .path()
+            .join(".local/share/applications/copper-dictate.desktop"),
+    )
+    .unwrap();
+    let section = entry.split("[Desktop Action toggle]").nth(1).unwrap();
+    let exec = section
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))
+        .unwrap();
+    let arguments: Vec<&str> = exec
+        .strip_prefix(env!("CARGO_BIN_EXE_copper-dictate"))
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    let daemon = fake_daemon(
+        &sandbox,
+        &[
+            "{\"event\":\"text\",\"text\":\"a dictated secret\",\"glitches\":1}\n",
+            "{\"event\":\"error\",\"message\":\"the final server failed\"}\n",
+        ],
+    );
+
+    let text = sandbox.run(&arguments);
+    let error = sandbox.run(&arguments);
+
+    daemon.join().unwrap();
+    assert!(text.status.success());
+    assert_eq!(text.stdout, b"");
+    assert_eq!(
+        String::from_utf8(text.stderr).unwrap(),
+        "copper-dictate: warning: the microphone glitched once during the recording; parts of \
+         the audio may be missing\n"
+    );
+    assert!(!error.status.success());
+    assert_eq!(error.stdout, b"");
+    assert_eq!(
+        String::from_utf8(error.stderr).unwrap(),
+        "copper-dictate: the final server failed\n"
+    );
+}
+
+#[test]
+fn install_desktop_names_a_daemon_the_unit_did_not_start_that_holds_the_socket() {
+    let sandbox = Sandbox::new("foreign-daemon");
+    let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _daemon = UnixListener::bind(&socket).unwrap();
+    sandbox.fake_program(
+        "systemctl",
+        "if [ \"$2\" = is-active ]; then echo failed; exit 3; fi",
+    );
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(&format!(
+            ", but the daemon is not running, since a daemon the unit did not start holds the \
+             socket {}: stop that one, then run `systemctl --user restart copper-dictate.service`\n",
+            socket.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_fails_when_the_unit_restarted_during_the_wait() {
+    let sandbox = Sandbox::new("restarted-unit");
+    sandbox.fake_program("systemctl", "if [ \"$2\" = show ]; then echo 2; fi");
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(
+            ", but the daemon is not running: systemd restarted it during the wait; \
+             `journalctl --user -u copper-dictate.service` shows why\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_checks_the_daemon_only_after_the_wait() {
+    let sandbox = Sandbox::new("start-wait");
+    let stamp = sandbox.path().join("restarted-at");
+    sandbox.fake_program(
+        "systemctl",
+        &format!(
+            "case \"$2\" in\n\
+             restart) /usr/bin/date +%s%N > '{stamp}' ;;\n\
+             is-active) read -r restarted < '{stamp}'\n\
+             [ $(( $(/usr/bin/date +%s%N) - restarted )) -ge 900000000 ] || exit 3 ;;\n\
+             show) echo 0 ;;\n\
+             esac",
+            stamp = stamp.display()
+        ),
+    );
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}
+
+#[test]
 fn toggle_without_a_runtime_directory_fails_and_says_why() {
     let sandbox = Sandbox::new("no-runtime");
 
@@ -120,7 +431,16 @@ fn the_daemon_does_not_start_with_a_missing_field_and_names_it() {
 }
 
 /// The daemon's stderr up to the line that says where it listens, after which it is stopped.
-fn lines_until_listening(mut daemon: Command) -> Vec<String> {
+fn lines_until_listening(daemon: Command) -> Vec<String> {
+    let (mut daemon, lines) = start_daemon(daemon);
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    lines
+}
+
+/// Starts the daemon and waits until it says where it listens: the daemon, and its stderr
+/// up to that line.
+fn start_daemon(mut daemon: Command) -> (Child, Vec<String>) {
     let mut daemon = daemon.stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = BufReader::new(daemon.stderr.take().unwrap());
     let mut lines = Vec::new();
@@ -135,24 +455,34 @@ fn lines_until_listening(mut daemon: Command) -> Vec<String> {
             break;
         }
     }
+    (daemon, lines)
+}
+
+#[test]
+fn cancel_with_no_dictation_fails_and_says_there_is_nothing_to_cancel() {
+    let sandbox = Sandbox::new("cancel-nothing");
+    sandbox.write_config();
+    let (mut daemon, _) = start_daemon(sandbox.command(&["daemon"]));
+
+    let output = sandbox.run(&["cancel"]);
+
     daemon.kill().unwrap();
     daemon.wait().unwrap();
-    lines
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "copper-dictate: there is no dictation to cancel\n"
+    );
 }
 
 #[test]
 fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_insert() {
     let sandbox = Sandbox::new("no-wayland");
-    let config = sandbox.path().join("config/copper-dictate/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(
-        &config,
-        "[final]\nendpoint = \"http://127.0.0.1:9/v1/audio/transcriptions\"\nmodel = \"m\"\n",
-    )
-    .unwrap();
+    sandbox.write_config();
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     let expected = [
-        "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only toggle's output\n".to_owned(),
+        "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only the output of a toggle run without --no-print\n".to_owned(),
         format!("copper-dictate: listening at {}\n", socket.display()),
     ];
 

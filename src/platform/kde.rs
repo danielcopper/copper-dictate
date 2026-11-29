@@ -43,13 +43,15 @@ impl PasteError {
 #[derive(Debug, Error)]
 enum Trouble {
     #[error(
-        "cannot insert this final text at the cursor: {0}; it reaches only toggle's output, and \
-         the next dictation tries again"
+        "cannot insert this final text at the cursor: {0}; it reaches only {output}, and the next \
+         dictation tries again",
+        output = platform::PRINTING_TOGGLE_OUTPUT
     )]
     NotPasted(PasteError),
     #[error(
-        "the paste key was sent, but then {0}; if the final text is not at the cursor, toggle's \
-         output has it"
+        "the paste key was sent, but then {0}; if the final text is not at the cursor, only \
+         {output} has it",
+        output = platform::PRINTING_TOGGLE_OUTPUT
     )]
     AfterTheKey(PasteError),
     #[error("the {0}'s previous contents do not come back after the insertion: {1}")]
@@ -1080,6 +1082,19 @@ mod tests {
                 "connect the clipboard",
             ]
         );
+    }
+
+    #[test]
+    fn a_text_that_may_not_be_at_the_cursor_is_said_to_reach_only_a_toggle_that_prints_it() {
+        let failed = || PasteError::from(KeyboardError::Paused);
+
+        for trouble in [Trouble::NotPasted(failed()), Trouble::AfterTheKey(failed())] {
+            let message = trouble.to_string();
+            assert!(
+                message.contains("only the output of a toggle run without --no-print"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

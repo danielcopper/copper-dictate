@@ -1,5 +1,5 @@
+pub(crate) mod client;
 pub(crate) mod protocol;
-pub(crate) mod toggle;
 
 use std::fs;
 use std::io::{self, BufReader};
@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_message};
 use crate::log;
-use crate::session::{Outcome, Session};
+use crate::session::{Cancelled, Outcome, Session};
 use crate::xdg;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -36,7 +36,7 @@ pub(crate) fn bind(socket: &Path) -> Result<UnixListener, BindError> {
     }
     match UnixListener::bind(socket) {
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            if UnixStream::connect(socket).is_ok() {
+            if protocol::listens(socket) {
                 return Err(BindError::AlreadyRunning(socket.to_owned()));
             }
             fs::remove_file(socket).map_err(io_error)?;
@@ -60,12 +60,12 @@ fn serve_connections(
                 let session = Arc::clone(session);
                 thread::spawn(move || {
                     if let Err(error) = handle(&connection, &session) {
-                        log::eprint(format_args!("a toggle's connection failed: {error}"));
+                        log::eprint(format_args!("a client's connection failed: {error}"));
                     }
                 });
             }
             Err(error) => {
-                log::eprint(format_args!("cannot accept a toggle's connection: {error}"));
+                log::eprint(format_args!("cannot accept a client's connection: {error}"));
                 // Errors such as running out of file descriptors last a while; the pause keeps
                 // the loop from spinning through them.
                 thread::sleep(ACCEPT_RETRY);
@@ -78,6 +78,9 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
     let outcome = match read_message::<Request>(&mut BufReader::new(connection)) {
         Ok(None) => return Ok(()),
         Ok(Some(Request::Toggle)) => session.toggle(),
+        Ok(Some(Request::Cancel)) => {
+            return write_message(connection, &cancel_reply(session.cancel()));
+        }
         Err(ReadError::Io(error)) => return Err(error),
         Err(ReadError::Json(error)) => {
             return write_message(
@@ -97,6 +100,9 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
         Outcome::Refused(message) | Outcome::Done(Err(message)) => Reply::Error {
             message: message.clone(),
         },
+        Outcome::Cancelled => Reply::Error {
+            message: "the dictation was cancelled, so its final text is discarded".to_owned(),
+        },
     };
     let Err(error) = write_message(connection, &reply) else {
         return Ok(());
@@ -106,7 +112,7 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
     };
     if session.keep(transcript) {
         log::eprint(
-            "the toggle went away before its final text or failure arrived; the next toggle prints it",
+            "the toggle went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print",
         );
     } else {
         log::eprint(
@@ -114,6 +120,23 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+fn cancel_reply(cancelled: Option<Cancelled>) -> Reply {
+    let message = match cancelled {
+        Some(Cancelled::Recording) => "the recording is discarded",
+        Some(Cancelled::FinalText) => {
+            "the dictation is cancelled; its final text will not be inserted"
+        }
+        None => {
+            return Reply::Error {
+                message: "there is no dictation to cancel".to_owned(),
+            };
+        }
+    };
+    Reply::Cancelled {
+        message: message.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -128,8 +151,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{BindError, bind, serve, serve_connections};
-    use crate::daemon::protocol::socket_path;
-    use crate::daemon::toggle;
+    use crate::daemon::client;
+    use crate::daemon::protocol::{Request, socket_path};
     use crate::servers::final_server::HttpFinalServer;
     use crate::session::{Outcome, Session};
     use crate::test_support::{
@@ -153,9 +176,18 @@ mod tests {
 
         /// Runs `copper-dictate toggle` against this daemon: (succeeded, stdout, stderr).
         fn toggle(&self) -> (bool, String, String) {
+            self.send(&Request::Toggle)
+        }
+
+        /// Runs `copper-dictate cancel` against this daemon: (succeeded, stdout, stderr).
+        fn cancel(&self) -> (bool, String, String) {
+            self.send(&Request::Cancel)
+        }
+
+        fn send(&self, request: &Request) -> (bool, String, String) {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let succeeded = toggle::run(&socket_in(&self.runtime_dir), &mut out, &mut err);
+            let succeeded = client::run(&socket_in(&self.runtime_dir), request, &mut out, &mut err);
             (
                 succeeded,
                 String::from_utf8(out).unwrap(),
@@ -233,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_that_reaches_the_limit_stops_by_itself_and_its_text_is_printed() {
+    fn a_recording_that_reaches_the_limit_sends_nothing_until_the_next_toggle_prints_its_text() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"cut at the limit"}"#.to_owned())]);
         let (microphone, events) = FakeMicrophone::new(tone(1));
         let daemon = Daemon::start(test_session(
@@ -245,20 +277,183 @@ mod tests {
         daemon.toggle();
         assert_eq!(events.recv_timeout(Duration::from_secs(10)), Ok("start"));
         assert_eq!(events.recv_timeout(Duration::from_secs(10)), Ok("stop"));
-        let request = fake.requests.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(
-            decode(&request.multipart().pop().unwrap().data).samples,
-            tone(1)
+        assert!(
+            fake.requests
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "nothing is sent at the limit"
         );
 
         assert_eq!(
             daemon.toggle(),
             (true, "cut at the limit\n".to_owned(), String::new())
         );
+        let request = fake.requests.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            decode(&request.multipart().pop().unwrap().data).samples,
+            tone(1)
+        );
         assert!(
             events.try_recv().is_err(),
             "the toggle started no new recording"
         );
+    }
+
+    #[test]
+    fn cancel_during_a_recording_discards_it_and_says_so() {
+        let fake = FakeHttpServer::start(vec![(200, r#"{"text":"next"}"#.to_owned())]);
+        let (microphone, events) = FakeMicrophone::new(tone(1));
+        let daemon = Daemon::start(test_session(
+            Box::new(microphone),
+            Box::new(http_final_server(&fake.url)),
+            NO_LIMIT,
+        ));
+        daemon.toggle();
+
+        assert_eq!(
+            daemon.cancel(),
+            (
+                true,
+                String::new(),
+                "copper-dictate: the recording is discarded\n".to_owned()
+            )
+        );
+
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["start", "stop"]);
+        let (started, out, _) = daemon.toggle();
+        assert!(
+            started && out.is_empty(),
+            "the next toggle starts a recording"
+        );
+        daemon.toggle();
+        assert_eq!(
+            fake.requests
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .path,
+            "/v1/audio/transcriptions"
+        );
+        assert!(
+            fake.requests.try_recv().is_err(),
+            "only the dictation after the cancel was sent"
+        );
+    }
+
+    #[test]
+    fn cancel_at_the_limit_discards_the_waiting_recording() {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let final_server = FakeFinalServer::answering(&[]);
+        let received = final_server.received.clone();
+        let session = test_session(
+            Box::new(microphone),
+            Box::new(final_server),
+            Duration::from_millis(50),
+        );
+        let daemon = Daemon::start(Arc::clone(&session));
+        daemon.toggle();
+        wait_until(|| session.waits_at_the_limit());
+
+        assert_eq!(
+            daemon.cancel(),
+            (
+                true,
+                String::new(),
+                "copper-dictate: the recording is discarded\n".to_owned()
+            )
+        );
+        assert!(!daemon.cancel().0, "nothing is left to cancel");
+        assert!(received.lock().unwrap().is_empty());
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["start", "stop"]);
+    }
+
+    #[test]
+    fn cancel_during_the_transcription_withholds_its_text_from_the_stop_and_from_the_next_toggle() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let (final_server, release) = FakeFinalServer::answering(&[Ok("discarded")]).held();
+        let received = final_server.received.clone();
+        let session = test_session(Box::new(microphone), Box::new(final_server), NO_LIMIT);
+        let daemon = Arc::new(Daemon::start(Arc::clone(&session)));
+        daemon.toggle();
+        let stopping = thread::spawn({
+            let daemon = Arc::clone(&daemon);
+            move || daemon.toggle()
+        });
+        wait_until(|| !received.lock().unwrap().is_empty());
+
+        assert_eq!(
+            daemon.cancel(),
+            (
+                true,
+                String::new(),
+                "copper-dictate: the dictation is cancelled; its final text will not be inserted\n"
+                    .to_owned()
+            )
+        );
+        release.send(()).unwrap();
+
+        assert_eq!(
+            stopping.join().unwrap(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: the dictation was cancelled, so its final text is discarded\n"
+                    .to_owned()
+            )
+        );
+        assert!(!session.holds_a_transcript());
+    }
+
+    #[test]
+    fn a_stop_whose_dictation_was_cancelled_is_not_kept_when_its_toggle_went_away() {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let (final_server, release) = FakeFinalServer::answering(&[Ok("discarded")]).held();
+        let received = final_server.received.clone();
+        let session = test_session(Box::new(microphone), Box::new(final_server), NO_LIMIT);
+        let daemon = Daemon::start(Arc::clone(&session));
+        daemon.toggle();
+        let gone = thread::spawn({
+            let session = Arc::clone(&session);
+            move || toggle_and_go_away(&session)
+        });
+        wait_until(|| !received.lock().unwrap().is_empty());
+        daemon.cancel();
+
+        release.send(()).unwrap();
+        gone.join().unwrap();
+
+        assert!(!session.holds_a_transcript());
+        assert_eq!(
+            daemon.toggle(),
+            (
+                true,
+                String::new(),
+                "copper-dictate: recording; toggle again to stop\n".to_owned()
+            )
+        );
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            ["start", "stop", "start"]
+        );
+    }
+
+    #[test]
+    fn cancel_with_no_dictation_fails_and_says_there_is_nothing_to_cancel() {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let daemon = Daemon::start(test_session(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            NO_LIMIT,
+        ));
+
+        assert_eq!(
+            daemon.cancel(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: there is no dictation to cancel\n".to_owned()
+            )
+        );
+        assert!(events.try_recv().is_err(), "no recording started");
     }
 
     #[test]
@@ -393,7 +588,7 @@ mod tests {
         );
         let daemon = Daemon::start(Arc::clone(&session));
         daemon.toggle();
-        wait_until(|| session.holds_a_transcript());
+        wait_until(|| session.waits_at_the_limit());
 
         assert_eq!(
             daemon.toggle(),

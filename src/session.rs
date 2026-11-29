@@ -75,13 +75,31 @@ pub(crate) enum Outcome {
     /// The toggle changed nothing: no recording started, or a transcription still runs.
     Refused(String),
     Done(Transcript),
+    /// A cancel discarded the dictation while its final text was on the way.
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancelled {
+    Recording,
+    /// The final text of a transcription that still runs to its end.
+    FinalText,
 }
 
 enum State {
     Idle,
-    Recording { id: u64, capture: Box<dyn Capture> },
-    Stopping,
-    AtLimit { waiter: bool },
+    Recording {
+        id: u64,
+        capture: Box<dyn Capture>,
+    },
+    /// The microphone stopped at the limit; the next toggle transcribes the recording.
+    AtLimit {
+        id: u64,
+        stopped: Result<Stopped, String>,
+    },
+    Transcribing {
+        id: u64,
+    },
     Finished(Transcript),
 }
 
@@ -132,24 +150,43 @@ impl Session {
         let mut shared = self.lock();
         match mem::replace(&mut shared.state, State::Idle) {
             State::Idle => self.start(shared),
-            State::Recording { capture, .. } => {
-                shared.state = State::Stopping;
+            State::Recording { id, capture } => {
+                shared.state = State::Transcribing { id };
                 drop(shared);
                 self.changed.notify_all();
-                let transcript = self.finish(capture);
-                self.set(State::Idle);
-                Outcome::Done(transcript)
+                self.transcribe(id, stop(capture))
             }
-            State::AtLimit { waiter: false } => {
-                shared.state = State::AtLimit { waiter: true };
-                Outcome::Done(self.wait_for_transcript(shared))
+            State::AtLimit { id, stopped } => {
+                shared.state = State::Transcribing { id };
+                drop(shared);
+                self.transcribe(id, stopped)
             }
-            busy @ (State::Stopping | State::AtLimit { waiter: true }) => {
+            busy @ State::Transcribing { .. } => {
                 shared.state = busy;
                 Outcome::Refused("a transcription is already in progress".to_owned())
             }
             State::Finished(transcript) => Outcome::Done(transcript),
         }
+    }
+
+    /// Discards the running dictation; `None` when there is none.
+    pub(crate) fn cancel(&self) -> Option<Cancelled> {
+        let mut shared = self.lock();
+        let cancelled = match mem::replace(&mut shared.state, State::Idle) {
+            State::Recording { capture, .. } => {
+                let _discarded = capture.stop();
+                Cancelled::Recording
+            }
+            State::AtLimit { .. } => Cancelled::Recording,
+            State::Transcribing { .. } => Cancelled::FinalText,
+            other @ (State::Idle | State::Finished(_)) => {
+                shared.state = other;
+                return None;
+            }
+        };
+        drop(shared);
+        self.changed.notify_all();
+        Some(cancelled)
     }
 
     /// Holds a transcript whose toggle went away for the next toggle; false when a new
@@ -166,6 +203,11 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn holds_a_transcript(&self) -> bool {
         matches!(self.lock().state, State::Finished(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_at_the_limit(&self) -> bool {
+        matches!(self.lock().state, State::AtLimit { .. })
     }
 
     fn start(self: &Arc<Self>, mut shared: MutexGuard<'_, Shared>) -> Outcome {
@@ -191,43 +233,42 @@ impl Session {
                 shared.recording_id() == Some(id)
             })
             .unwrap_or_else(PoisonError::into_inner);
-        let capture = match mem::replace(&mut shared.state, State::AtLimit { waiter: false }) {
+        match mem::replace(&mut shared.state, State::Idle) {
             State::Recording {
                 id: current,
                 capture,
-            } if current == id => capture,
-            other => {
-                shared.state = other;
-                return;
+            } if current == id => {
+                shared.state = State::AtLimit {
+                    id,
+                    stopped: stop(capture),
+                };
             }
-        };
-        drop(shared);
-        let transcript = self.finish(capture);
-        self.set(State::Finished(transcript));
-    }
-
-    fn wait_for_transcript(&self, mut shared: MutexGuard<'_, Shared>) -> Transcript {
-        loop {
-            match mem::replace(&mut shared.state, State::Idle) {
-                State::Finished(transcript) => return transcript,
-                other => {
-                    shared.state = other;
-                    shared = self
-                        .changed
-                        .wait(shared)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-            }
+            other => shared.state = other,
         }
     }
 
-    fn finish(&self, capture: Box<dyn Capture>) -> Transcript {
+    /// Sends the recording and inserts its final text, unless a cancel discarded the
+    /// dictation meanwhile.
+    fn transcribe(&self, id: u64, stopped: Result<Stopped, String>) -> Outcome {
+        let transcript = stopped.and_then(|stopped| self.final_text(stopped));
+        let mut shared = self.lock();
+        if !matches!(shared.state, State::Transcribing { id: current } if current == id) {
+            return Outcome::Cancelled;
+        }
+        shared.state = State::Idle;
+        if let Ok(final_text) = &transcript
+            && let Some(inserted) = insertable(&final_text.text)
+        {
+            self.insertion.insert(inserted);
+        }
+        Outcome::Done(transcript)
+    }
+
+    fn final_text(&self, stopped: Stopped) -> Transcript {
         let Stopped {
             recording,
             glitches,
-        } = capture
-            .stop()
-            .map_err(|error| format!("the recording failed: {error}"))?;
+        } = stopped;
         if recording.samples.is_empty() {
             return Err("the microphone delivered no audio, so nothing was sent".to_owned());
         }
@@ -235,15 +276,7 @@ impl Session {
             .final_server
             .transcribe(&recording)
             .map_err(|error| format!("the final server failed: {error}"))?;
-        if let Some(inserted) = insertable(&text) {
-            self.insertion.insert(inserted);
-        }
         Ok(FinalText { text, glitches })
-    }
-
-    fn set(&self, state: State) {
-        self.lock().state = state;
-        self.changed.notify_all();
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -251,12 +284,18 @@ impl Session {
     }
 }
 
+fn stop(capture: Box<dyn Capture>) -> Result<Stopped, String> {
+    capture
+        .stop()
+        .map_err(|error| format!("the recording failed: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{AudioSource, FinalText, Outcome, Recording, Session, insertable};
+    use super::{AudioSource, Cancelled, FinalText, Outcome, Recording, Session, insertable};
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, MicrophoneThatStops,
         test_session, wait_until,
@@ -317,53 +356,251 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_that_reaches_the_limit_stops_and_is_transcribed_by_itself() {
+    fn a_recording_that_reaches_the_limit_stops_the_microphone_and_sends_and_inserts_nothing() {
         let (microphone, events) = FakeMicrophone::new(vec![7; 100]);
-        let final_server = FakeFinalServer::answering(&[Ok("at the limit")]);
+        let final_server = FakeFinalServer::answering(&[]);
         let received = final_server.received.clone();
-        let session = test_session(
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
             Box::new(microphone),
             Box::new(final_server),
+            Box::new(insertion),
             Duration::from_millis(50),
         );
 
         assert_eq!(session.toggle(), Outcome::Started);
         assert_eq!(events.recv_timeout(WAIT), Ok("start"));
         assert_eq!(events.recv_timeout(WAIT), Ok("stop"));
-        wait_until(|| !received.lock().unwrap().is_empty());
+        thread::sleep(Duration::from_millis(100));
+
+        assert!(session.waits_at_the_limit());
+        assert!(received.lock().unwrap().is_empty());
+        assert!(inserted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_toggle_after_the_limit_sends_the_recording_and_inserts_its_final_text() {
+        let (microphone, events) = FakeMicrophone::new(vec![7; 100]);
+        let final_server = FakeFinalServer::answering(&[Ok("at the limit")]);
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(final_server),
+            Box::new(insertion),
+            Duration::from_millis(50),
+        );
+        session.toggle();
+        wait_until(|| session.waits_at_the_limit());
 
         assert_eq!(session.toggle(), text("at the limit"));
+
         assert_eq!(
             *received.lock().unwrap(),
             [Recording {
                 samples: vec![7; 100]
             }]
         );
-        assert_eq!(events.try_recv().ok(), None, "no new recording started");
+        assert_eq!(*inserted.lock().unwrap(), ["at the limit"]);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["start", "stop"]);
+        assert_eq!(
+            session.toggle(),
+            Outcome::Started,
+            "the session is ready again"
+        );
     }
 
     #[test]
-    fn a_toggle_during_the_transcription_at_the_limit_waits_for_its_text() {
-        let (microphone, events) = FakeMicrophone::new(vec![1]);
-        let (final_server, release) = FakeFinalServer::answering(&[Ok("waited for")]).held();
-        let received = final_server.received.clone();
+    fn a_microphone_failure_at_the_limit_is_reported_by_the_next_toggle() {
         let session = test_session(
-            Box::new(microphone),
-            Box::new(final_server),
+            Box::new(MicrophoneThatStops),
+            Box::new(FakeFinalServer::answering(&[])),
             Duration::from_millis(50),
         );
         session.toggle();
-        wait_until(|| !received.lock().unwrap().is_empty());
+        wait_until(|| session.waits_at_the_limit());
 
-        let toggle = thread::spawn({
+        assert_eq!(
+            session.toggle(),
+            failed("the recording failed: the device is gone")
+        );
+    }
+
+    #[test]
+    fn a_cancel_at_the_limit_discards_the_recording() {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let final_server = FakeFinalServer::answering(&[Ok("next")]);
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(final_server),
+            Box::new(insertion),
+            Duration::from_millis(50),
+        );
+        session.toggle();
+        wait_until(|| session.waits_at_the_limit());
+
+        assert_eq!(session.cancel(), Some(Cancelled::Recording));
+
+        assert_eq!(session.toggle(), Outcome::Started, "a new dictation starts");
+        assert!(received.lock().unwrap().is_empty());
+        assert!(inserted.lock().unwrap().is_empty());
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            ["start", "stop", "start"]
+        );
+    }
+
+    #[test]
+    fn a_cancel_during_a_recording_discards_it_and_sends_and_inserts_nothing() {
+        let (microphone, events) = FakeMicrophone::new(vec![1, 2, 3]);
+        let final_server = FakeFinalServer::answering(&[Ok("next")]);
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(final_server),
+            Box::new(insertion),
+            NO_LIMIT,
+        );
+        session.toggle();
+
+        assert_eq!(session.cancel(), Some(Cancelled::Recording));
+
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["start", "stop"]);
+        assert!(received.lock().unwrap().is_empty());
+        assert!(inserted.lock().unwrap().is_empty());
+        assert_eq!(session.toggle(), Outcome::Started, "a new dictation starts");
+        assert_eq!(session.cancel(), Some(Cancelled::Recording));
+        assert!(received.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_cancel_during_the_transcription_inserts_nothing_and_the_stop_reports_it() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let (final_server, release) = FakeFinalServer::answering(&[Ok("discarded")]).held();
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(final_server),
+            Box::new(insertion),
+            NO_LIMIT,
+        );
+        session.toggle();
+        let stopping = thread::spawn({
             let session = session.clone();
             move || session.toggle()
         });
-        thread::sleep(Duration::from_millis(50));
+        wait_until(|| !received.lock().unwrap().is_empty());
+
+        assert_eq!(session.cancel(), Some(Cancelled::FinalText));
         release.send(()).unwrap();
 
-        assert_eq!(toggle.join().unwrap(), text("waited for"));
-        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["start", "stop"]);
+        assert_eq!(stopping.join().unwrap(), Outcome::Cancelled);
+        assert!(inserted.lock().unwrap().is_empty());
+        assert!(!session.holds_a_transcript());
+    }
+
+    #[test]
+    fn the_transcription_a_cancel_discarded_does_not_touch_the_next_dictation() {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let (final_server, release) =
+            FakeFinalServer::answering(&[Ok("discarded"), Ok("next")]).held();
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(final_server),
+            Box::new(insertion),
+            NO_LIMIT,
+        );
+        session.toggle();
+        let stopping = thread::spawn({
+            let session = session.clone();
+            move || session.toggle()
+        });
+        wait_until(|| !received.lock().unwrap().is_empty());
+        session.cancel();
+
+        assert_eq!(session.toggle(), Outcome::Started);
+        release.send(()).unwrap();
+        assert_eq!(stopping.join().unwrap(), Outcome::Cancelled);
+        let next = thread::spawn({
+            let session = session.clone();
+            move || session.toggle()
+        });
+        release.send(()).unwrap();
+
+        assert_eq!(next.join().unwrap(), text("next"));
+        assert_eq!(*inserted.lock().unwrap(), ["next"]);
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            ["start", "stop", "start", "stop"]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_transcription_that_ends_during_the_next_one_returns_cancelled_and_inserts_nothing()
+     {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let (final_server, release) =
+            FakeFinalServer::answering(&[Ok("discarded"), Ok("next")]).held();
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(final_server),
+            Box::new(insertion),
+            NO_LIMIT,
+        );
+        session.toggle();
+        let cancelled = thread::spawn({
+            let session = session.clone();
+            move || session.toggle()
+        });
+        wait_until(|| received.lock().unwrap().len() == 1);
+        session.cancel();
+        assert_eq!(session.toggle(), Outcome::Started);
+        let next = thread::spawn({
+            let session = session.clone();
+            move || session.toggle()
+        });
+        wait_until(|| received.lock().unwrap().len() == 2);
+
+        release.send(()).unwrap();
+        assert_eq!(cancelled.join().unwrap(), Outcome::Cancelled);
+        assert!(inserted.lock().unwrap().is_empty());
+        release.send(()).unwrap();
+
+        assert_eq!(next.join().unwrap(), text("next"));
+        assert_eq!(*inserted.lock().unwrap(), ["next"]);
+    }
+
+    #[test]
+    fn a_cancel_with_no_dictation_cancels_nothing() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let final_server = FakeFinalServer::answering(&[Ok("kept")]);
+        let session = test_session(Box::new(microphone), Box::new(final_server), NO_LIMIT);
+
+        assert_eq!(session.cancel(), None);
+        session.toggle();
+        let Outcome::Done(transcript) = session.toggle() else {
+            panic!("the stop ends the dictation");
+        };
+        assert_eq!(session.cancel(), None, "after the dictation ended");
+        session.keep(transcript);
+
+        assert_eq!(session.cancel(), None, "beside a kept transcript");
+        assert_eq!(session.toggle(), text("kept"));
     }
 
     #[test]
@@ -533,27 +770,6 @@ mod tests {
         session.toggle();
 
         assert_eq!(*inserted.lock().unwrap(), ["first", "second"]);
-    }
-
-    #[test]
-    fn a_dictation_stopped_at_the_limit_is_inserted_once_and_not_again_when_printed() {
-        let (microphone, _events) = FakeMicrophone::new(vec![1]);
-        let final_server = FakeFinalServer::answering(&[Ok("at the limit")]);
-        let insertion = FakeInsertion::default();
-        let inserted = insertion.inserted.clone();
-        let session = Session::new(
-            Box::new(microphone),
-            Box::new(final_server),
-            Box::new(insertion),
-            Duration::from_millis(50),
-        );
-
-        session.toggle();
-        wait_until(|| session.holds_a_transcript());
-        assert_eq!(*inserted.lock().unwrap(), ["at the limit"]);
-
-        assert_eq!(session.toggle(), text("at the limit"));
-        assert_eq!(*inserted.lock().unwrap(), ["at the limit"]);
     }
 
     #[test]

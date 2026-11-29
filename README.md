@@ -16,9 +16,10 @@
 
 Self-hosted live dictation for Linux desktops: live preview while you speak, an accurate final text when you stop.
 
-> **Pre-1.0 (v0.x).** Only the final text works yet: a daemon records from the default microphone when you run
-> `copper-dictate toggle`, and the second `toggle` inserts the text your transcription server returned at the cursor
-> (KDE Plasma on Wayland) and prints it. The live preview, the shortcut and the overlay are planned, not features.
+> **Pre-1.0 (v0.x).** Only the final text works yet: a daemon records from the default microphone when you press Meta+H
+> (or run `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the
+> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. The live preview and the overlay are planned, not
+> features.
 
 ---
 
@@ -35,13 +36,15 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   server has a default language of its own
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
+- **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
+  changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation leaves your machine** — no telemetry, no network connection but the configured endpoint
   (proxy variables are ignored, redirects are not followed), and the recording is dropped once its text is back
 
 ## Planned
 
 - **Live preview** — the text appears while you speak, from a self-hosted realtime WebSocket server
-- **A global shortcut and an overlay** — KDE Plasma first, behind interfaces
+- **An overlay** — KDE Plasma first, behind an interface
 
 ## Usage
 
@@ -68,32 +71,67 @@ key. A key file that is empty, or a key with spaces, line breaks or characters o
 at start.
 
 ```sh
-copper-dictate daemon   # keep it running; it stops at once, naming the path and the field, if the configuration is incomplete
-copper-dictate toggle   # start a recording
-copper-dictate toggle   # stop it; inserts the final text at the cursor and prints it
+copper-dictate install-desktop   # once: the shortcuts and the autostart, see below
+copper-dictate daemon   # or by hand; it stops at once, naming the path and the field, if the configuration is incomplete
+copper-dictate toggle   # start a recording (Meta+H)
+copper-dictate toggle   # stop it; inserts the final text at the cursor and prints it (Meta+H, which only inserts)
+copper-dictate cancel   # or discard the running dictation instead (Meta+Shift+H)
 ```
 
-`toggle` talks to the daemon over `$XDG_RUNTIME_DIR/copper-dictate/daemon.sock`. A recording that reaches `max_seconds`
-stops and is transcribed by itself; the next `toggle` prints its text instead of starting a new recording. The same
-holds for the text, or the error, of a `toggle` that was interrupted before it arrived. A microphone glitch the audio
-stack recovers from (an overrun, a device change) does not end the recording; the `toggle` that prints its text also
-warns on stderr how often the microphone glitched. A refused real-time priority loses no audio and is only logged. Any
-other microphone error fails the dictation. The final server gets twice the recording's length to answer, at least ten
-minutes; a server that takes longer fails the dictation. The daemon opens the microphone at 16 kHz where the device
-offers that with a 16-bit, 32-bit or float sample format, and resamples the device's default configuration otherwise; it
-logs the configuration it opened at the start of each recording.
+`toggle` and `cancel` talk to the daemon over `$XDG_RUNTIME_DIR/copper-dictate/daemon.sock`. A recording that reaches
+`max_seconds` stops the microphone and waits: nothing is sent and nothing is inserted until the next `toggle`, which
+transcribes and inserts it like a normal stop, so the text lands where you are when you stop; a `cancel` discards it
+instead. The text, or the error, of a `toggle` that was interrupted before it arrived is printed by the next `toggle`
+instead of starting a new recording; when that `toggle` runs with `--no-print`, as from a shortcut, the text is not
+printed. A microphone glitch the audio stack recovers from (an overrun, a device change) does not end the recording; the
+`toggle` that takes its text also warns on stderr how often the microphone glitched, with or without `--no-print`. A
+refused real-time priority loses no audio and is only logged. Any other microphone error fails the dictation. The final
+server gets twice the recording's length to answer, at least ten minutes; a server that takes longer fails the
+dictation. The daemon opens the microphone at 16 kHz where the device offers that with a 16-bit, 32-bit or float sample
+format, and resamples the device's default configuration otherwise; it logs the configuration it opened at the start of
+each recording.
+
+`cancel` discards the running dictation. During the recording the microphone stops and nothing is sent. During the
+transcription the request runs to its end, but its final text is neither inserted nor printed, and the `toggle` that
+stopped the recording says the dictation was cancelled and exits non-zero. A new dictation can start right after a
+cancel. With no dictation to cancel, `cancel` says so and exits non-zero. A text kept for the next `toggle` is no
+dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle` still prints it, unless it runs with
+`--no-print`.
+
+### Shortcuts and autostart
+
+`copper-dictate install-desktop` sets both up on KDE Plasma. It names the binary by the absolute path it runs from, so
+run it again after moving the binary. It writes the desktop entry `$XDG_DATA_HOME/applications/copper-dictate.desktop`
+(`~/.local/share/applications/` when the variable is unset), whose two actions run `toggle --no-print` on Meta+H and
+`cancel` on Meta+Shift+H, and rebuilds KDE's application database with `kbuildsycoca6`, so Plasma's global shortcut
+service binds them at once; where `kbuildsycoca6` is missing or fails, it says so, and the shortcuts work from the next
+login. After a move of the binary, the shortcuts run the new path only from the next login, since the shortcut service
+keeps an entry it already knows; `install-desktop` says so. The desktop's shortcut settings list them under
+copper-dictate, and a shortcut changed there stays changed when `install-desktop` runs again. It also writes the systemd
+user unit `$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset),
+enables it and restarts it, so a daemon the unit already runs gives way to this binary's; a daemon started by hand keeps
+the socket, and the run then fails and says to stop that one and restart the unit. The daemon starts with every desktop
+session (`graphical-session.target`), stops with it, and restarts after a crash. A second after the start,
+`install-desktop` checks that the daemon runs; when it does not, for one with an incomplete configuration, the run fails
+and names `journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a
+change to `config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon does
+not see your shell's environment, so give it the API key with `api_key_file`. Until notifications arrive, what `toggle`
+and `cancel` report when a shortcut runs them (their status messages, such as that a recording started or a dictation
+was cancelled, warnings and errors) goes only to the user journal, `journalctl --user`. No dictated text reaches the
+journal that way: `--no-print` keeps the final text off `toggle`'s output, so until copper-dictate keeps the recording
+for a retry, a final text that could not be inserted is nowhere.
 
 ### Insertion at the cursor
 
-On KDE Plasma (Wayland), the daemon inserts the final text at the cursor of the focused window, and `toggle` still
-prints it. Line breaks in the text become spaces and other control characters are dropped, so a dictation never presses
-Enter or sends an escape sequence; a text of whitespace alone is not pasted. The daemon sets the text as the clipboard
-and the primary selection, marked so Klipper keeps no copy, and sends Shift+Insert, which pastes in terminals and in GUI
-text fields alike. It then puts back what the clipboard and the primary selection held before (text, HTML, file lists
-and one image type, up to 64 MiB per selection), 200 ms after the window read the text or after `restore_timeout_ms`
-when nothing read it. Contents a password manager marked are not kept, so that selection is left empty, and a selection
-another application set in the meantime is left as it is. Of the types it keeps, one that does not come back is named on
-stderr with the reason.
+On KDE Plasma (Wayland), the daemon inserts the final text at the cursor of the focused window, and a `toggle` run
+without `--no-print` still prints it. Line breaks in the text become spaces and other control characters are dropped, so
+a dictation never presses Enter or sends an escape sequence; a text of whitespace alone is not pasted. The daemon sets
+the text as the clipboard and the primary selection, marked so Klipper keeps no copy, and sends Shift+Insert, which
+pastes in terminals and in GUI text fields alike. It then puts back what the clipboard and the primary selection held
+before (text, HTML, file lists and one image type, up to 64 MiB per selection), 200 ms after the window read the text or
+after `restore_timeout_ms` when nothing read it. Contents a password manager marked are not kept, so that selection is
+left empty, and a selection another application set in the meantime is left as it is. Of the types it keeps, one that
+does not come back is named on stderr with the reason.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon
@@ -122,10 +160,11 @@ The client is one binary crate, its modules grouped by role. `src/session.rs` is
 logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono),
 `src/servers/` the clients of the servers (today the final server's, with its WAV encoding), `src/platform/` the
 platform parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal
-and its emulated keyboard, and which clipboard contents are kept and when they come back), and `src/daemon.rs` the
-daemon, with the socket protocol it shares with `toggle` in `src/daemon/protocol.rs` and the `toggle` command in
-`src/daemon/toggle.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit
-at the top.
+and its emulated keyboard, and which clipboard contents are kept and when they come back; and the setup
+`install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit),
+and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle` and `cancel` in
+`src/daemon/protocol.rs` and the client of those two commands in `src/daemon/client.rs`. The configuration
+(`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top.
 
 ## License
 

@@ -1,8 +1,11 @@
+mod autostart;
 mod contents;
 mod data_control;
 mod kde;
+mod kde_setup;
 mod keyboard;
 mod remote_desktop;
+mod shortcuts;
 
 use std::fmt::Display;
 use std::io;
@@ -15,7 +18,13 @@ use crate::log;
 use crate::session::Insertion;
 use crate::xdg::Env;
 
-/// Where the desktop offers no way to insert: the final text reaches only `toggle`'s output.
+pub(crate) use autostart::UNIT;
+pub(crate) use kde_setup::{SystemPrograms, install_desktop};
+
+pub(crate) const PRINTING_TOGGLE_OUTPUT: &str = "the output of a toggle run without --no-print";
+
+/// Where the desktop offers no way to insert: the final text reaches only the output of a
+/// `toggle` run without `--no-print`.
 pub(crate) struct NoInsertion;
 
 impl Insertion for NoInsertion {
@@ -41,7 +50,7 @@ pub(crate) fn insertion(env: Env<'_>, config: &InsertionConfig) -> Box<dyn Inser
 
 fn cannot_insert(reason: impl Display) {
     log::eprint(format_args!(
-        "cannot insert at the cursor: {reason}; the final text reaches only toggle's output"
+        "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_TOGGLE_OUTPUT}"
     ));
 }
 

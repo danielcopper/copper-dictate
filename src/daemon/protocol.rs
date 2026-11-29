@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -19,11 +20,16 @@ pub(crate) fn socket_path(env: Env<'_>) -> Result<PathBuf, NoRuntimeDir> {
         .ok_or(NoRuntimeDir)
 }
 
-/// What `toggle` sends the daemon.
+pub(crate) fn listens(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}
+
+/// What `toggle` and `cancel` send the daemon.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Request {
     Toggle,
+    Cancel,
 }
 
 /// The daemon's answer to a request.
@@ -35,6 +41,9 @@ pub(crate) enum Reply {
         text: String,
         #[serde(default)]
         glitches: u32,
+    },
+    Cancelled {
+        message: String,
     },
     Error {
         message: String,
@@ -69,10 +78,13 @@ pub(crate) fn write_message(mut stream: impl Write, message: &impl Serialize) ->
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::os::unix::net::UnixListener;
     use std::path::Path;
 
-    use super::{ReadError, Reply, Request, SOCKET_FILE, read_message, socket_path, write_message};
-    use crate::test_support::production_code;
+    use super::{
+        ReadError, Reply, Request, SOCKET_FILE, listens, read_message, socket_path, write_message,
+    };
+    use crate::test_support::{TempDir, production_code};
 
     #[test]
     fn the_socket_lies_in_the_runtime_directory() {
@@ -89,6 +101,19 @@ mod tests {
     fn without_a_runtime_directory_there_is_no_socket() {
         assert!(socket_path(&|_: &str| None).is_err());
         assert!(socket_path(&|_: &str| Some(OsString::from("relative"))).is_err());
+    }
+
+    #[test]
+    fn a_daemon_listens_only_where_a_socket_is_bound() {
+        let runtime_dir = TempDir::new();
+        let socket = runtime_dir.path().join("daemon.sock");
+        assert!(!listens(&socket));
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(listens(&socket));
+
+        drop(listener);
+        assert!(!listens(&socket));
     }
 
     #[test]
@@ -203,8 +228,19 @@ mod tests {
             r#"{"command":"toggle"}"#
         );
         assert_eq!(
+            serde_json::to_string(&Request::Cancel).unwrap(),
+            r#"{"command":"cancel"}"#
+        );
+        assert_eq!(
             serde_json::to_string(&Reply::Recording).unwrap(),
             r#"{"event":"recording"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Reply::Cancelled {
+                message: "gone".to_owned()
+            })
+            .unwrap(),
+            r#"{"event":"cancelled","message":"gone"}"#
         );
         assert_eq!(
             serde_json::to_string(&Reply::Text {
