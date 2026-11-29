@@ -82,20 +82,20 @@ copper-dictate cancel   # or discard the running dictation instead (Meta+Shift+H
 `max_seconds` stops the microphone and waits: nothing is sent and nothing is inserted until the next `toggle`, which
 transcribes and inserts it like a normal stop, so the text lands where you are when you stop; a `cancel` discards it
 instead. The text, or the error, of a `toggle` that was interrupted before it arrived is printed by the next `toggle`
-instead of starting a new recording; when that `toggle` runs with `--no-print`, as from a shortcut, the text is dropped.
-A microphone glitch the audio stack recovers from (an overrun, a device change) does not end the recording; the `toggle`
-that prints its text also warns on stderr how often the microphone glitched. A refused real-time priority loses no audio
-and is only logged. Any other microphone error fails the dictation. The final server gets twice the recording's length
-to answer, at least ten minutes; a server that takes longer fails the dictation. The daemon opens the microphone at 16
-kHz where the device offers that with a 16-bit, 32-bit or float sample format, and resamples the device's default
+instead of starting a new recording; when that `toggle` runs with `--no-print`, as from a shortcut, the text is not
+printed. A microphone glitch the audio stack recovers from (an overrun, a device change) does not end the recording; the
+`toggle` that prints its text also warns on stderr how often the microphone glitched. A refused real-time priority loses
+no audio and is only logged. Any other microphone error fails the dictation. The final server gets twice the recording's
+length to answer, at least ten minutes; a server that takes longer fails the dictation. The daemon opens the microphone
+at 16 kHz where the device offers that with a 16-bit, 32-bit or float sample format, and resamples the device's default
 configuration otherwise; it logs the configuration it opened at the start of each recording.
 
 `cancel` discards the running dictation. During the recording the microphone stops and nothing is sent. During the
 transcription the request runs to its end, but its final text is neither inserted nor printed, and the `toggle` that
 stopped the recording says the dictation was cancelled and exits non-zero. A new dictation can start right after a
 cancel. With no dictation to cancel, `cancel` says so and exits non-zero. A text kept for the next `toggle` is no
-dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle` still prints it, or drops it when it
-runs with `--no-print`.
+dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle` still prints it, unless it runs with
+`--no-print`.
 
 ### Shortcuts and autostart
 
