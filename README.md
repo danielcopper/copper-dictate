@@ -82,19 +82,20 @@ copper-dictate cancel   # or discard the running dictation instead (Meta+Shift+H
 `max_seconds` stops the microphone and waits: nothing is sent and nothing is inserted until the next `toggle`, which
 transcribes and inserts it like a normal stop, so the text lands where you are when you stop; a `cancel` discards it
 instead. The text, or the error, of a `toggle` that was interrupted before it arrived is printed by the next `toggle`
-instead of starting a new recording. A microphone glitch the audio stack recovers from (an overrun, a device change)
-does not end the recording; the `toggle` that prints its text also warns on stderr how often the microphone glitched. A
-refused real-time priority loses no audio and is only logged. Any other microphone error fails the dictation. The final
-server gets twice the recording's length to answer, at least ten minutes; a server that takes longer fails the
-dictation. The daemon opens the microphone at 16 kHz where the device offers that with a 16-bit, 32-bit or float sample
-format, and resamples the device's default configuration otherwise; it logs the configuration it opened at the start of
-each recording.
+instead of starting a new recording; when that `toggle` runs with `--no-print`, as from a shortcut, the text is dropped.
+A microphone glitch the audio stack recovers from (an overrun, a device change) does not end the recording; the `toggle`
+that prints its text also warns on stderr how often the microphone glitched. A refused real-time priority loses no audio
+and is only logged. Any other microphone error fails the dictation. The final server gets twice the recording's length
+to answer, at least ten minutes; a server that takes longer fails the dictation. The daemon opens the microphone at 16
+kHz where the device offers that with a 16-bit, 32-bit or float sample format, and resamples the device's default
+configuration otherwise; it logs the configuration it opened at the start of each recording.
 
 `cancel` discards the running dictation. During the recording the microphone stops and nothing is sent. During the
 transcription the request runs to its end, but its final text is neither inserted nor printed, and the `toggle` that
 stopped the recording says the dictation was cancelled and exits non-zero. A new dictation can start right after a
 cancel. With no dictation to cancel, `cancel` says so and exits non-zero. A text kept for the next `toggle` is no
-dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle` still prints it.
+dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle` still prints it, or drops it when it
+runs with `--no-print`.
 
 ### Shortcuts and autostart
 
@@ -114,21 +115,22 @@ session (`graphical-session.target`), stops with it, and restarts after a crash.
 and names `journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a
 change to `config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon does
 not see your shell's environment, so give it the API key with `api_key_file`. Until notifications arrive, what `toggle`
-and `cancel` report when a shortcut runs them (an error, a warning, or nothing to cancel) goes only to the user journal,
-`journalctl --user`. No dictated text reaches the journal that way: `--no-print` keeps the final text off `toggle`'s
-output, so until copper-dictate keeps the recording for a retry, a final text that could not be inserted is nowhere.
+and `cancel` report when a shortcut runs them (their status messages, such as that a recording started or a dictation
+was cancelled, warnings and errors) goes only to the user journal, `journalctl --user`. No dictated text reaches the
+journal that way: `--no-print` keeps the final text off `toggle`'s output, so until copper-dictate keeps the recording
+for a retry, a final text that could not be inserted is nowhere.
 
 ### Insertion at the cursor
 
-On KDE Plasma (Wayland), the daemon inserts the final text at the cursor of the focused window, and `toggle` still
-prints it. Line breaks in the text become spaces and other control characters are dropped, so a dictation never presses
-Enter or sends an escape sequence; a text of whitespace alone is not pasted. The daemon sets the text as the clipboard
-and the primary selection, marked so Klipper keeps no copy, and sends Shift+Insert, which pastes in terminals and in GUI
-text fields alike. It then puts back what the clipboard and the primary selection held before (text, HTML, file lists
-and one image type, up to 64 MiB per selection), 200 ms after the window read the text or after `restore_timeout_ms`
-when nothing read it. Contents a password manager marked are not kept, so that selection is left empty, and a selection
-another application set in the meantime is left as it is. Of the types it keeps, one that does not come back is named on
-stderr with the reason.
+On KDE Plasma (Wayland), the daemon inserts the final text at the cursor of the focused window, and a `toggle` run
+without `--no-print` still prints it. Line breaks in the text become spaces and other control characters are dropped, so
+a dictation never presses Enter or sends an escape sequence; a text of whitespace alone is not pasted. The daemon sets
+the text as the clipboard and the primary selection, marked so Klipper keeps no copy, and sends Shift+Insert, which
+pastes in terminals and in GUI text fields alike. It then puts back what the clipboard and the primary selection held
+before (text, HTML, file lists and one image type, up to 64 MiB per selection), 200 ms after the window read the text or
+after `restore_timeout_ms` when nothing read it. Contents a password manager marked are not kept, so that selection is
+left empty, and a selection another application set in the meantime is left as it is. Of the types it keeps, one that
+does not come back is named on stderr with the reason.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon
