@@ -393,6 +393,10 @@ mod tests {
         let entry = fs::read_to_string(data.join("applications/copper-dictate.desktop")).unwrap();
         assert_eq!(value(&entry, "Desktop Entry", "Type"), Some("Application"));
         assert_eq!(
+            value(&entry, "Desktop Entry", "Exec"),
+            Some(format!("{BINARY} toggle --no-print").as_str())
+        );
+        assert_eq!(
             value(&entry, "Desktop Entry", "Actions"),
             Some("toggle;cancel;")
         );

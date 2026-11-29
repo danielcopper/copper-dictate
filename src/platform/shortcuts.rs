@@ -17,20 +17,21 @@ struct Action {
     shortcut: &'static str,
 }
 
-const ACTIONS: [Action; 2] = [
-    Action {
-        id: "toggle",
-        name: "Start or stop a dictation",
-        arguments: "toggle --no-print",
-        shortcut: TOGGLE_SHORTCUT,
-    },
-    Action {
-        id: "cancel",
-        name: "Cancel the dictation",
-        arguments: "cancel",
-        shortcut: CANCEL_SHORTCUT,
-    },
-];
+const TOGGLE: Action = Action {
+    id: "toggle",
+    name: "Start or stop a dictation",
+    arguments: "toggle --no-print",
+    shortcut: TOGGLE_SHORTCUT,
+};
+
+const CANCEL: Action = Action {
+    id: "cancel",
+    name: "Cancel the dictation",
+    arguments: "cancel",
+    shortcut: CANCEL_SHORTCUT,
+};
+
+const ACTIONS: [&Action; 2] = [&TOGGLE, &CANCEL];
 
 fn exec_line(program: &str, action: &Action) -> String {
     format!("Exec={program} {}", action.arguments)
@@ -69,7 +70,7 @@ NoDisplay=true
 X-KDE-GlobalShortcutType=Service
 Actions={ids};
 {}",
-        exec_line(&program, &ACTIONS[0]),
+        exec_line(&program, &TOGGLE),
         sections,
     )
 }
