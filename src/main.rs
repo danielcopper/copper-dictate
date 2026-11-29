@@ -37,7 +37,11 @@ enum Command {
     /// on KDE Plasma (Wayland)
     Daemon,
     /// Start a recording, or stop the running one and print its final text
-    Toggle,
+    Toggle {
+        /// Do not print the final text; errors and warnings still go to stderr
+        #[arg(long)]
+        no_print: bool,
+    },
     /// Discard the running dictation: its recording, or the final text its transcription returns
     Cancel,
     /// Set up the shortcuts on KDE Plasma and the start of the daemon with the desktop session: write the desktop
@@ -57,8 +61,8 @@ fn main() -> ExitCode {
                 false
             }
         },
-        Command::Toggle => send(&env, &Request::Toggle),
-        Command::Cancel => send(&env, &Request::Cancel),
+        Command::Toggle { no_print } => send(&env, &Request::Toggle, !no_print),
+        Command::Cancel => send(&env, &Request::Cancel, true),
         Command::InstallDesktop => match std::env::current_exe() {
             Ok(binary) => {
                 platform::install_desktop(&env, &binary, &SystemPrograms, &mut io::stderr().lock())
@@ -76,14 +80,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn send(env: Env<'_>, request: &Request) -> bool {
+fn send(env: Env<'_>, request: &Request, print_text: bool) -> bool {
+    let mut stdout = io::stdout().lock();
+    let mut sink = io::sink();
+    let out: &mut dyn io::Write = if print_text { &mut stdout } else { &mut sink };
     match protocol::socket_path(env) {
-        Ok(socket) => daemon::client::run(
-            &socket,
-            request,
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        ),
+        Ok(socket) => daemon::client::run(&socket, request, out, &mut io::stderr().lock()),
         Err(error) => {
             log::eprint(error);
             false

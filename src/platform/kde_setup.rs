@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(value(&entry, "Desktop Entry", "NoDisplay"), Some("true"));
         assert_eq!(
             value(&entry, "Desktop Action toggle", "Exec"),
-            Some(format!("{BINARY} toggle").as_str())
+            Some(format!("{BINARY} toggle --no-print").as_str())
         );
         assert_eq!(
             value(&entry, "Desktop Action toggle", "X-KDE-Shortcuts"),

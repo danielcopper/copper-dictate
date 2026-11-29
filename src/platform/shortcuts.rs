@@ -21,7 +21,7 @@ const ACTIONS: [Action; 2] = [
     Action {
         id: "toggle",
         name: "Start or stop a dictation",
-        arguments: "toggle",
+        arguments: "toggle --no-print",
         shortcut: TOGGLE_SHORTCUT,
     },
     Action {

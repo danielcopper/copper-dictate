@@ -39,6 +39,10 @@ copper-dictate runs as a daemon under your user and records from the default mic
 - **The socket** between `toggle`, `cancel` and the daemon lies in `$XDG_RUNTIME_DIR/copper-dictate/`, a directory only
   your user can open. The final text, or the error that ended the dictation, goes to the `toggle` that asked for it; the
   daemon keeps it only until a `toggle` takes it.
+- **The user journal** gets what the shortcuts' `toggle` and `cancel` report: errors, warnings and nothing to cancel. No
+  dictated text reaches it through them, since the shortcuts run `toggle --no-print`; until copper-dictate keeps the
+  recording for a retry, a final text that could not be inserted is then nowhere. A `toggle` you run yourself prints the
+  final text on stdout.
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after

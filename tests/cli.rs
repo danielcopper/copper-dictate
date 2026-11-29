@@ -1,8 +1,13 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+
+/// A fake `systemctl` that succeeds and reports no restarts.
+const SYSTEMCTL_OK: &str = "if [ \"$2\" = show ]; then echo 0; fi";
 
 /// A directory standing in for `HOME`, `XDG_CONFIG_HOME` and `XDG_RUNTIME_DIR`, removed on drop.
 struct Sandbox(PathBuf);
@@ -136,7 +141,7 @@ fn install_desktop_names_this_binary_restarts_the_unit_rebuilds_the_application_
     )
     .unwrap();
     assert!(
-        entry.contains(&format!("\nExec={binary} toggle\n")),
+        entry.contains(&format!("\nExec={binary} toggle --no-print\n")),
         "{entry}"
     );
     assert!(
@@ -236,6 +241,71 @@ fn install_desktop_fails_when_the_daemon_is_not_active_after_its_start_and_names
             ", but the daemon is not running: `journalctl --user -u copper-dictate.service` shows why\n"
         ),
         "{stderr}"
+    );
+}
+
+/// Answers each connection at the sandbox's socket with the next answer, after reading its request.
+fn fake_daemon(sandbox: &Sandbox, answers: &'static [&'static str]) -> thread::JoinHandle<()> {
+    let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            BufReader::new(&stream)
+                .read_line(&mut String::new())
+                .unwrap();
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+    })
+}
+
+#[test]
+fn the_toggle_shortcut_prints_no_final_text_but_still_its_warnings_and_errors() {
+    let sandbox = Sandbox::new("shortcut-toggle");
+    sandbox.fake_program("systemctl", SYSTEMCTL_OK);
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+    assert!(sandbox.install_desktop().status.success());
+    let entry = fs::read_to_string(
+        sandbox
+            .path()
+            .join(".local/share/applications/copper-dictate.desktop"),
+    )
+    .unwrap();
+    let section = entry.split("[Desktop Action toggle]").nth(1).unwrap();
+    let exec = section
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))
+        .unwrap();
+    let arguments: Vec<&str> = exec
+        .strip_prefix(env!("CARGO_BIN_EXE_copper-dictate"))
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    let daemon = fake_daemon(
+        &sandbox,
+        &[
+            "{\"event\":\"text\",\"text\":\"a dictated secret\",\"glitches\":1}\n",
+            "{\"event\":\"error\",\"message\":\"the final server failed\"}\n",
+        ],
+    );
+
+    let text = sandbox.run(&arguments);
+    let error = sandbox.run(&arguments);
+
+    daemon.join().unwrap();
+    assert!(text.status.success());
+    assert_eq!(text.stdout, b"");
+    assert_eq!(
+        String::from_utf8(text.stderr).unwrap(),
+        "copper-dictate: warning: the microphone glitched once during the recording; parts of \
+         the audio may be missing\n"
+    );
+    assert!(!error.status.success());
+    assert_eq!(error.stdout, b"");
+    assert_eq!(
+        String::from_utf8(error.stderr).unwrap(),
+        "copper-dictate: the final server failed\n"
     );
 }
 

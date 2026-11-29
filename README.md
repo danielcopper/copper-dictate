@@ -74,7 +74,7 @@ at start.
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below
 copper-dictate daemon   # or by hand; it stops at once, naming the path and the field, if the configuration is incomplete
 copper-dictate toggle   # start a recording (Meta+H)
-copper-dictate toggle   # stop it; inserts the final text at the cursor and prints it (Meta+H)
+copper-dictate toggle   # stop it; inserts the final text at the cursor and prints it (Meta+H, which only inserts)
 copper-dictate cancel   # or discard the running dictation instead (Meta+Shift+H)
 ```
 
@@ -100,21 +100,22 @@ dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle`
 
 `copper-dictate install-desktop` sets both up on KDE Plasma. It names the binary by the absolute path it runs from, so
 run it again after moving the binary. It writes the desktop entry `$XDG_DATA_HOME/applications/copper-dictate.desktop`
-(`~/.local/share/applications/` when the variable is unset), whose two actions run `toggle` on Meta+H and `cancel` on
-Meta+Shift+H, and rebuilds KDE's application database with `kbuildsycoca6`, so Plasma's global shortcut service binds
-them at once; where `kbuildsycoca6` is missing or fails, it says so, and the shortcuts work from the next login. After a
-move of the binary, the shortcuts run the new path only from the next login, since the shortcut service keeps an entry
-it already knows; `install-desktop` says so. The desktop's shortcut settings list them under copper-dictate, and a
-shortcut changed there stays changed when `install-desktop` runs again. It also writes the systemd user unit
-`$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset), enables
-it and restarts it, so a daemon already running gives way to this binary's. The daemon starts with every desktop session
-(`graphical-session.target`), stops with it, and restarts after a crash. A second after the start, `install-desktop`
-checks that the daemon runs; when it does not, for one with an incomplete configuration, the run fails and names
-`journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a change to
-`config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon does not see
-your shell's environment, so give it the API key with `api_key_file`. Until notifications arrive, what `toggle` and
-`cancel` report when a shortcut runs them (an error, nothing to cancel, or a final text that could not be inserted) goes
-only to the user journal, `journalctl --user`.
+(`~/.local/share/applications/` when the variable is unset), whose two actions run `toggle --no-print` on Meta+H and
+`cancel` on Meta+Shift+H, and rebuilds KDE's application database with `kbuildsycoca6`, so Plasma's global shortcut
+service binds them at once; where `kbuildsycoca6` is missing or fails, it says so, and the shortcuts work from the next
+login. After a move of the binary, the shortcuts run the new path only from the next login, since the shortcut service
+keeps an entry it already knows; `install-desktop` says so. The desktop's shortcut settings list them under
+copper-dictate, and a shortcut changed there stays changed when `install-desktop` runs again. It also writes the systemd
+user unit `$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset),
+enables it and restarts it, so a daemon already running gives way to this binary's. The daemon starts with every desktop
+session (`graphical-session.target`), stops with it, and restarts after a crash. A second after the start,
+`install-desktop` checks that the daemon runs; when it does not, for one with an incomplete configuration, the run fails
+and names `journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a
+change to `config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon does
+not see your shell's environment, so give it the API key with `api_key_file`. Until notifications arrive, what `toggle`
+and `cancel` report when a shortcut runs them (an error, a warning, or nothing to cancel) goes only to the user journal,
+`journalctl --user`. No dictated text reaches the journal that way: `--no-print` keeps the final text off `toggle`'s
+output, so until copper-dictate keeps the recording for a retry, a final text that could not be inserted is nowhere.
 
 ### Insertion at the cursor
 
