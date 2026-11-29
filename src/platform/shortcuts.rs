@@ -10,37 +10,74 @@ pub(crate) fn desktop_entry_path(data_home: &Path) -> PathBuf {
     data_home.join("applications").join(DESKTOP_ENTRY)
 }
 
+struct Action {
+    id: &'static str,
+    name: &'static str,
+    arguments: &'static str,
+    shortcut: &'static str,
+}
+
+const ACTIONS: [Action; 2] = [
+    Action {
+        id: "toggle",
+        name: "Start or stop a dictation",
+        arguments: "toggle",
+        shortcut: TOGGLE_SHORTCUT,
+    },
+    Action {
+        id: "cancel",
+        name: "Cancel the dictation",
+        arguments: "cancel",
+        shortcut: CANCEL_SHORTCUT,
+    },
+];
+
+fn exec_line(program: &str, action: &Action) -> String {
+    format!("Exec={program} {}", action.arguments)
+}
+
 /// The desktop entry whose actions KDE's global shortcut service binds to the shortcuts; the
 /// service type keeps it from adding a shortcut that launches the entry itself.
 pub(crate) fn desktop_entry(binary: &str) -> String {
     let program = exec_word(binary);
+    let ids = ACTIONS.map(|action| action.id).join(";");
+    let sections = ACTIONS
+        .iter()
+        .map(|action| {
+            format!(
+                "
+[Desktop Action {}]
+Name={}
+{}
+X-KDE-Shortcuts={}
+",
+                action.id,
+                action.name,
+                exec_line(&program, action),
+                action.shortcut,
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
     format!(
         "[Desktop Entry]
 Type=Application
 Name=copper-dictate
 Comment=Live dictation
-Exec={program} toggle
+{}
 NoDisplay=true
 X-KDE-GlobalShortcutType=Service
-Actions=toggle;cancel;
-
-[Desktop Action toggle]
-Name=Start or stop a dictation
-Exec={program} toggle
-X-KDE-Shortcuts={TOGGLE_SHORTCUT}
-
-[Desktop Action cancel]
-Name=Cancel the dictation
-Exec={program} cancel
-X-KDE-Shortcuts={CANCEL_SHORTCUT}
-"
+Actions={ids};
+{}",
+        exec_line(&program, &ACTIONS[0]),
+        sections,
     )
 }
 
 pub(crate) fn runs(entry: &str, binary: &str) -> bool {
     let program = exec_word(binary);
-    ["toggle", "cancel"].iter().all(|action| {
-        let exec = format!("Exec={program} {action}");
+    ACTIONS.iter().all(|action| {
+        let exec = exec_line(&program, action);
         entry.lines().any(|line| line == exec)
     })
 }
