@@ -93,7 +93,8 @@ each recording.
 `cancel` discards the running dictation. During the recording the microphone stops and nothing is sent. During the
 transcription the request runs to its end, but its final text is neither inserted nor printed, and the `toggle` that
 stopped the recording says the dictation was cancelled and exits non-zero. A new dictation can start right after a
-cancel. With no dictation to cancel, `cancel` says so and exits non-zero.
+cancel. With no dictation to cancel, `cancel` says so and exits non-zero. A text kept for the next `toggle` is no
+dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle` still prints it.
 
 ### Shortcuts and autostart
 
