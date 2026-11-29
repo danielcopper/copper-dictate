@@ -149,10 +149,11 @@ The client is one binary crate, its modules grouped by role. `src/session.rs` is
 logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono),
 `src/servers/` the clients of the servers (today the final server's, with its WAV encoding), `src/platform/` the
 platform parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal
-and its emulated keyboard, and which clipboard contents are kept and when they come back; and the shortcuts' desktop
-entry and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with
-`toggle` and `cancel` in `src/daemon/protocol.rs` and the client of those two commands in `src/daemon/client.rs`. The
-configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top.
+and its emulated keyboard, and which clipboard contents are kept and when they come back; and the setup
+`install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit),
+and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle` and `cancel` in
+`src/daemon/protocol.rs` and the client of those two commands in `src/daemon/client.rs`. The configuration
+(`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top.
 
 ## License
 
