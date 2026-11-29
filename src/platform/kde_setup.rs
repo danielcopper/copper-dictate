@@ -82,7 +82,7 @@ pub(crate) fn install_desktop(
     match install(env, binary, programs) {
         Ok((entry, unit)) => {
             let shortcuts = format!(
-                "{} starts and stops a dictation, {} cancels it",
+                "they default to {} to start and stop a dictation and {} to cancel it",
                 shortcuts::TOGGLE_SHORTCUT,
                 shortcuts::CANCEL_SHORTCUT,
             );
@@ -97,8 +97,8 @@ pub(crate) fn install_desktop(
                 Err(error) => log::write(
                     err,
                     format_args!(
-                        "wrote the shortcuts to {}: {shortcuts}, from the next login, since KDE's \
-                         application database could not be rebuilt: {error}",
+                        "wrote the shortcuts to {}: {shortcuts}, and work from the next login, since \
+                         KDE's application database could not be rebuilt: {error}",
                         entry.display(),
                     ),
                 ),
@@ -367,7 +367,7 @@ mod tests {
             err,
             format!(
                 "copper-dictate: wrote the shortcuts to {} and rebuilt KDE's application database: \
-                 Meta+H starts and stops a dictation, Meta+Shift+H cancels it\n\
+                 they default to Meta+H to start and stop a dictation and Meta+Shift+H to cancel it\n\
                  copper-dictate: wrote, enabled and started {}: the daemon runs now and starts with \
                  every desktop session\n",
                 data.join("applications/copper-dictate.desktop").display(),
@@ -391,8 +391,9 @@ mod tests {
         assert_eq!(lines.len(), 2, "{err}");
         assert!(
             lines[0].ends_with(
-                ": Meta+H starts and stops a dictation, Meta+Shift+H cancels it, from the next login, \
-                 since KDE's application database could not be rebuilt: cannot run kbuildsycoca6: not found"
+                ": they default to Meta+H to start and stop a dictation and Meta+Shift+H to cancel it, \
+                 and work from the next login, since KDE's application database could not be rebuilt: \
+                 cannot run kbuildsycoca6: not found"
             ),
             "{err}"
         );
