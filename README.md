@@ -84,11 +84,12 @@ transcribes and inserts it like a normal stop, so the text lands where you are w
 instead. The text, or the error, of a `toggle` that was interrupted before it arrived is printed by the next `toggle`
 instead of starting a new recording; when that `toggle` runs with `--no-print`, as from a shortcut, the text is not
 printed. A microphone glitch the audio stack recovers from (an overrun, a device change) does not end the recording; the
-`toggle` that prints its text also warns on stderr how often the microphone glitched. A refused real-time priority loses
-no audio and is only logged. Any other microphone error fails the dictation. The final server gets twice the recording's
-length to answer, at least ten minutes; a server that takes longer fails the dictation. The daemon opens the microphone
-at 16 kHz where the device offers that with a 16-bit, 32-bit or float sample format, and resamples the device's default
-configuration otherwise; it logs the configuration it opened at the start of each recording.
+`toggle` that takes its text also warns on stderr how often the microphone glitched, with or without `--no-print`. A
+refused real-time priority loses no audio and is only logged. Any other microphone error fails the dictation. The final
+server gets twice the recording's length to answer, at least ten minutes; a server that takes longer fails the
+dictation. The daemon opens the microphone at 16 kHz where the device offers that with a 16-bit, 32-bit or float sample
+format, and resamples the device's default configuration otherwise; it logs the configuration it opened at the start of
+each recording.
 
 `cancel` discards the running dictation. During the recording the microphone stops and nothing is sent. During the
 transcription the request runs to its end, but its final text is neither inserted nor printed, and the `toggle` that
