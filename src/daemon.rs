@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_during_the_transcription_keeps_its_text_from_the_stop_and_from_the_next_toggle() {
+    fn cancel_during_the_transcription_withholds_its_text_from_the_stop_and_from_the_next_toggle() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let (final_server, release) = FakeFinalServer::answering(&[Ok("discarded")]).held();
         let received = final_server.received.clone();

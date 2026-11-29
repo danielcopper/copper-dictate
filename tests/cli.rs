@@ -20,14 +20,14 @@ impl Sandbox {
         &self.0
     }
 
-    /// A shell script named `name` in the sandbox's `bin` directory, which a test puts on `PATH`.
-    fn fake_program(&self, name: &str, script: &str) -> PathBuf {
+    /// Writes `script` as the program `name` to the sandbox's `bin` directory, the only one
+    /// `install_desktop` puts on `PATH`.
+    fn fake_program(&self, name: &str, script: &str) {
         let bin = self.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let program = bin.join(name);
         fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-        bin
     }
 
     /// Runs `install-desktop` with only the sandbox's `bin` directory on `PATH`.
