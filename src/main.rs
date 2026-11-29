@@ -64,9 +64,17 @@ fn main() -> ExitCode {
         Command::Toggle { no_print } => send(&env, &Request::Toggle, !no_print),
         Command::Cancel => send(&env, &Request::Cancel, true),
         Command::InstallDesktop => match std::env::current_exe() {
-            Ok(binary) => {
-                platform::install_desktop(&env, &binary, &SystemPrograms, &mut io::stderr().lock())
-            }
+            Ok(binary) => platform::install_desktop(
+                &env,
+                &binary,
+                &SystemPrograms,
+                &|| {
+                    protocol::socket_path(&env)
+                        .ok()
+                        .filter(|socket| protocol::listens(socket))
+                },
+                &mut io::stderr().lock(),
+            ),
             Err(error) => {
                 log::eprint(format_args!("cannot find this binary's path: {error}"));
                 false

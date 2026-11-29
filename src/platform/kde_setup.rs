@@ -6,7 +6,6 @@ use std::thread;
 
 use thiserror::Error;
 
-use crate::daemon::protocol;
 use crate::log;
 use crate::platform::{autostart, shortcuts};
 use crate::session::BoxError;
@@ -114,10 +113,12 @@ struct Files<'a> {
 }
 
 /// False when a step before the rebuild fails or the daemon is not seen running after its start.
+/// `listening_socket` names the socket a daemon listens at, if one does.
 pub(crate) fn install_desktop(
     env: Env<'_>,
     binary: &Path,
     programs: &dyn SetupPrograms,
+    listening_socket: &dyn Fn() -> Option<PathBuf>,
     err: &mut dyn Write,
 ) -> bool {
     let written = files(env, binary).and_then(|files| {
@@ -158,12 +159,12 @@ pub(crate) fn install_desktop(
         ),
     };
     programs.wait_for_start();
-    check_daemon(env, programs, &written.unit, err)
+    check_daemon(programs, listening_socket, &written.unit, err)
 }
 
 fn check_daemon(
-    env: Env<'_>,
     programs: &dyn SetupPrograms,
+    listening_socket: &dyn Fn() -> Option<PathBuf>,
     unit: &Path,
     err: &mut dyn Write,
 ) -> bool {
@@ -177,10 +178,7 @@ fn check_daemon(
                  desktop session"
             ),
         ),
-        Ok(State::Inactive) => match protocol::socket_path(env)
-            .ok()
-            .filter(|socket| protocol::listens(socket))
-        {
+        Ok(State::Inactive) => match listening_socket() {
             Some(socket) => (
                 false,
                 format!(
@@ -300,11 +298,9 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
 
     use super::{SetupPrograms, install_desktop};
-    use crate::daemon::protocol;
     use crate::session::BoxError;
     use crate::test_support::TempDir;
 
@@ -363,15 +359,31 @@ mod tests {
         }
     }
 
-    /// Runs `install-desktop` with the variables given: (succeeded, stderr).
+    /// Runs `install-desktop` with the variables given and no daemon at the socket: (succeeded,
+    /// stderr).
     fn install(vars: &[(&str, &Path)], binary: &Path, programs: &FakePrograms) -> (bool, String) {
+        install_with_listening_socket(vars, binary, programs, None)
+    }
+
+    fn install_with_listening_socket(
+        vars: &[(&str, &Path)],
+        binary: &Path,
+        programs: &FakePrograms,
+        listening_socket: Option<&Path>,
+    ) -> (bool, String) {
         let env = |name: &str| {
             vars.iter()
                 .find(|(var, _)| *var == name)
                 .map(|(_, value)| OsString::from(value))
         };
         let mut err = Vec::new();
-        let succeeded = install_desktop(&env, binary, programs, &mut err);
+        let succeeded = install_desktop(
+            &env,
+            binary,
+            programs,
+            &|| listening_socket.map(Path::to_owned),
+            &mut err,
+        );
         (succeeded, String::from_utf8(err).unwrap())
     }
 
@@ -786,22 +798,17 @@ mod tests {
     #[test]
     fn a_daemon_the_unit_did_not_start_holding_the_socket_is_named_with_how_to_hand_over() {
         let home = TempDir::new();
-        let runtime = home.path().join("runtime");
-        let socket = protocol::socket_path(&|name: &str| {
-            (name == "XDG_RUNTIME_DIR").then(|| OsString::from(&runtime))
-        })
-        .unwrap();
-        fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        let _daemon = UnixListener::bind(&socket).unwrap();
+        let socket = Path::new("/run/user/1000/copper-dictate/daemon.sock");
         let programs = FakePrograms {
             inactive: true,
             ..FakePrograms::default()
         };
 
-        let (succeeded, err) = install(
-            &[("HOME", home.path()), ("XDG_RUNTIME_DIR", &runtime)],
+        let (succeeded, err) = install_with_listening_socket(
+            &[("HOME", home.path())],
             Path::new(BINARY),
             &programs,
+            Some(socket),
         );
 
         assert!(!succeeded);
