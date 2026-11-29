@@ -61,10 +61,6 @@ pub(crate) fn run(
     }
 }
 
-pub(crate) fn listens(socket: &Path) -> bool {
-    connect(socket).is_ok()
-}
-
 fn warn_of_glitches(glitches: u32, err: &mut dyn Write) {
     let times = match glitches {
         0 => return,
@@ -106,7 +102,7 @@ mod tests {
     use std::path::PathBuf;
     use std::thread;
 
-    use super::{listens, run};
+    use super::run;
     use crate::daemon::protocol::Request;
     use crate::test_support::TempDir;
 
@@ -213,19 +209,6 @@ mod tests {
                 socket.display()
             )
         );
-    }
-
-    #[test]
-    fn a_daemon_listens_only_where_a_socket_is_bound() {
-        let runtime_dir = TempDir::new();
-        let socket = runtime_dir.path().join("daemon.sock");
-        assert!(!listens(&socket));
-
-        let listener = UnixListener::bind(&socket).unwrap();
-        assert!(listens(&socket));
-
-        drop(listener);
-        assert!(!listens(&socket));
     }
 
     #[test]

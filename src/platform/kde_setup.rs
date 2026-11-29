@@ -6,7 +6,7 @@ use std::thread;
 
 use thiserror::Error;
 
-use crate::daemon::{client, protocol};
+use crate::daemon::protocol;
 use crate::log;
 use crate::platform::{autostart, shortcuts};
 use crate::session::BoxError;
@@ -179,7 +179,7 @@ fn check_daemon(
         ),
         Ok(State::Inactive) => match protocol::socket_path(env)
             .ok()
-            .filter(|socket| client::listens(socket))
+            .filter(|socket| protocol::listens(socket))
         {
             Some(socket) => (
                 false,

@@ -36,7 +36,7 @@ pub(crate) fn bind(socket: &Path) -> Result<UnixListener, BindError> {
     }
     match UnixListener::bind(socket) {
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            if UnixStream::connect(socket).is_ok() {
+            if protocol::listens(socket) {
                 return Err(BindError::AlreadyRunning(socket.to_owned()));
             }
             fs::remove_file(socket).map_err(io_error)?;
