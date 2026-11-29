@@ -112,7 +112,9 @@ it and restarts it, so a daemon already running gives way to this binary's. The 
 checks that the daemon runs; when it does not, for one with an incomplete configuration, the run fails and names
 `journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a change to
 `config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon does not see
-your shell's environment, so give it the API key with `api_key_file`.
+your shell's environment, so give it the API key with `api_key_file`. Until notifications arrive, what `toggle` and
+`cancel` report when a shortcut runs them (an error, nothing to cancel, or a final text that could not be inserted) goes
+only to the user journal, `journalctl --user`.
 
 ### Insertion at the cursor
 
