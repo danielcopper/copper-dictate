@@ -97,26 +97,40 @@ fn output(program: &str, args: &[&str]) -> Result<std::process::Output, BoxError
         .map_err(|error| format!("cannot run {program}: {error}"))?)
 }
 
-struct Installed {
+struct Written {
     entry: PathBuf,
     unit: PathBuf,
     path_changed: bool,
 }
 
-/// False when a step before the rebuild fails or the daemon does not run after its start.
+/// False when a step before the rebuild fails or the daemon is not seen running after its start.
 pub(crate) fn install_desktop(
     env: Env<'_>,
     binary: &Path,
     programs: &dyn SetupPrograms,
     err: &mut dyn Write,
 ) -> bool {
-    let installed = match install(env, binary, programs) {
-        Ok(installed) => installed,
+    let written = match write_files(env, binary) {
+        Ok(written) => written,
         Err(error) => {
             let _ = log::write(err, error);
             return false;
         }
     };
+    if written.path_changed {
+        let _ = log::write(
+            err,
+            format_args!(
+                "the shortcuts run {} from the next login, since KDE's shortcut service keeps \
+                 the entry it already knows until then",
+                binary.display(),
+            ),
+        );
+    }
+    if let Err(error) = start(programs, &written.unit) {
+        let _ = log::write(err, error);
+        return false;
+    }
     let shortcuts = format!(
         "they default to {} to start and stop a dictation and {} to cancel it",
         shortcuts::TOGGLE_SHORTCUT,
@@ -127,7 +141,7 @@ pub(crate) fn install_desktop(
             err,
             format_args!(
                 "wrote the shortcuts to {} and rebuilt KDE's application database: {shortcuts}",
-                installed.entry.display(),
+                written.entry.display(),
             ),
         ),
         Err(error) => log::write(
@@ -135,22 +149,12 @@ pub(crate) fn install_desktop(
             format_args!(
                 "wrote the shortcuts to {}: {shortcuts}, and work from the next login, since \
                  KDE's application database could not be rebuilt: {error}",
-                installed.entry.display(),
+                written.entry.display(),
             ),
         ),
     };
-    if installed.path_changed {
-        let _ = log::write(
-            err,
-            format_args!(
-                "the shortcuts run {} from the next login, since KDE's shortcut service keeps \
-                 the entry it already knows until then",
-                binary.display(),
-            ),
-        );
-    }
     programs.wait_for_start();
-    let written = installed.unit.display();
+    let written = written.unit.display();
     let journal = format!("`journalctl --user -u {}` shows why", autostart::UNIT);
     match programs.is_active(autostart::UNIT) {
         Ok(true) => {
@@ -185,11 +189,7 @@ pub(crate) fn install_desktop(
     }
 }
 
-fn install(
-    env: Env<'_>,
-    binary: &Path,
-    programs: &dyn SetupPrograms,
-) -> Result<Installed, InstallError> {
+fn write_files(env: Env<'_>, binary: &Path) -> Result<Written, InstallError> {
     if !binary.is_absolute() {
         return Err(InstallError::RelativeBinary(binary.to_owned()));
     }
@@ -204,23 +204,26 @@ fn install(
         fs::read_to_string(&entry).is_ok_and(|previous| !shortcuts::runs(&previous, program));
     write_file(&entry, &shortcuts::desktop_entry(program))?;
     write_file(&unit, &autostart::unit(program))?;
+    Ok(Written {
+        entry,
+        unit,
+        path_changed,
+    })
+}
+
+fn start(programs: &dyn SetupPrograms, unit: &Path) -> Result<(), InstallError> {
     programs
         .enable(autostart::UNIT)
         .map_err(|source| InstallError::Enable {
-            unit: unit.clone(),
+            unit: unit.to_owned(),
             source,
         })?;
     programs
         .restart(autostart::UNIT)
         .map_err(|source| InstallError::Start {
-            unit: unit.clone(),
+            unit: unit.to_owned(),
             source,
-        })?;
-    Ok(Installed {
-        entry,
-        unit,
-        path_changed,
-    })
+        })
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), InstallError> {
@@ -488,11 +491,34 @@ mod tests {
         let lines: Vec<&str> = err.lines().collect();
         assert_eq!(lines.len(), 3, "{err}");
         assert_eq!(
-            lines[1],
+            lines[0],
             format!(
                 "copper-dictate: the shortcuts run {BINARY} from the next login, since KDE's \
                  shortcut service keeps the entry it already knows until then"
             )
+        );
+    }
+
+    #[test]
+    fn a_run_with_a_moved_binary_that_cannot_restart_the_unit_still_says_the_shortcuts_run_it_from_the_next_login()
+     {
+        let home = TempDir::new();
+        install(
+            &[("HOME", home.path())],
+            Path::new("/old/copper-dictate"),
+            &FakePrograms::default(),
+        );
+        let programs = FakePrograms {
+            restart_failure: Some("unit failed to start"),
+            ..FakePrograms::default()
+        };
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(!succeeded);
+        assert!(
+            err.contains(&format!("the shortcuts run {BINARY} from the next login")),
+            "{err}"
         );
     }
 
