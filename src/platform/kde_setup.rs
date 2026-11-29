@@ -42,21 +42,22 @@ pub(crate) trait SetupPrograms {
     fn rebuild_application_database(&self) -> Result<(), BoxError>;
     fn wait_for_start(&self);
     fn is_active(&self, unit: &str) -> Result<bool, BoxError>;
+    fn restarts(&self, unit: &str) -> Result<u32, BoxError>;
 }
 
 pub(crate) struct SystemPrograms;
 
 impl SetupPrograms for SystemPrograms {
     fn enable(&self, unit: &str) -> Result<(), BoxError> {
-        run("systemctl", &["--user", "enable", unit])
+        run("systemctl", &["--user", "enable", unit]).map(drop)
     }
 
     fn restart(&self, unit: &str) -> Result<(), BoxError> {
-        run("systemctl", &["--user", "restart", unit])
+        run("systemctl", &["--user", "restart", unit]).map(drop)
     }
 
     fn rebuild_application_database(&self) -> Result<(), BoxError> {
-        run("kbuildsycoca6", &[])
+        run("kbuildsycoca6", &[]).map(drop)
     }
 
     fn wait_for_start(&self) {
@@ -68,12 +69,24 @@ impl SetupPrograms for SystemPrograms {
             .status
             .success())
     }
+
+    fn restarts(&self, unit: &str) -> Result<u32, BoxError> {
+        let restarts = run(
+            "systemctl",
+            &["--user", "show", "-p", "NRestarts", "--value", unit],
+        )?;
+        let restarts = restarts.trim();
+        Ok(restarts.parse().map_err(|error| {
+            format!("cannot read the unit's restart count from {restarts:?}: {error}")
+        })?)
+    }
 }
 
-fn run(program: &str, args: &[&str]) -> Result<(), BoxError> {
+/// The program's stdout once it succeeded.
+fn run(program: &str, args: &[&str]) -> Result<String, BoxError> {
     let output = output(program, args)?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let command = format!("{program} {}", args.join(" "));
     Err(format!(
@@ -152,8 +165,8 @@ pub(crate) fn install_desktop(
     programs.wait_for_start();
     let written = written.unit.display();
     let journal = format!("`journalctl --user -u {}` shows why", autostart::UNIT);
-    match programs.is_active(autostart::UNIT) {
-        Ok(true) => {
+    match state(programs) {
+        Ok(State::Runs) => {
             let _ = log::write(
                 err,
                 format_args!(
@@ -163,11 +176,21 @@ pub(crate) fn install_desktop(
             );
             true
         }
-        Ok(false) => {
+        Ok(State::Inactive) => {
             let _ = log::write(
                 err,
                 format_args!(
                     "wrote, enabled and started {written}, but the daemon is not running: {journal}"
+                ),
+            );
+            false
+        }
+        Ok(State::Restarted) => {
+            let _ = log::write(
+                err,
+                format_args!(
+                    "wrote, enabled and started {written}, but the daemon is not running: systemd \
+                     restarted it during the wait; {journal}"
                 ),
             );
             false
@@ -183,6 +206,22 @@ pub(crate) fn install_desktop(
             false
         }
     }
+}
+
+enum State {
+    Runs,
+    Inactive,
+    Restarted,
+}
+
+fn state(programs: &dyn SetupPrograms) -> Result<State, BoxError> {
+    if !programs.is_active(autostart::UNIT)? {
+        return Ok(State::Inactive);
+    }
+    if programs.restarts(autostart::UNIT)? > 0 {
+        return Ok(State::Restarted);
+    }
+    Ok(State::Runs)
 }
 
 fn write_files(env: Env<'_>, binary: &Path) -> Result<Written, InstallError> {
@@ -258,6 +297,8 @@ mod tests {
         rebuild_failure: Option<&'static str>,
         inactive: bool,
         is_active_failure: Option<&'static str>,
+        restarts: u32,
+        restarts_failure: Option<&'static str>,
     }
 
     impl FakePrograms {
@@ -290,6 +331,11 @@ mod tests {
         fn is_active(&self, unit: &str) -> Result<bool, BoxError> {
             self.call(format!("is-active {unit}"), self.is_active_failure)?;
             Ok(!self.inactive)
+        }
+
+        fn restarts(&self, unit: &str) -> Result<u32, BoxError> {
+            self.call(format!("restarts {unit}"), self.restarts_failure)?;
+            Ok(self.restarts)
         }
     }
 
@@ -398,6 +444,7 @@ mod tests {
                 "rebuild",
                 "wait",
                 "is-active copper-dictate.service",
+                "restarts copper-dictate.service",
             ]
         );
         assert_eq!(*programs.rebuilds.borrow(), [true]);
@@ -596,7 +643,7 @@ mod tests {
         );
         assert_eq!(
             programs.calls.borrow().last().map(String::as_str),
-            Some("is-active copper-dictate.service")
+            Some("restarts copper-dictate.service")
         );
     }
 
@@ -670,6 +717,54 @@ mod tests {
                 )
                 .as_str()
             )
+        );
+    }
+
+    #[test]
+    fn a_unit_that_restarted_during_the_wait_fails_the_run_as_not_running_and_names_the_journal() {
+        let home = TempDir::new();
+        let programs = FakePrograms {
+            restarts: 1,
+            ..FakePrograms::default()
+        };
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(!succeeded);
+        assert!(!err.contains(": the daemon runs"), "{err}");
+        assert_eq!(
+            err.lines().last(),
+            Some(
+                format!(
+                    "copper-dictate: wrote, enabled and started {}, but the daemon is not running: \
+                     systemd restarted it during the wait; \
+                     `journalctl --user -u copper-dictate.service` shows why",
+                    home.path()
+                        .join(".config/systemd/user/copper-dictate.service")
+                        .display()
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn a_unit_whose_restarts_cannot_be_read_fails_the_run_and_names_the_journal() {
+        let home = TempDir::new();
+        let programs = FakePrograms {
+            restarts_failure: Some("cannot run systemctl: not found"),
+            ..FakePrograms::default()
+        };
+
+        let (succeeded, err) = install(&[("HOME", home.path())], Path::new(BINARY), &programs);
+
+        assert!(!succeeded);
+        assert!(
+            err.lines().last().is_some_and(|line| line.ends_with(
+                ", but cannot check that the daemon runs: cannot run systemctl: not found; \
+                 `journalctl --user -u copper-dictate.service` shows why if it does not"
+            )),
+            "{err}"
         );
     }
 

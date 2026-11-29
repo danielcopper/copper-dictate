@@ -124,7 +124,10 @@ fn install_desktop_names_this_binary_restarts_the_unit_rebuilds_the_application_
     for program in ["systemctl", "kbuildsycoca6"] {
         sandbox.fake_program(
             program,
-            &format!("echo {program} \"$@\" >> '{}'", calls.display()),
+            &format!(
+                "echo {program} \"$@\" >> '{}'\n{SYSTEMCTL_OK}",
+                calls.display()
+            ),
         );
     }
 
@@ -163,7 +166,8 @@ fn install_desktop_names_this_binary_restarts_the_unit_rebuilds_the_application_
         "systemctl --user enable copper-dictate.service\n\
          systemctl --user restart copper-dictate.service\n\
          kbuildsycoca6\n\
-         systemctl --user is-active copper-dictate.service\n"
+         systemctl --user is-active copper-dictate.service\n\
+         systemctl --user show -p NRestarts --value copper-dictate.service\n"
     );
 }
 
@@ -171,7 +175,7 @@ fn install_desktop_names_this_binary_restarts_the_unit_rebuilds_the_application_
 fn install_desktop_without_kbuildsycoca6_succeeds_and_says_the_shortcuts_work_from_the_next_login()
 {
     let sandbox = Sandbox::new("no-sycoca");
-    sandbox.fake_program("systemctl", "exit 0");
+    sandbox.fake_program("systemctl", SYSTEMCTL_OK);
 
     let output = sandbox.install_desktop();
 
@@ -189,7 +193,7 @@ fn install_desktop_without_kbuildsycoca6_succeeds_and_says_the_shortcuts_work_fr
 fn install_desktop_with_a_failing_kbuildsycoca6_succeeds_and_says_the_shortcuts_work_from_the_next_login()
  {
     let sandbox = Sandbox::new("failing-sycoca");
-    sandbox.fake_program("systemctl", "exit 0");
+    sandbox.fake_program("systemctl", SYSTEMCTL_OK);
     sandbox.fake_program("kbuildsycoca6", "echo 'no database here' >&2\nexit 1");
 
     let output = sandbox.install_desktop();
@@ -307,6 +311,49 @@ fn the_toggle_shortcut_prints_no_final_text_but_still_its_warnings_and_errors() 
         String::from_utf8(error.stderr).unwrap(),
         "copper-dictate: the final server failed\n"
     );
+}
+
+#[test]
+fn install_desktop_fails_when_the_unit_restarted_during_the_wait() {
+    let sandbox = Sandbox::new("restarted-unit");
+    sandbox.fake_program("systemctl", "if [ \"$2\" = show ]; then echo 2; fi");
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(
+            ", but the daemon is not running: systemd restarted it during the wait; \
+             `journalctl --user -u copper-dictate.service` shows why\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_checks_the_daemon_only_after_the_wait() {
+    let sandbox = Sandbox::new("start-wait");
+    let stamp = sandbox.path().join("restarted-at");
+    sandbox.fake_program(
+        "systemctl",
+        &format!(
+            "case \"$2\" in\n\
+             restart) /usr/bin/date +%s%N > '{stamp}' ;;\n\
+             is-active) read -r restarted < '{stamp}'\n\
+             [ $(( $(/usr/bin/date +%s%N) - restarted )) -ge 900000000 ] || exit 3 ;;\n\
+             show) echo 0 ;;\n\
+             esac",
+            stamp = stamp.display()
+        ),
+    );
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
 }
 
 #[test]
