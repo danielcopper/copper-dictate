@@ -112,7 +112,7 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
     };
     if session.keep(transcript) {
         log::eprint(
-            "the toggle went away before its final text or failure arrived; the next toggle run without --no-print prints it",
+            "the toggle went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print",
         );
     } else {
         log::eprint(
