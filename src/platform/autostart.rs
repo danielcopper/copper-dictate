@@ -1,35 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-use crate::session::BoxError;
 
 pub(crate) const UNIT: &str = "copper-dictate.service";
-
-/// Enables a systemd user unit; tests replace the one that runs `systemctl`.
-pub(crate) trait ServiceManager {
-    fn enable(&self, unit: &str) -> Result<(), BoxError>;
-}
-
-pub(crate) struct Systemctl;
-
-impl ServiceManager for Systemctl {
-    fn enable(&self, unit: &str) -> Result<(), BoxError> {
-        let output = Command::new("systemctl")
-            .args(["--user", "enable", unit])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("cannot run systemctl: {error}"))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        Err(format!(
-            "`systemctl --user enable {unit}` failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into())
-    }
-}
 
 pub(crate) fn unit_path(config_home: &Path) -> PathBuf {
     config_home.join("systemd").join("user").join(UNIT)

@@ -19,7 +19,7 @@ use clap::{Parser, Subcommand};
 use crate::audio::microphone::Microphone;
 use crate::config::Config;
 use crate::daemon::protocol::{self, Request};
-use crate::platform::autostart::Systemctl;
+use crate::platform::SystemPrograms;
 use crate::servers::final_server::HttpFinalServer;
 use crate::session::{AudioSource, BoxError, Insertion, Session};
 use crate::xdg::Env;
@@ -41,7 +41,8 @@ enum Command {
     /// Discard the running dictation: its recording, or the final text its transcription returns
     Cancel,
     /// Set up the shortcuts on KDE Plasma and the start of the daemon with the desktop session: write the desktop
-    /// entry and the systemd user unit, both naming this binary, and enable the unit
+    /// entry and the systemd user unit, both naming this binary, enable and start the unit, and rebuild KDE's
+    /// application database
     InstallDesktop,
 }
 
@@ -60,7 +61,7 @@ fn main() -> ExitCode {
         Command::Cancel => send(&env, &Request::Cancel),
         Command::InstallDesktop => match std::env::current_exe() {
             Ok(binary) => {
-                platform::install_desktop(&env, &binary, &Systemctl, &mut io::stderr().lock())
+                platform::install_desktop(&env, &binary, &SystemPrograms, &mut io::stderr().lock())
             }
             Err(error) => {
                 log::eprint(format_args!("cannot find this binary's path: {error}"));

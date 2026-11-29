@@ -100,13 +100,14 @@ cancel. With no dictation to cancel, `cancel` says so and exits non-zero.
 `copper-dictate install-desktop` sets both up on KDE Plasma. It names the binary by the absolute path it runs from, so
 run it again after moving the binary. It writes the desktop entry `$XDG_DATA_HOME/applications/copper-dictate.desktop`
 (`~/.local/share/applications/` when the variable is unset), whose two actions run `toggle` on Meta+H and `cancel` on
-Meta+Shift+H. Plasma's global shortcut service binds them once it notices the entry, at the latest after the next login;
-the desktop's shortcut settings list them under copper-dictate, and a shortcut changed there stays changed when
+Meta+Shift+H, and rebuilds KDE's application database with `kbuildsycoca6`, so Plasma's global shortcut service binds
+them at once; where `kbuildsycoca6` is missing or fails, it says so, and the shortcuts work from the next login. The
+desktop's shortcut settings list them under copper-dictate, and a shortcut changed there stays changed when
 `install-desktop` runs again. It also writes the systemd user unit
 `$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset) and
-enables it: the daemon starts with the desktop session (`graphical-session.target`), stops with it, and restarts after a
-crash. `systemctl --user start copper-dictate` starts it at once, and `journalctl --user -u copper-dictate` shows its
-log. Started this way, the daemon does not see your shell's environment, so give it the API key with `api_key_file`.
+enables and starts it: the daemon runs at once, starts with every desktop session (`graphical-session.target`), stops
+with it, and restarts after a crash. `journalctl --user -u copper-dictate` shows its log. Started this way, the daemon
+does not see your shell's environment, so give it the API key with `api_key_file`.
 
 ### Insertion at the cursor
 

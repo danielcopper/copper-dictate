@@ -20,6 +20,24 @@ impl Sandbox {
         &self.0
     }
 
+    /// A shell script named `name` in the sandbox's `bin` directory, which a test puts on `PATH`.
+    fn fake_program(&self, name: &str, script: &str) -> PathBuf {
+        let bin = self.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = bin.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// Runs `install-desktop` with only the sandbox's `bin` directory on `PATH`.
+    fn install_desktop(&self) -> Output {
+        self.command(&["install-desktop"])
+            .env("PATH", self.path().join("bin"))
+            .output()
+            .unwrap()
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
     }
@@ -96,30 +114,21 @@ fn cancel_without_a_running_daemon_fails_and_says_so() {
 }
 
 #[test]
-fn install_desktop_names_this_binary_and_enables_the_unit_with_systemctl() {
+fn install_desktop_names_this_binary_starts_the_unit_and_rebuilds_the_application_database() {
     let sandbox = Sandbox::new("install-desktop");
-    let bin = sandbox.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let calls = sandbox.path().join("systemctl-calls");
-    let systemctl = bin.join("systemctl");
-    fs::write(
-        &systemctl,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = sandbox.path().join("calls");
+    for program in ["systemctl", "kbuildsycoca6"] {
+        sandbox.fake_program(
+            program,
+            &format!("echo {program} \"$@\" >> '{}'", calls.display()),
+        );
+    }
 
-    let output = sandbox
-        .command(&["install-desktop"])
-        .env("PATH", &bin)
-        .output()
-        .unwrap();
+    let output = sandbox.install_desktop();
 
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("next login"), "{stderr}");
     let binary = env!("CARGO_BIN_EXE_copper-dictate");
     let entry = fs::read_to_string(
         sandbox
@@ -147,7 +156,63 @@ fn install_desktop_names_this_binary_and_enables_the_unit_with_systemctl() {
     );
     assert_eq!(
         fs::read_to_string(calls).unwrap(),
-        "--user enable copper-dictate.service\n"
+        "systemctl --user enable --now copper-dictate.service\nkbuildsycoca6\n"
+    );
+}
+
+#[test]
+fn install_desktop_without_kbuildsycoca6_succeeds_and_says_the_shortcuts_work_from_the_next_login()
+{
+    let sandbox = Sandbox::new("no-sycoca");
+    sandbox.fake_program("systemctl", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "from the next login, since KDE's application database could not be rebuilt: cannot run kbuildsycoca6:"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_with_a_failing_kbuildsycoca6_succeeds_and_says_the_shortcuts_work_from_the_next_login()
+ {
+    let sandbox = Sandbox::new("failing-sycoca");
+    sandbox.fake_program("systemctl", "exit 0");
+    sandbox.fake_program("kbuildsycoca6", "echo 'no database here' >&2\nexit 1");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "from the next login, since KDE's application database could not be rebuilt: \
+             `kbuildsycoca6` failed (exit status: 1): no database here\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_desktop_fails_when_systemctl_fails_and_says_why() {
+    let sandbox = Sandbox::new("failing-systemctl");
+    sandbox.fake_program("systemctl", "echo 'no user manager' >&2\nexit 1");
+    sandbox.fake_program("kbuildsycoca6", "exit 0");
+
+    let output = sandbox.install_desktop();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.ends_with(
+            "`systemctl --user enable --now copper-dictate.service` failed (exit status: 1): no user manager\n"
+        ),
+        "{stderr}"
     );
 }
 
