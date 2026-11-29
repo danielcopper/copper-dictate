@@ -107,10 +107,10 @@ fn output(program: &str, args: &[&str]) -> Result<std::process::Output, BoxError
         .map_err(|error| format!("cannot run {program}: {error}"))?)
 }
 
-struct Written {
+struct Files<'a> {
+    program: &'a str,
     entry: PathBuf,
     unit: PathBuf,
-    path_changed: bool,
 }
 
 /// False when a step before the rebuild fails or the daemon is not seen running after its start.
@@ -120,23 +120,17 @@ pub(crate) fn install_desktop(
     programs: &dyn SetupPrograms,
     err: &mut dyn Write,
 ) -> bool {
-    let written = match write_files(env, binary) {
+    let written = files(env, binary).and_then(|files| {
+        write_files(&files, err)?;
+        Ok(files)
+    });
+    let written = match written {
         Ok(written) => written,
         Err(error) => {
             let _ = log::write(err, error);
             return false;
         }
     };
-    if written.path_changed {
-        let _ = log::write(
-            err,
-            format_args!(
-                "the shortcuts run {} from the next login, since KDE's shortcut service keeps \
-                 the entry it already knows until then",
-                binary.display(),
-            ),
-        );
-    }
     if let Err(error) = start(programs, &written.unit) {
         let _ = log::write(err, error);
         return false;
@@ -241,7 +235,7 @@ fn state(programs: &dyn SetupPrograms) -> Result<State, BoxError> {
     Ok(State::Runs)
 }
 
-fn write_files(env: Env<'_>, binary: &Path) -> Result<Written, InstallError> {
+fn files<'a>(env: Env<'_>, binary: &'a Path) -> Result<Files<'a>, InstallError> {
     if !binary.is_absolute() {
         return Err(InstallError::RelativeBinary(binary.to_owned()));
     }
@@ -252,15 +246,28 @@ fn write_files(env: Env<'_>, binary: &Path) -> Result<Written, InstallError> {
     let entry =
         shortcuts::desktop_entry_path(&xdg::data_home(env).ok_or(InstallError::NoDataHome)?);
     let unit = autostart::unit_path(&xdg::config_home(env).ok_or(InstallError::NoConfigHome)?);
-    let path_changed =
-        fs::read_to_string(&entry).is_ok_and(|previous| !shortcuts::runs(&previous, program));
-    write_file(&entry, &shortcuts::desktop_entry(program))?;
-    write_file(&unit, &autostart::unit(program))?;
-    Ok(Written {
+    Ok(Files {
+        program,
         entry,
         unit,
-        path_changed,
     })
+}
+
+fn write_files(files: &Files<'_>, err: &mut dyn Write) -> Result<(), InstallError> {
+    let path_changed = fs::read_to_string(&files.entry)
+        .is_ok_and(|previous| !shortcuts::runs(&previous, files.program));
+    write_file(&files.entry, &shortcuts::desktop_entry(files.program))?;
+    if path_changed {
+        let _ = log::write(
+            err,
+            format_args!(
+                "the shortcuts run {} from the next login, since KDE's shortcut service keeps \
+                 the entry it already knows until then",
+                files.program,
+            ),
+        );
+    }
+    write_file(&files.unit, &autostart::unit(files.program))
 }
 
 fn start(programs: &dyn SetupPrograms, unit: &Path) -> Result<(), InstallError> {
@@ -584,6 +591,41 @@ mod tests {
         assert!(!succeeded);
         assert!(
             err.contains(&format!("the shortcuts run {BINARY} from the next login")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_run_with_a_moved_binary_that_cannot_write_the_unit_still_says_the_shortcuts_run_it_from_the_next_login()
+     {
+        let home = TempDir::new();
+        let data = home.path().join("data");
+        let not_a_directory = home.path().join("config");
+        fs::write(&not_a_directory, "").unwrap();
+        install(
+            &[("XDG_DATA_HOME", &data), ("HOME", home.path())],
+            Path::new("/old/copper-dictate"),
+            &FakePrograms::default(),
+        );
+
+        let (succeeded, err) = install(
+            &[
+                ("XDG_DATA_HOME", &data),
+                ("XDG_CONFIG_HOME", &not_a_directory),
+            ],
+            Path::new(BINARY),
+            &FakePrograms::default(),
+        );
+
+        assert!(!succeeded);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "{err}");
+        assert!(
+            lines[0].contains(&format!("the shortcuts run {BINARY} from the next login")),
+            "{err}"
+        );
+        assert!(
+            lines[1].starts_with("copper-dictate: cannot write "),
             "{err}"
         );
     }
