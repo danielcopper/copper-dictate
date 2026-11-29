@@ -69,10 +69,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), BoxError> {
     .into())
 }
 
-/// Writes the desktop entry with the shortcuts and the user unit that starts the daemon with
-/// the desktop session, both naming `binary`, enables and starts the unit, and rebuilds KDE's
-/// application database so Plasma binds the shortcuts at once; false when a step before the
-/// rebuild fails.
+/// False when a step before the rebuild fails.
 pub(crate) fn install_desktop(
     env: Env<'_>,
     binary: &Path,
@@ -213,7 +210,6 @@ mod tests {
         (succeeded, String::from_utf8(err).unwrap())
     }
 
-    /// The value of `key` in the section `[section]` of a desktop entry or a unit.
     fn value<'a>(file: &'a str, section: &str, key: &str) -> Option<&'a str> {
         let header = format!("[{section}]");
         file.lines()

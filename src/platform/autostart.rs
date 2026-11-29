@@ -6,8 +6,6 @@ pub(crate) fn unit_path(config_home: &Path) -> PathBuf {
     config_home.join("systemd").join("user").join(UNIT)
 }
 
-/// The user unit that starts the daemon with the desktop session, stops it with the session
-/// and restarts it after a crash.
 pub(crate) fn unit(binary: &str) -> String {
     let program = exec_word(binary);
     format!(

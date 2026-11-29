@@ -79,7 +79,6 @@ pub(crate) enum Outcome {
     Cancelled,
 }
 
-/// What a cancel discarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cancelled {
     Recording,

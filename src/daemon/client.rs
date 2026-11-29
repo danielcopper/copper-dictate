@@ -22,8 +22,7 @@ enum ClientError {
     Answer(#[from] serde_json::Error),
 }
 
-/// Sends `toggle`'s or `cancel`'s request and reports the daemon's answer; false when it is
-/// an error.
+/// False on any failure, the daemon's or its own.
 pub(crate) fn run(
     socket: &Path,
     request: &Request,
