@@ -107,7 +107,8 @@ desktop's shortcut settings list them under copper-dictate, and a shortcut chang
 `install-desktop` runs again. It also writes the systemd user unit
 `$XDG_CONFIG_HOME/systemd/user/copper-dictate.service` (`~/.config/systemd/user/` when the variable is unset) and
 enables and starts it: the daemon runs at once, starts with every desktop session (`graphical-session.target`), stops
-with it, and restarts after a crash. `journalctl --user -u copper-dictate` shows its log. Started this way, the daemon
+with it, and restarts after a crash. `journalctl --user -u copper-dictate` shows its log. Once the unit runs the daemon,
+a change to `config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon
 does not see your shell's environment, so give it the API key with `api_key_file`.
 
 ### Insertion at the cursor
