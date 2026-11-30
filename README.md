@@ -35,7 +35,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   server (`/v1/audio/transcriptions`) as 16 kHz mono WAV, with automatic language detection unless the server has a
   default language of its own; the recording is trimmed to the speech first, so the model gets no long silence to invent
   text on, and a recording without speech is not sent at all; a vocabulary prompt from your term list helps names and
-  technical terms come back spelled as you list them, and a last sentence the model repeats is kept once
+  technical terms come back spelled as you list them, a replacement list corrects the misrecognitions it cannot fix, and
+  a last sentence the model repeats is kept once
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
@@ -60,6 +61,7 @@ endpoint = "http://whisper.lan:8000/v1/audio/transcriptions"
 model = "primeline/whisper-large-v3-turbo-german"
 # api_key_file = "/home/me/.config/copper-dictate/final.key"
 # terms = ["Claude Code", "copper-dictate"] # names and technical terms, spelled as they must appear in the text
+# replacements = [{ from = "Cloud Code", to = "Claude Code" }] # recurring misrecognitions and what replaces them
 
 [recording]
 max_seconds = 900 # a recording stops by itself after this long; 15 minutes when left out
@@ -86,6 +88,16 @@ of the list first. A final text that ends with its last sentence two or more tim
 prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?` or `…` before whitespace or the
 text's end (so `1.5` is no end), and are compared after normalising whitespace and case, without the closing
 punctuation. This runs on every final text, with or without a term list.
+
+`replacements` is the replacement list, for a misrecognition the vocabulary prompt does not fix: each `from` phrase in
+the final text is replaced by its `to`, exactly as written. A phrase matches only as whole words, regardless of case,
+and any run of whitespace in the text matches a space between its words; letters, umlauts included, and digits are word
+characters, so `Code` leaves `Codes` and `Code2` alone but matches in `Code-Review`. There are no regular expressions.
+The final text is read once from start to end: where several entries match at the same place, the earlier one in the
+list wins, and the text a replacement puts in is not searched again. A replacement applies wherever its phrase stands,
+so make `from` a phrase you never mean as it is, such as a longer, unambiguous one (`Cloud Code` rather than `Cloud`).
+Replacements run before the filter for a repeated last sentence, so a repeat that only a replacement makes equal is kept
+once too. An empty `from` stops the daemon at start, naming its entry.
 
 ```sh
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below

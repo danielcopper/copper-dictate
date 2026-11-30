@@ -400,6 +400,7 @@ pub(crate) fn test_session_inserting(
         audio,
         Box::new(FakeSpeechDetector),
         final_server,
+        Vec::new(),
         Box::new(insertion),
         max_recording,
     )
