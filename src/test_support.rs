@@ -384,11 +384,21 @@ pub(crate) fn test_session(
     final_server: Box<dyn FinalServer>,
     max_recording: Duration,
 ) -> Arc<Session> {
+    test_session_inserting(audio, final_server, FakeInsertion::default(), max_recording)
+}
+
+/// A [`test_session`] whose final texts go to `insertion`.
+pub(crate) fn test_session_inserting(
+    audio: Box<dyn AudioSource>,
+    final_server: Box<dyn FinalServer>,
+    insertion: FakeInsertion,
+    max_recording: Duration,
+) -> Arc<Session> {
     Session::new(
         audio,
         Box::new(FakeSpeechDetector),
         final_server,
-        Box::new(FakeInsertion::default()),
+        Box::new(insertion),
         max_recording,
     )
 }

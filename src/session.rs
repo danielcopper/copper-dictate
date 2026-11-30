@@ -324,12 +324,10 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{
-        AudioSource, Cancelled, FinalText, Outcome, Recording, SPEECH_MARGIN, Session, insertable,
-    };
+    use super::{AudioSource, Cancelled, FinalText, Outcome, Recording, SPEECH_MARGIN, insertable};
     use crate::test_support::{
-        BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, FakeSpeechDetector,
-        MicrophoneThatStops, test_session, wait_until,
+        BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, MicrophoneThatStops,
+        test_session, test_session_inserting, wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
@@ -394,11 +392,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             Duration::from_millis(50),
         );
 
@@ -419,11 +416,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             Duration::from_millis(50),
         );
         session.toggle();
@@ -469,11 +465,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             Duration::from_millis(50),
         );
         session.toggle();
@@ -497,11 +492,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
         session.toggle();
@@ -523,11 +517,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
         session.toggle();
@@ -553,11 +546,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
         session.toggle();
@@ -594,11 +586,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
         session.toggle();
@@ -791,11 +782,10 @@ mod tests {
         let final_server = FakeFinalServer::answering(&[Ok("first"), Ok("second")]);
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
 
@@ -818,11 +808,10 @@ mod tests {
         let final_server = FakeFinalServer::answering(&[Ok("undelivered")]);
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
         session.toggle();
@@ -847,13 +836,8 @@ mod tests {
             let final_server = FakeFinalServer::answering(&[Err("timed out")]);
             let insertion = FakeInsertion::default();
             let inserted = insertion.inserted.clone();
-            let session = Session::new(
-                audio,
-                Box::new(FakeSpeechDetector),
-                Box::new(final_server),
-                Box::new(insertion),
-                NO_LIMIT,
-            );
+            let session =
+                test_session_inserting(audio, Box::new(final_server), insertion, NO_LIMIT);
 
             session.toggle();
             assert!(matches!(session.toggle(), Outcome::Done(Err(_))));
@@ -868,11 +852,10 @@ mod tests {
         let final_server = FakeFinalServer::answering(&[Ok("eins\nzwei\u{1b}[201~\r\n")]);
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
 
@@ -888,11 +871,10 @@ mod tests {
         let final_server = FakeFinalServer::answering(&[Ok(" \n\t ")]);
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
 
@@ -1022,11 +1004,10 @@ mod tests {
         let received = final_server.received.clone();
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = Session::new(
+        let session = test_session_inserting(
             Box::new(microphone),
-            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            Box::new(insertion),
+            insertion,
             NO_LIMIT,
         );
 
