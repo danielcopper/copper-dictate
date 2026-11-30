@@ -4,7 +4,6 @@ use earshot::{SegmenterOptions, segments};
 
 use crate::session::{Recording, SpeechDetector};
 
-/// Earshot's voice-activity model with its segmenter's default options.
 pub(crate) struct EarshotDetector;
 
 impl SpeechDetector for EarshotDetector {

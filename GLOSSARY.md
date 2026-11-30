@@ -33,8 +33,8 @@ is the live endpoint.\
 _Avoid_: preview server, streaming server
 
 **Final server**:\
-The existing transcription server that turns the whole recording into the final text. Its address in the configuration
-is the final endpoint.\
+The existing transcription server that turns the whole recording, its silence trimmed, into the final text. Its address
+in the configuration is the final endpoint.\
 _Avoid_: Whisper server
 
 ### Client

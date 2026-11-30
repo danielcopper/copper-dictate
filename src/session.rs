@@ -931,8 +931,6 @@ mod tests {
         assert_eq!(session.toggle(), text("next"));
     }
 
-    /// The audio the final server received for a recording of `samples`, the fake detector
-    /// hearing speech in every sample that is not zero.
     fn sent_for(samples: Vec<i16>) -> Vec<i16> {
         let (microphone, _events) = FakeMicrophone::new(samples);
         let final_server = FakeFinalServer::answering(&[Ok("trimmed")]);

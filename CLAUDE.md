@@ -4,17 +4,17 @@
 
 Self-hosted live dictation for Linux desktops: live preview while you speak, an accurate final text when you stop. Today
 the final-text path works: `copper-dictate daemon` records from the default microphone (cpal, so ALSA) on a
-`copper-dictate toggle`, and the next `toggle` cuts the silence before the first and after the last speech down to 300
-ms (speech detected in the client with `earshot`) and sends the rest to an OpenAI-compatible transcription server, or
-discards a recording without speech; the daemon pastes the text at the cursor on KDE Plasma (Wayland), and a `toggle`
-run without `--no-print` also prints it; `copper-dictate cancel` discards the dictation, and at the recording limit the
-microphone stops and the dictation waits for one of the two. `copper-dictate install-desktop` binds `toggle` and
-`cancel` to global shortcuts on KDE Plasma and starts the daemon with the desktop session through a systemd user unit.
-`toggle`, `cancel` and the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is
-`$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API key comes from `api_key_file` or
-`COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in `src/session.rs` is platform-independent,
-with the audio source, the speech detection, the final server and the insertion behind traits. Planned: the live text
-from a realtime WebSocket server, and the overlay as a platform part behind an interface, KDE first.
+`copper-dictate toggle`, and the next `toggle` trims the recording to its speech (detected in the client with `earshot`)
+and sends it to an OpenAI-compatible transcription server, or discards a recording without speech; the daemon pastes the
+text at the cursor on KDE Plasma (Wayland), and a `toggle` run without `--no-print` also prints it;
+`copper-dictate cancel` discards the dictation, and at the recording limit the microphone stops and the dictation waits
+for one of the two. `copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and
+starts the daemon with the desktop session through a systemd user unit. `toggle`, `cancel` and the daemon talk over a
+Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`,
+and the API key comes from `api_key_file` or `COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in
+`src/session.rs` is platform-independent, with the audio source, the speech detection, the final server and the
+insertion behind traits. Planned: the live text from a realtime WebSocket server, and the overlay as a platform part
+behind an interface, KDE first.
 
 ## Where decisions live
 

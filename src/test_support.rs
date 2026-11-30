@@ -363,7 +363,8 @@ pub(crate) fn speech_clip() -> Vec<i16> {
     decode(include_bytes!("../tests/data/librivox-the-raven.wav")).samples
 }
 
-/// 150 ms, by which earshot's segment edges trail the speech: its smoothing and its end delay.
+/// 150 ms, by which earshot's segment edges miss the speech: the preroll moves the start earlier, the
+/// smoothing and the end delay move the end later.
 pub(crate) const DETECTION_SLACK: usize = 2400;
 
 /// Background noise of a quiet room, the same on every call.
@@ -377,8 +378,8 @@ pub(crate) fn quiet_noise(seconds: usize) -> Vec<i16> {
         .collect()
 }
 
-/// A session that hears speech in every sample that is not zero and whose final texts go to a
-/// [`FakeInsertion`] nobody looks at.
+/// A session with a [`FakeSpeechDetector`] whose final texts go to a [`FakeInsertion`] nobody looks
+/// at.
 pub(crate) fn test_session(
     audio: Box<dyn AudioSource>,
     final_server: Box<dyn FinalServer>,

@@ -33,8 +33,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   every Linux desktop has it)
 - **Accurate final text** — when you stop, the recording goes once to a self-hosted OpenAI-compatible transcription
   server (`/v1/audio/transcriptions`) as 16 kHz mono WAV, with automatic language detection unless the server has a
-  default language of its own; the silence before the first and after the last speech is cut down to 300 ms first, so
-  the model invents no text on it, and a recording without speech is not sent at all
+  default language of its own; the recording is trimmed to the speech first, so the model gets no long silence to invent
+  text on, and a recording without speech is not sent at all
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
