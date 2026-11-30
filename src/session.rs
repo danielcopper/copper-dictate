@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::mem;
+use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -31,6 +32,15 @@ pub(crate) struct Stopped {
 pub(crate) trait Capture: Send {
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError>;
 }
+
+/// Finds the speech in a recording: the samples from the start of its first speech to the end of
+/// its last, `None` when it holds none.
+pub(crate) trait SpeechDetector: Send + Sync {
+    fn speech(&self, recording: &Recording) -> Option<Range<usize>>;
+}
+
+/// The samples kept before the first and after the last speech.
+pub(crate) const SPEECH_MARGIN: usize = Recording::SAMPLE_RATE as usize * 300 / 1000;
 
 pub(crate) trait FinalServer: Send + Sync {
     fn transcribe(&self, recording: &Recording) -> Result<String, BoxError>;
@@ -119,6 +129,7 @@ impl Shared {
 
 pub(crate) struct Session {
     audio: Box<dyn AudioSource>,
+    speech_detector: Box<dyn SpeechDetector>,
     final_server: Box<dyn FinalServer>,
     insertion: Box<dyn Insertion>,
     max_recording: Duration,
@@ -129,12 +140,14 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn new(
         audio: Box<dyn AudioSource>,
+        speech_detector: Box<dyn SpeechDetector>,
         final_server: Box<dyn FinalServer>,
         insertion: Box<dyn Insertion>,
         max_recording: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             audio,
+            speech_detector,
             final_server,
             insertion,
             max_recording,
@@ -272,11 +285,27 @@ impl Session {
         if recording.samples.is_empty() {
             return Err("the microphone delivered no audio, so nothing was sent".to_owned());
         }
+        let recording = self.trimmed(recording)?;
         let text = self
             .final_server
             .transcribe(&recording)
             .map_err(|error| format!("the final server failed: {error}"))?;
         Ok(FinalText { text, glitches })
+    }
+
+    fn trimmed(&self, mut recording: Recording) -> Result<Recording, String> {
+        let speech = self
+            .speech_detector
+            .speech(&recording)
+            .ok_or("no speech was heard, so nothing was sent")?;
+        let end = speech
+            .end
+            .saturating_add(SPEECH_MARGIN)
+            .min(recording.samples.len());
+        let start = speech.start.saturating_sub(SPEECH_MARGIN).min(end);
+        recording.samples.truncate(end);
+        recording.samples.drain(..start);
+        Ok(recording)
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -295,14 +324,17 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{AudioSource, Cancelled, FinalText, Outcome, Recording, Session, insertable};
+    use super::{
+        AudioSource, Cancelled, FinalText, Outcome, Recording, SPEECH_MARGIN, Session, insertable,
+    };
     use crate::test_support::{
-        BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, MicrophoneThatStops,
-        test_session, wait_until,
+        BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, FakeSpeechDetector,
+        MicrophoneThatStops, test_session, wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
     const WAIT: Duration = Duration::from_secs(10);
+    const SECOND: usize = Recording::SAMPLE_RATE as usize;
 
     fn final_text(text: &str) -> FinalText {
         FinalText {
@@ -364,6 +396,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             Duration::from_millis(50),
@@ -388,6 +421,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             Duration::from_millis(50),
@@ -437,6 +471,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             Duration::from_millis(50),
@@ -464,6 +499,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -489,6 +525,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -518,6 +555,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -558,6 +596,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -754,6 +793,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -780,6 +820,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -806,8 +847,13 @@ mod tests {
             let final_server = FakeFinalServer::answering(&[Err("timed out")]);
             let insertion = FakeInsertion::default();
             let inserted = insertion.inserted.clone();
-            let session =
-                Session::new(audio, Box::new(final_server), Box::new(insertion), NO_LIMIT);
+            let session = Session::new(
+                audio,
+                Box::new(FakeSpeechDetector),
+                Box::new(final_server),
+                Box::new(insertion),
+                NO_LIMIT,
+            );
 
             session.toggle();
             assert!(matches!(session.toggle(), Outcome::Done(Err(_))));
@@ -824,6 +870,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -843,6 +890,7 @@ mod tests {
         let inserted = insertion.inserted.clone();
         let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
             Box::new(insertion),
             NO_LIMIT,
@@ -896,5 +944,100 @@ mod tests {
         assert!(!session.keep(Ok(final_text("late"))));
 
         assert_eq!(session.toggle(), text("next"));
+    }
+
+    /// The audio the final server received for a recording of `samples`, the fake detector
+    /// hearing speech in every sample that is not zero.
+    fn sent_for(samples: Vec<i16>) -> Vec<i16> {
+        let (microphone, _events) = FakeMicrophone::new(samples);
+        let final_server = FakeFinalServer::answering(&[Ok("trimmed")]);
+        let received = final_server.received.clone();
+        let session = test_session(Box::new(microphone), Box::new(final_server), NO_LIMIT);
+
+        session.toggle();
+        assert_eq!(session.toggle(), text("trimmed"));
+
+        let mut received = received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        received.pop().unwrap().samples
+    }
+
+    #[test]
+    fn five_seconds_of_silence_at_the_end_are_cut_to_the_margin_after_the_last_speech() {
+        let speech = vec![9; 2 * SECOND];
+
+        let sent = sent_for([speech.clone(), vec![0; 5 * SECOND]].concat());
+
+        assert!(
+            sent == [speech, vec![0; SPEECH_MARGIN]].concat(),
+            "the speech and the margin after it"
+        );
+    }
+
+    #[test]
+    fn silence_at_the_start_is_cut_to_the_margin_before_the_first_speech() {
+        let speech = vec![9; 2 * SECOND];
+
+        let sent = sent_for([vec![0; 5 * SECOND], speech.clone()].concat());
+
+        assert!(
+            sent == [vec![0; SPEECH_MARGIN], speech].concat(),
+            "the margin before the speech and the speech"
+        );
+    }
+
+    #[test]
+    fn the_margin_is_three_hundred_milliseconds() {
+        assert_eq!(SPEECH_MARGIN, 4800);
+    }
+
+    #[test]
+    fn pauses_between_sentences_stay_in_the_audio() {
+        let sentence = vec![9; SECOND];
+        let pause = vec![0; 2 * SECOND];
+        let spoken = [sentence.clone(), pause, sentence].concat();
+
+        let sent = sent_for([vec![0; 3 * SECOND], spoken.clone(), vec![0; 3 * SECOND]].concat());
+
+        assert!(
+            sent == [vec![0; SPEECH_MARGIN], spoken, vec![0; SPEECH_MARGIN]].concat(),
+            "the sentences with the pause between them"
+        );
+    }
+
+    #[test]
+    fn silence_shorter_than_the_margin_stays() {
+        let recording = [vec![0; 100], vec![9; SECOND], vec![0; 100]].concat();
+
+        assert!(
+            sent_for(recording.clone()) == recording,
+            "the recording is sent whole"
+        );
+    }
+
+    #[test]
+    fn a_recording_without_speech_sends_nothing_inserts_nothing_and_says_no_speech_was_heard() {
+        let (microphone, _events) = FakeMicrophone::new(vec![0; 5 * SECOND]);
+        let final_server = FakeFinalServer::answering(&[]);
+        let received = final_server.received.clone();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Box::new(microphone),
+            Box::new(FakeSpeechDetector),
+            Box::new(final_server),
+            Box::new(insertion),
+            NO_LIMIT,
+        );
+
+        session.toggle();
+
+        assert_eq!(
+            session.toggle(),
+            failed("no speech was heard, so nothing was sent")
+        );
+        assert!(received.lock().unwrap().is_empty());
+        assert!(inserted.lock().unwrap().is_empty());
+        assert_eq!(session.toggle(), Outcome::Started, "a new dictation starts");
     }
 }

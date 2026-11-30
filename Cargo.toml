@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18"
+earshot = "2"
 futures-core = "0.3"
 reis = "0.7"
 rustix = { version = "1", features = ["event", "time"] }
