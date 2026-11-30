@@ -13,6 +13,8 @@ use crate::xdg::{self, Env};
 const API_KEY_VARIABLE: &str = "COPPER_DICTATE_FINAL_API_KEY";
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
+/// Whisper keeps only the last 223 tokens of a prompt and drops the rest without a word.
+const PROMPT_TOKEN_LIMIT: usize = 223;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -32,6 +34,7 @@ pub(crate) struct FinalServerConfig {
     pub(crate) endpoint: Uri,
     pub(crate) model: String,
     pub(crate) api_key: Option<ApiKey>,
+    pub(crate) vocabulary_prompt: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -113,6 +116,8 @@ struct FinalSection {
     endpoint: String,
     model: String,
     api_key_file: Option<PathBuf>,
+    #[serde(default)]
+    terms: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +184,8 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         ))
     })?;
 
+    let vocabulary_prompt = vocabulary_prompt(&file.final_server.terms).map_err(invalid)?;
+
     let api_key = match file.final_server.api_key_file {
         Some(key_file) => {
             let key_file = path.parent().unwrap_or(Path::new("")).join(key_file);
@@ -204,12 +211,40 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             endpoint,
             model: file.final_server.model,
             api_key,
+            vocabulary_prompt,
         },
         max_recording: Duration::from_secs(file.recording.max_seconds),
         insertion: InsertionConfig {
             restore_timeout: Duration::from_millis(file.insertion.restore_timeout_ms),
         },
     })
+}
+
+fn vocabulary_prompt(terms: &[String]) -> Result<Option<String>, String> {
+    if terms.iter().any(|term| term.trim().is_empty()) {
+        return Err("terms in [final] must not hold an empty term".to_owned());
+    }
+    let Some((last, others)) = terms.split_last() else {
+        return Ok(None);
+    };
+    let listed = if others.is_empty() {
+        last.clone()
+    } else {
+        format!("{} and {last}", others.join(", "))
+    };
+    let prompt = format!("This dictation may mention {listed}.");
+    let tokens = estimated_tokens(&prompt);
+    if tokens > PROMPT_TOKEN_LIMIT {
+        return Err(format!(
+            "the vocabulary prompt built from terms in [final] is about {tokens} tokens long, more than the {PROMPT_TOKEN_LIMIT} tokens Whisper keeps of a prompt; shorten the term list"
+        ));
+    }
+    Ok(Some(prompt))
+}
+
+/// A conservative estimate without Whisper's tokenizer.
+fn estimated_tokens(prompt: &str) -> usize {
+    prompt.len().div_ceil(2)
 }
 
 fn parse_endpoint(text: &str) -> Option<Uri> {
@@ -228,7 +263,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ApiKey, Config, ConfigError, FinalServerConfig, InsertionConfig, KeyError, load, path,
+        ApiKey, Config, ConfigError, FinalServerConfig, InsertionConfig, KeyError,
+        estimated_tokens, load, path,
     };
     use crate::test_support::TempDir;
 
@@ -334,6 +370,7 @@ mod tests {
                         .unwrap(),
                     model: "whisper-large-v3".to_owned(),
                     api_key: None,
+                    vocabulary_prompt: None,
                 },
                 max_recording: Duration::from_mins(15),
                 insertion: InsertionConfig {
@@ -642,5 +679,84 @@ mod tests {
             error.to_string().contains("missing field `model`"),
             "{error}"
         );
+    }
+
+    fn prompt_for(terms: &str) -> Option<String> {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &format!("{MINIMAL}terms = {terms}\n"));
+
+        load(&config_path, &env(&[]))
+            .unwrap()
+            .final_server
+            .vocabulary_prompt
+    }
+
+    #[test]
+    fn the_vocabulary_prompt_is_one_sentence_listing_the_terms_in_their_order() {
+        assert_eq!(
+            prompt_for(r#"["Claude Code"]"#).as_deref(),
+            Some("This dictation may mention Claude Code.")
+        );
+        assert_eq!(
+            prompt_for(r#"["Claude Code", "Whisper"]"#).as_deref(),
+            Some("This dictation may mention Claude Code and Whisper.")
+        );
+        assert_eq!(
+            prompt_for(r#"["Claude Code", "copper-dictate", "Whisper", "Grüße"]"#).as_deref(),
+            Some("This dictation may mention Claude Code, copper-dictate, Whisper and Grüße.")
+        );
+    }
+
+    #[test]
+    fn without_terms_there_is_no_vocabulary_prompt() {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, MINIMAL);
+
+        let config = load(&config_path, &env(&[])).unwrap();
+
+        assert_eq!(config.final_server.vocabulary_prompt, None);
+        assert_eq!(prompt_for("[]"), None, "an empty term list");
+    }
+
+    #[test]
+    fn an_empty_term_is_refused() {
+        for terms in [r#"["Whisper", ""]"#, r#"["  "]"#] {
+            let dir = TempDir::new();
+            let config_path = write_config(&dir, &format!("{MINIMAL}terms = {terms}\n"));
+
+            let message = invalid_message(load(&config_path, &env(&[])), &config_path);
+
+            assert!(message.contains("empty term"), "{terms}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_vocabulary_prompt_over_the_limit_is_refused_naming_its_length_and_the_limit() {
+        let frame = "This dictation may mention .".len();
+        let fitting = "x".repeat(2 * 223 - frame);
+        assert!(
+            prompt_for(&format!("[{fitting:?}]")).is_some(),
+            "223 tokens fit"
+        );
+        let dir = TempDir::new();
+        let config_path = write_config(
+            &dir,
+            &format!("{MINIMAL}terms = [{:?}]\n", format!("{fitting}x")),
+        );
+
+        let message = invalid_message(load(&config_path, &env(&[])), &config_path);
+
+        assert!(message.contains("terms"), "{message}");
+        assert!(message.contains("about 224 tokens"), "{message}");
+        assert!(message.contains("223 tokens"), "{message}");
+    }
+
+    #[test]
+    fn the_prompt_length_counts_two_utf8_bytes_as_a_token_rounded_up() {
+        assert_eq!(estimated_tokens(""), 0);
+        assert_eq!(estimated_tokens("ab"), 1);
+        assert_eq!(estimated_tokens("abc"), 2);
+        assert_eq!(estimated_tokens("ü"), 1);
+        assert_eq!(estimated_tokens("…"), 2);
     }
 }

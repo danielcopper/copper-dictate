@@ -57,6 +57,7 @@ the variable is unset):
 endpoint = "http://whisper.lan:8000/v1/audio/transcriptions"
 model = "primeline/whisper-large-v3-turbo-german"
 # api_key_file = "/home/me/.config/copper-dictate/final.key"
+# terms = ["Claude Code", "copper-dictate"] # names and technical terms, spelled as they must appear in the text
 
 [recording]
 max_seconds = 900 # a recording stops by itself after this long; 15 minutes when left out
@@ -70,6 +71,16 @@ The endpoint is the full URL, `http` or `https`. The API key never goes into thi
 environment variable `COPPER_DICTATE_FINAL_API_KEY`; with neither, or with the variable empty, the request carries no
 key. A key file that is empty, or a key with spaces, line breaks or characters outside visible ASCII, stops the daemon
 at start.
+
+`terms` is the term list. With it, every request carries a vocabulary prompt, the sentence
+`This dictation may mention Claude Code and copper-dictate.` with the terms in their order, so the final text spells
+them that way; without it, or with it empty, the request carries no prompt. Whisper keeps only the last 223 tokens of a
+prompt, so a term list whose prompt is longer stops the daemon at start, naming the prompt's length and the limit; the
+length is estimated as the prompt's UTF-8 bytes divided by two, which is more than Whisper counts for most text. An
+empty term also stops the daemon at start. A final text that ends with its last sentence two or more times in a row, a
+known side effect of the prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?` or `…`
+before whitespace or the text's end (so `1.5` is no end), and are compared without regard to whitespace, case and the
+closing punctuation. This runs on every final text, with or without a term list.
 
 ```sh
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below

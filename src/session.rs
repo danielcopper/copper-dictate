@@ -79,6 +79,65 @@ fn insertable(text: &str) -> Option<String> {
     (!inserted.trim().is_empty()).then_some(inserted)
 }
 
+const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
+
+/// The final text with its last sentence once where it ends with that sentence two or more
+/// times in a row, a side effect of the vocabulary prompt.
+fn without_repeated_last_sentence(text: String) -> String {
+    let sentences = sentences(&text);
+    let normalised = |sentence: &Range<usize>| comparable(&text[sentence.clone()]);
+    let Some(last) = sentences.last() else {
+        return text;
+    };
+    let last_sentence = normalised(last);
+    if last_sentence.is_empty() {
+        return text;
+    }
+    let repeats = sentences
+        .iter()
+        .rev()
+        .take_while(|sentence| normalised(sentence) == last_sentence)
+        .count();
+    if repeats < 2 {
+        return text;
+    }
+    let kept = sentences[sentences.len() - repeats].end;
+    let mut filtered = text[..kept].to_owned();
+    filtered.push_str(&text[last.end..]);
+    filtered
+}
+
+/// The sentences of a text with their closing punctuation, as byte ranges; a sentence end
+/// closes a sentence only before whitespace or at the end, so that "1.5" stays whole.
+fn sentences(text: &str) -> Vec<Range<usize>> {
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, char)) = chars.next() {
+        if !SENTENCE_ENDS.contains(&char) {
+            continue;
+        }
+        let end = at + char.len_utf8();
+        if chars.peek().is_none_or(|(_, char)| char.is_whitespace()) {
+            sentences.push(start..end);
+            start = end;
+        }
+    }
+    if !text[start..].trim().is_empty() {
+        sentences.push(start..text.len());
+    }
+    sentences
+}
+
+fn comparable(sentence: &str) -> String {
+    sentence
+        .trim_end_matches(SENTENCE_ENDS)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Started,
@@ -290,7 +349,10 @@ impl Session {
             .final_server
             .transcribe(&recording)
             .map_err(|error| format!("the final server failed: {error}"))?;
-        Ok(FinalText { text, glitches })
+        Ok(FinalText {
+            text: without_repeated_last_sentence(text),
+            glitches,
+        })
     }
 
     fn trimmed(&self, mut recording: Recording) -> Result<Recording, String> {
@@ -326,7 +388,7 @@ mod tests {
 
     use super::{
         AudioSource, Cancelled, FinalText, Outcome, Recording, SPEECH_MARGIN, Session,
-        SpeechDetector, insertable,
+        SpeechDetector, insertable, without_repeated_last_sentence,
     };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, MicrophoneThatStops,
@@ -1063,6 +1125,107 @@ mod tests {
                 "{span:?}"
             );
             assert!(received.lock().unwrap().is_empty(), "{span:?}");
+        }
+    }
+
+    fn dictated(answer: &str) -> (Outcome, Vec<String>) {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let final_server = FakeFinalServer::answering(&[Ok(answer)]);
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = test_session_inserting(
+            Box::new(microphone),
+            Box::new(final_server),
+            insertion,
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        let outcome = session.toggle();
+        let inserted = inserted.lock().unwrap().clone();
+        (outcome, inserted)
+    }
+
+    #[test]
+    fn a_final_text_ending_with_its_last_sentence_twice_is_inserted_and_returned_with_it_once() {
+        let (outcome, inserted) = dictated(" Ich nutze Claude Code. Das ist alles. Das ist alles.");
+
+        assert_eq!(outcome, text(" Ich nutze Claude Code. Das ist alles."));
+        assert_eq!(inserted, [" Ich nutze Claude Code. Das ist alles."]);
+    }
+
+    #[test]
+    fn a_sentence_twice_elsewhere_in_the_final_text_stays() {
+        let answer = " Ja. Ja. Das war es.";
+
+        let (outcome, inserted) = dictated(answer);
+
+        assert_eq!(outcome, text(answer));
+        assert_eq!(inserted, [answer]);
+    }
+
+    #[test]
+    fn a_last_sentence_three_times_is_cut_to_one() {
+        assert_eq!(
+            without_repeated_last_sentence("Eins. Zwei. Zwei. Zwei.".to_owned()),
+            "Eins. Zwei."
+        );
+    }
+
+    #[test]
+    fn repeats_are_compared_without_whitespace_case_and_closing_punctuation() {
+        assert_eq!(
+            without_repeated_last_sentence("Das ist gut.  das IST\ngut! Das ist gut".to_owned()),
+            "Das ist gut."
+        );
+    }
+
+    #[test]
+    fn every_sentence_end_closes_a_sentence() {
+        for end in [".", "!", "?", "…", "...", "?!"] {
+            assert_eq!(
+                without_repeated_last_sentence(format!("Eins{end} Zwei{end} Zwei{end}")),
+                format!("Eins{end} Zwei{end}"),
+                "{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_after_the_repeat_stays() {
+        assert_eq!(
+            without_repeated_last_sentence("Eins. Eins. \n".to_owned()),
+            "Eins. \n"
+        );
+    }
+
+    #[test]
+    fn a_point_inside_a_number_or_word_ends_no_sentence() {
+        for kept in ["Wir nehmen Version 1.1", "Siehe example.com.com"] {
+            assert_eq!(without_repeated_last_sentence(kept.to_owned()), kept);
+        }
+        assert_eq!(
+            without_repeated_last_sentence("Version 1.5 ist da. Version 1.5 ist da.".to_owned()),
+            "Version 1.5 ist da."
+        );
+    }
+
+    #[test]
+    fn a_final_text_without_a_repeat_stays_as_it_is() {
+        for kept in [
+            "",
+            " ",
+            "Eins",
+            "Eins. Zwei.",
+            "Eins. Zwei. Eins.",
+            "Gut. … …",
+            "? ?",
+        ] {
+            assert_eq!(
+                without_repeated_last_sentence(kept.to_owned()),
+                kept,
+                "{kept:?}"
+            );
         }
     }
 }

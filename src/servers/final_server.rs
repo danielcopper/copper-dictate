@@ -102,7 +102,11 @@ fn answer_minutes(samples: usize) -> u32 {
 impl FinalServer for HttpFinalServer {
     fn transcribe(&self, recording: &Recording) -> Result<String, BoxError> {
         let wav = wav::encode(&recording.samples)?;
-        let (content_type, body) = multipart(&self.config.model, &wav);
+        let (content_type, body) = multipart(
+            &self.config.model,
+            self.config.vocabulary_prompt.as_deref(),
+            &wav,
+        );
         let mut request = self
             .agent
             .post(self.config.endpoint.clone())
@@ -151,15 +155,26 @@ fn error_answer(body: &mut Body) -> String {
     answer
 }
 
-fn multipart(model: &str, wav: &[u8]) -> (String, Vec<u8>) {
-    let boundary = boundary_absent_from(wav);
-    let mut body = Vec::with_capacity(wav.len() + 512);
+fn multipart(model: &str, prompt: Option<&str>, wav: &[u8]) -> (String, Vec<u8>) {
+    let mut fields = vec![("model", model)];
+    fields.extend(prompt.map(|prompt| ("prompt", prompt)));
+    let mut contents: Vec<&[u8]> = fields.iter().map(|(_, value)| value.as_bytes()).collect();
+    contents.push(wav);
+    let boundary = boundary_absent_from(&contents);
+    let mut body = Vec::with_capacity(wav.len() + 1024);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"{name}\"\r\n\r\n\
+                 {value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
     body.extend_from_slice(
         format!(
             "--{boundary}\r\n\
-             Content-Disposition: form-data; name=\"model\"\r\n\r\n\
-             {model}\r\n\
-             --{boundary}\r\n\
              Content-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n\
              Content-Type: audio/wav\r\n\r\n"
         )
@@ -170,14 +185,14 @@ fn multipart(model: &str, wav: &[u8]) -> (String, Vec<u8>) {
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
-fn boundary_absent_from(data: &[u8]) -> String {
+fn boundary_absent_from(contents: &[&[u8]]) -> String {
     let mut attempt = 0u64;
     loop {
         let boundary = format!("copper-dictate-{attempt:016x}");
-        if !data
-            .windows(boundary.len())
-            .any(|window| window == boundary.as_bytes())
-        {
+        if !contents.iter().any(|data| {
+            data.windows(boundary.len())
+                .any(|window| window == boundary.as_bytes())
+        }) {
             return boundary;
         }
         attempt += 1;
@@ -194,11 +209,13 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{HttpFinalServer, TIMEOUTS, Timeouts, answer_minutes, boundary_absent_from};
+    use super::{
+        HttpFinalServer, TIMEOUTS, Timeouts, answer_minutes, boundary_absent_from, multipart,
+    };
     use crate::config;
     use crate::session::{BoxError, FinalServer, Recording};
     use crate::test_support::{
-        Decoded, FakeHttpServer, HttpAnswer, Part, TempDir, decode, final_server_config,
+        Decoded, FakeHttpServer, HttpAnswer, Part, Request, TempDir, decode, final_server_config,
         read_request,
     };
 
@@ -562,8 +579,76 @@ mod tests {
         let data = b"xx copper-dictate-0000000000000000 copper-dictate-0000000000000001 yy";
 
         assert_eq!(
-            boundary_absent_from(data),
+            boundary_absent_from(&[data]),
             "copper-dictate-0000000000000002"
         );
+    }
+
+    #[test]
+    fn the_boundary_never_occurs_in_the_model_or_the_prompt() {
+        let (content_type, _) = multipart(
+            "copper-dictate-0000000000000000",
+            Some("This dictation may mention copper-dictate-0000000000000001."),
+            b"wav",
+        );
+
+        assert_eq!(
+            content_type,
+            "multipart/form-data; boundary=copper-dictate-0000000000000002"
+        );
+    }
+
+    fn request_for_config(extra: &str) -> Request {
+        let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
+        let dir = TempDir::new();
+        let config_path = dir.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[final]\nendpoint = {:?}\nmodel = \"whisper-large-v3\"\n{extra}",
+                fake.url
+            ),
+        )
+        .unwrap();
+        let config = config::load(&config_path, &|_: &str| None).unwrap();
+
+        HttpFinalServer::new(config.final_server)
+            .transcribe(&short_silence())
+            .unwrap();
+
+        fake.requests.recv().unwrap()
+    }
+
+    #[test]
+    fn the_request_carries_the_vocabulary_prompt_with_every_configured_term() {
+        let terms = ["Claude Code", "copper-dictate", "Grüße"];
+
+        let request = request_for_config(&format!("terms = {terms:?}\n"));
+
+        let parts = request.multipart();
+        let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["model", "prompt", "file"]);
+        assert_eq!(
+            parts[1],
+            text_part(
+                "prompt",
+                "This dictation may mention Claude Code, copper-dictate and Grüße."
+            )
+        );
+        let prompt = String::from_utf8(parts[1].data.clone()).unwrap();
+        for term in terms {
+            assert!(prompt.contains(term), "{term} in {prompt}");
+        }
+    }
+
+    #[test]
+    fn without_a_term_list_the_request_carries_no_prompt() {
+        for extra in ["", "terms = []\n"] {
+            let request = request_for_config(extra);
+
+            let parts = request.multipart();
+            let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+            assert_eq!(names, ["model", "file"], "{extra:?}");
+        }
     }
 }

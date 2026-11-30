@@ -293,6 +293,7 @@ pub(crate) fn final_server_config(url: &str, api_key: Option<&str>) -> FinalServ
         endpoint: url.parse().unwrap(),
         model: "whisper-large-v3".to_owned(),
         api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
+        vocabulary_prompt: None,
     }
 }
 
