@@ -88,7 +88,6 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    /// `None` when `from` holds nothing but whitespace.
     pub(crate) fn new(from: &str, to: &str) -> Option<Self> {
         let words: Vec<String> = from.split_whitespace().map(str::to_owned).collect();
         (!words.is_empty()).then(|| Self {
@@ -1394,10 +1393,10 @@ mod tests {
 
     #[test]
     fn where_two_entries_match_at_the_same_place_the_earlier_one_in_the_list_wins() {
-        let shorter_first = replacements(&[("Cloud", "Claude"), ("Cloud Code", "Claude Code")]);
+        let shorter_first = replacements(&[("Cloud", "Wolke"), ("Cloud Code", "Claude Code")]);
         let longer_first = replacements(&[("Cloud Code", "Claude Code"), ("Cloud", "Wolke")]);
 
-        assert_eq!(replaced("Cloud Code", &shorter_first), "Claude Code");
+        assert_eq!(replaced("Cloud Code", &shorter_first), "Wolke Code");
         assert_eq!(replaced("Cloud Codes", &longer_first), "Wolke Codes");
         assert_eq!(replaced("Cloud Code", &longer_first), "Claude Code");
     }
