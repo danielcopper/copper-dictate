@@ -294,15 +294,14 @@ impl Session {
     }
 
     fn trimmed(&self, mut recording: Recording) -> Result<Recording, String> {
+        let length = recording.samples.len();
         let speech = self
             .speech_detector
             .speech(&recording)
+            .filter(|speech| !speech.is_empty() && speech.start < length)
             .ok_or("no speech was heard, so nothing was sent")?;
-        let end = speech
-            .end
-            .saturating_add(SPEECH_MARGIN)
-            .min(recording.samples.len());
-        let start = speech.start.saturating_sub(SPEECH_MARGIN).min(end);
+        let end = speech.end.saturating_add(SPEECH_MARGIN).min(length);
+        let start = speech.start.saturating_sub(SPEECH_MARGIN);
         recording.samples.truncate(end);
         recording.samples.drain(..start);
         Ok(recording)
@@ -321,10 +320,14 @@ fn stop(capture: Box<dyn Capture>) -> Result<Stopped, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::thread;
     use std::time::Duration;
 
-    use super::{AudioSource, Cancelled, FinalText, Outcome, Recording, SPEECH_MARGIN, insertable};
+    use super::{
+        AudioSource, Cancelled, FinalText, Outcome, Recording, SPEECH_MARGIN, Session,
+        SpeechDetector, insertable,
+    };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, MicrophoneThatStops,
         test_session, test_session_inserting, wait_until,
@@ -1020,5 +1023,48 @@ mod tests {
         assert!(received.lock().unwrap().is_empty());
         assert!(inserted.lock().unwrap().is_empty());
         assert_eq!(session.toggle(), Outcome::Started, "a new dictation starts");
+    }
+
+    struct HearingSpeechIn(Range<usize>);
+
+    impl SpeechDetector for HearingSpeechIn {
+        fn speech(&self, _recording: &Recording) -> Option<Range<usize>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_span_without_samples_of_the_recording_counts_as_no_speech() {
+        let length = SECOND;
+        let spans = [
+            100..100,
+            Range {
+                start: 200,
+                end: 100,
+            },
+            length..length + 100,
+            length + SPEECH_MARGIN..length + SPEECH_MARGIN + 100,
+        ];
+        for span in spans {
+            let (microphone, _events) = FakeMicrophone::new(vec![9; length]);
+            let final_server = FakeFinalServer::answering(&[Ok("invented")]);
+            let received = final_server.received.clone();
+            let session = Session::new(
+                Box::new(microphone),
+                Box::new(HearingSpeechIn(span.clone())),
+                Box::new(final_server),
+                Box::new(FakeInsertion::default()),
+                NO_LIMIT,
+            );
+
+            session.toggle();
+
+            assert_eq!(
+                session.toggle(),
+                failed("no speech was heard, so nothing was sent"),
+                "{span:?}"
+            );
+            assert!(received.lock().unwrap().is_empty(), "{span:?}");
+        }
     }
 }
