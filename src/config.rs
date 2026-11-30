@@ -221,14 +221,15 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
 }
 
 fn vocabulary_prompt(terms: &[String]) -> Result<Option<String>, String> {
-    if terms.iter().any(|term| term.trim().is_empty()) {
+    let terms: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
+    if terms.iter().any(|term| term.is_empty()) {
         return Err("terms in [final] must not hold an empty term".to_owned());
     }
     let Some((last, others)) = terms.split_last() else {
         return Ok(None);
     };
     let listed = if others.is_empty() {
-        last.clone()
+        (*last).to_owned()
     } else {
         format!("{} and {last}", others.join(", "))
     };
@@ -704,6 +705,14 @@ mod tests {
         assert_eq!(
             prompt_for(r#"["Claude Code", "copper-dictate", "Whisper", "Grüße"]"#).as_deref(),
             Some("This dictation may mention Claude Code, copper-dictate, Whisper and Grüße.")
+        );
+    }
+
+    #[test]
+    fn a_term_goes_into_the_vocabulary_prompt_without_surrounding_whitespace() {
+        assert_eq!(
+            prompt_for(r#"[" Claude Code ", "Whisper\n"]"#).as_deref(),
+            Some("This dictation may mention Claude Code and Whisper.")
         );
     }
 
