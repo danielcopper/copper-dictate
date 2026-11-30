@@ -40,8 +40,9 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
-- **Nothing but the dictation leaves your machine** — no telemetry, no network connection but the configured endpoint
-  (proxy variables are ignored, redirects are not followed), and the recording is dropped once its text is back
+- **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
+  configured endpoint (proxy variables are ignored, redirects are not followed), and the recording is dropped once its
+  text is back
 
 ## Planned
 
@@ -78,10 +79,12 @@ at start.
 spelled as you list them; without it, or with it empty, the request carries no prompt. Whisper keeps only the last 223
 tokens of a prompt, so a term list whose prompt is longer stops the daemon at start, naming the prompt's length and the
 limit; the length is estimated as the prompt's UTF-8 bytes divided by two, which is more than Whisper counts for most
-text. An empty term also stops the daemon at start. A final text that ends with its last sentence two or more times in a
-row, a known side effect of the prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?`
-or `…` before whitespace or the text's end (so `1.5` is no end), and are compared after normalising whitespace and case,
-without the closing punctuation. This runs on every final text, with or without a term list.
+text. faster-whisper adds the text already transcribed to the prompt and keeps only its last 223 tokens, so in a
+dictation longer than about 30 seconds the terms drop out of the prompt. An empty term also stops the daemon at start. A
+final text that ends with its last sentence two or more times in a row, a known side effect of the prompt, is inserted
+and printed with that sentence once; sentences end at `.`, `!`, `?` or `…` before whitespace or the text's end (so `1.5`
+is no end), and are compared after normalising whitespace and case, without the closing punctuation. This runs on every
+final text, with or without a term list.
 
 ```sh
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below
