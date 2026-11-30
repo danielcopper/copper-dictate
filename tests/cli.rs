@@ -45,7 +45,7 @@ impl Sandbox {
         self.command(args).output().unwrap()
     }
 
-    /// Writes a configuration the daemon starts with, its final server unreachable, plus `extra`.
+    /// Writes a configuration whose final server is unreachable, plus `extra`.
     fn write_config(&self, extra: &str) -> PathBuf {
         let config = self.path().join("config/copper-dictate/config.toml");
         fs::create_dir_all(config.parent().unwrap()).unwrap();
