@@ -72,3 +72,5 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   - Scratch files never go in the worktree — `deno fmt --check` reads every Markdown file, and cargo builds every
     top-level `.rs` file in `tests/`, `examples/`, `benches/` and `src/bin/`.
   - Stop only the processes you started, by PID.
+  - A change to what the client does updates README.md's Pre-1.0 note, "What works" and "Planned", and the "What This
+    Is" paragraph above; a change to what the client sends or where it connects also updates SECURITY.md's "Scope".
