@@ -17,6 +17,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 
 use crate::audio::microphone::Microphone;
+use crate::audio::speech::EarshotDetector;
 use crate::config::Config;
 use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
@@ -119,6 +120,7 @@ fn session(
 ) -> Arc<Session> {
     Session::new(
         audio,
+        Box::new(EarshotDetector),
         Box::new(HttpFinalServer::new(config.final_server)),
         insertion,
         config.max_recording,
@@ -134,10 +136,10 @@ mod tests {
 
     use super::{Cli, session};
     use crate::config::{Config, InsertionConfig};
-    use crate::session::Outcome;
+    use crate::session::{Outcome, SPEECH_MARGIN};
     use crate::test_support::{
-        FakeHttpServer, FakeInsertion, FakeMicrophone, final_server_config, source_files,
-        wait_until,
+        DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeMicrophone, decode,
+        final_server_config, quiet_noise, source_files, speech_clip, wait_until,
     };
 
     const ROLES: [&str; 4] = ["audio", "daemon", "platform", "servers"];
@@ -153,14 +155,8 @@ mod tests {
     #[test]
     fn the_daemons_session_stops_at_the_configured_limit_and_sends_to_the_configured_endpoint() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"at the limit"}"#.to_owned())]);
-        let (microphone, events) = FakeMicrophone::new(vec![1; 160]);
-        let config = Config {
-            final_server: final_server_config(&fake.url, None),
-            max_recording: Duration::from_millis(300),
-            insertion: InsertionConfig {
-                restore_timeout: Duration::from_secs(1),
-            },
-        };
+        let (microphone, events) = FakeMicrophone::new(speech_clip());
+        let config = config(&fake.url, Duration::from_millis(300));
         let session = session(
             config,
             Box::new(microphone),
@@ -175,6 +171,64 @@ mod tests {
 
         let request = fake.requests.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(request.path, "/v1/audio/transcriptions");
+    }
+
+    fn config(url: &str, max_recording: Duration) -> Config {
+        Config {
+            final_server: final_server_config(url, None),
+            max_recording,
+            insertion: InsertionConfig {
+                restore_timeout: Duration::from_secs(1),
+            },
+        }
+    }
+
+    #[test]
+    fn the_daemons_session_sends_the_speech_without_the_silence_around_it() {
+        let fake = FakeHttpServer::start(vec![(200, r#"{"text":"trimmed"}"#.to_owned())]);
+        let clip = speech_clip();
+        let silence = quiet_noise(5);
+        let (microphone, _events) =
+            FakeMicrophone::new([silence.clone(), clip.clone(), silence].concat());
+        let session = session(
+            config(&fake.url, Duration::from_secs(3600)),
+            Box::new(microphone),
+            Box::new(FakeInsertion::default()),
+        );
+
+        session.toggle();
+        assert!(matches!(session.toggle(), Outcome::Done(Ok(_))));
+
+        let request = fake.requests.recv_timeout(Duration::from_secs(10)).unwrap();
+        let sent = decode(&request.multipart().pop().unwrap().data).samples;
+        assert!(
+            (clip.len()..=clip.len() + 2 * (SPEECH_MARGIN + DETECTION_SLACK)).contains(&sent.len()),
+            "{} samples sent for a clip of {}",
+            sent.len(),
+            clip.len()
+        );
+        assert!(
+            sent.windows(clip.len()).any(|window| window == clip),
+            "the clip is sent whole"
+        );
+    }
+
+    #[test]
+    fn the_daemons_session_sends_nothing_for_a_recording_without_speech() {
+        let fake = FakeHttpServer::start(Vec::new());
+        let (microphone, _events) = FakeMicrophone::new(quiet_noise(5));
+        let session = session(
+            config(&fake.url, Duration::from_secs(3600)),
+            Box::new(microphone),
+            Box::new(FakeInsertion::default()),
+        );
+
+        session.toggle();
+
+        assert_eq!(
+            session.toggle(),
+            Outcome::Done(Err("no speech was heard, so nothing was sent".to_owned()))
+        );
     }
 
     #[test]

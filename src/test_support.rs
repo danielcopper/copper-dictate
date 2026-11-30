@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,7 +12,8 @@ use std::{fs, process};
 
 use crate::config::{ApiKey, FinalServerConfig};
 use crate::session::{
-    AudioSource, BoxError, Capture, FinalServer, Insertion, Recording, Session, Stopped,
+    AudioSource, BoxError, Capture, FinalServer, Insertion, Recording, Session, SpeechDetector,
+    Stopped,
 };
 
 pub(crate) struct TempDir(PathBuf);
@@ -344,16 +346,60 @@ impl Insertion for FakeInsertion {
     }
 }
 
-/// A session whose final texts go to a [`FakeInsertion`] nobody looks at.
+/// Hears speech in every sample that is not zero.
+pub(crate) struct FakeSpeechDetector;
+
+impl SpeechDetector for FakeSpeechDetector {
+    fn speech(&self, recording: &Recording) -> Option<Range<usize>> {
+        let samples = &recording.samples;
+        let start = samples.iter().position(|&sample| sample != 0)?;
+        let end = samples.iter().rposition(|&sample| sample != 0)? + 1;
+        Some(start..end)
+    }
+}
+
+/// A few seconds of a public-domain audiobook, 16 kHz mono, its speech reaching both ends.
+pub(crate) fn speech_clip() -> Vec<i16> {
+    decode(include_bytes!("../tests/data/librivox-the-raven.wav")).samples
+}
+
+/// 150 ms, by which earshot's segment edges miss the speech: the preroll moves the start earlier, the
+/// smoothing and the end delay move the end later.
+pub(crate) const DETECTION_SLACK: usize = 2400;
+
+/// Background noise of a quiet room, the same on every call.
+pub(crate) fn quiet_noise(seconds: usize) -> Vec<i16> {
+    let mut state: u32 = 1;
+    (0..seconds * 16_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            i16::from(u8::try_from(state >> 24).unwrap()) - 128
+        })
+        .collect()
+}
+
+/// A session with a [`FakeSpeechDetector`] whose final texts go to a [`FakeInsertion`] nobody looks
+/// at.
 pub(crate) fn test_session(
     audio: Box<dyn AudioSource>,
     final_server: Box<dyn FinalServer>,
     max_recording: Duration,
 ) -> Arc<Session> {
+    test_session_inserting(audio, final_server, FakeInsertion::default(), max_recording)
+}
+
+/// A [`test_session`] whose final texts go to `insertion`.
+pub(crate) fn test_session_inserting(
+    audio: Box<dyn AudioSource>,
+    final_server: Box<dyn FinalServer>,
+    insertion: FakeInsertion,
+    max_recording: Duration,
+) -> Arc<Session> {
     Session::new(
         audio,
+        Box::new(FakeSpeechDetector),
         final_server,
-        Box::new(FakeInsertion::default()),
+        Box::new(insertion),
         max_recording,
     )
 }

@@ -202,6 +202,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "cpal",
+ "earshot",
  "futures-core",
  "reis",
  "rustix",
@@ -297,6 +298,12 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
+
+[[package]]
+name = "earshot"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e25fc3bc3dc392046ff3341d3501200d669860a6c0904d3a55c663a8294f405"
 
 [[package]]
 name = "endi"

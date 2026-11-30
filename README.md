@@ -31,9 +31,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 - **A client daemon in Rust** on your desktop, recording from the default microphone (ALSA, so it needs `libasound` —
   every Linux desktop has it)
-- **Accurate final text** — when you stop, the whole recording goes once to a self-hosted OpenAI-compatible
-  transcription server (`/v1/audio/transcriptions`) as 16 kHz mono WAV, with automatic language detection unless the
-  server has a default language of its own
+- **Accurate final text** — when you stop, the recording goes once to a self-hosted OpenAI-compatible transcription
+  server (`/v1/audio/transcriptions`) as 16 kHz mono WAV, with automatic language detection unless the server has a
+  default language of its own; the recording is trimmed to the speech first, so the model gets no long silence to invent
+  text on, and a recording without speech is not sent at all
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
@@ -85,11 +86,14 @@ instead. The text, or the error, of a `toggle` that was interrupted before it ar
 instead of starting a new recording; when that `toggle` runs with `--no-print`, as from a shortcut, the text is not
 printed. A microphone glitch the audio stack recovers from (an overrun, a device change) does not end the recording; the
 `toggle` that takes its text also warns on stderr how often the microphone glitched, with or without `--no-print`. A
-refused real-time priority loses no audio and is only logged. Any other microphone error fails the dictation. The final
-server gets twice the recording's length to answer, at least ten minutes; a server that takes longer fails the
-dictation. The daemon opens the microphone at 16 kHz where the device offers that with a 16-bit, 32-bit or float sample
-format, and resamples the device's default configuration otherwise; it logs the configuration it opened at the start of
-each recording.
+refused real-time priority loses no audio and is only logged. Any other microphone error fails the dictation. Before the
+request, the daemon finds the speech in the recording with `earshot`, a small voice-activity model that runs on your
+machine, and keeps 300 ms before the first and after the last speech; pauses between sentences stay. A recording in
+which it hears no speech is not sent, nothing is inserted, and `toggle` says that no speech was heard and exits
+non-zero. The final server gets twice the length of the trimmed audio to answer, at least ten minutes; a server that
+takes longer fails the dictation. The daemon opens the microphone at 16 kHz where the device offers that with a 16-bit,
+32-bit or float sample format, and resamples the device's default configuration otherwise; it logs the configuration it
+opened at the start of each recording.
 
 `cancel` discards the running dictation. During the recording the microphone stops and nothing is sent. During the
 transcription the request runs to its end, but its final text is neither inserted nor printed, and the `toggle` that
@@ -157,14 +161,14 @@ mise run gate    # most of CI's checks, run locally (the list: mise.toml)
 ```
 
 The client is one binary crate, its modules grouped by role. `src/session.rs` is the core, the platform-independent
-logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono),
-`src/servers/` the clients of the servers (today the final server's, with its WAV encoding), `src/platform/` the
-platform parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal
-and its emulated keyboard, and which clipboard contents are kept and when they come back; and the setup
-`install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit),
-and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle` and `cancel` in
-`src/daemon/protocol.rs` and the client of those two commands in `src/daemon/client.rs`. The configuration
-(`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top.
+logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono) and the
+speech detection that finds where to cut the silence, `src/servers/` the clients of the servers (today the final
+server's, with its WAV encoding), `src/platform/` the platform parts (today the insertion on KDE Plasma: the clipboard
+through `ext-data-control`, the remote-desktop portal and its emulated keyboard, and which clipboard contents are kept
+and when they come back; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry
+and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle`
+and `cancel` in `src/daemon/protocol.rs` and the client of those two commands in `src/daemon/client.rs`. The
+configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top.
 
 ## License
 

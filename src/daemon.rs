@@ -702,4 +702,27 @@ mod tests {
 
         assert!(UnixStream::connect(&socket).is_ok());
     }
+
+    #[test]
+    fn a_toggle_that_stops_a_recording_without_speech_says_no_speech_was_heard() {
+        let (microphone, _events) = FakeMicrophone::new(vec![0; 16_000]);
+        let final_server = FakeFinalServer::answering(&[]);
+        let received = final_server.received.clone();
+        let daemon = Daemon::start(test_session(
+            Box::new(microphone),
+            Box::new(final_server),
+            NO_LIMIT,
+        ));
+        daemon.toggle();
+
+        assert_eq!(
+            daemon.toggle(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: no speech was heard, so nothing was sent\n".to_owned()
+            )
+        );
+        assert!(received.lock().unwrap().is_empty());
+    }
 }

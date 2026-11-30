@@ -29,9 +29,9 @@ You should receive a response within 7 days.
 copper-dictate runs as a daemon under your user and records from the default microphone only between two `toggle` calls.
 
 - **Audio** stays in memory for the current dictation only and is never written to disk. When the recording stops, it is
-  sent once, as 16 kHz mono WAV, to the transcription endpoint in your configuration, and dropped once the answer is
-  back. A recording that reaches `max_seconds` stops the microphone and waits in memory until the next `toggle` sends it
-  or a `cancel` drops it.
+  trimmed to its speech and sent once, as 16 kHz mono WAV, to the transcription endpoint in your configuration, and
+  dropped once the answer is back; a recording without speech is not sent. A recording that reaches `max_seconds` stops
+  the microphone and waits in memory until the next `toggle` sends it or a `cancel` drops it.
 - **Network connections** go to that endpoint only: proxy variables are ignored, redirects are not followed, and there
   is no telemetry. With an `http://` endpoint, the audio and the key travel unencrypted.
 - **The API key** is read from the file `api_key_file` names or from `COPPER_DICTATE_FINAL_API_KEY`, never from
