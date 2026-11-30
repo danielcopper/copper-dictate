@@ -81,11 +81,11 @@ tokens of a prompt, so a term list whose prompt is longer stops the daemon at st
 limit; the length is estimated as the prompt's UTF-8 bytes divided by two, which is more than Whisper counts for most
 text. An empty term also stops the daemon at start. On a final server built on faster-whisper, the text already
 transcribed follows the vocabulary prompt and only the last 223 tokens of both are kept: from the second 30-second
-window of a dictation on, once the text so far fills the 223 tokens, the terms drop out, the ones at the start of the
-list first. A final text that ends with its last sentence two or more times in a row, a known side effect of the prompt,
-is inserted and printed with that sentence once; sentences end at `.`, `!`, `?` or `…` before whitespace or the text's
-end (so `1.5` is no end), and are compared after normalising whitespace and case, without the closing punctuation. This
-runs on every final text, with or without a term list.
+window of a dictation on, once the prompt and the text so far pass 223 tokens, the terms drop out, the ones at the start
+of the list first. A final text that ends with its last sentence two or more times in a row, a known side effect of the
+prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?` or `…` before whitespace or the
+text's end (so `1.5` is no end), and are compared after normalising whitespace and case, without the closing
+punctuation. This runs on every final text, with or without a term list.
 
 ```sh
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below
