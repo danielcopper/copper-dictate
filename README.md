@@ -97,7 +97,7 @@ The final text is read once from start to end: where several entries match at th
 list wins, and the text a replacement puts in is not searched again. A replacement applies wherever its phrase stands,
 so make `from` a phrase you never mean as it is, such as a longer, unambiguous one (`Cloud Code` rather than `Cloud`).
 Replacements run before the filter for a repeated last sentence, so a repeat that only a replacement makes equal is kept
-once too. An empty `from` stops the daemon at start, naming its entry.
+once too. A `from` that is empty or only whitespace stops the daemon at start, naming its entry.
 
 ```sh
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below
