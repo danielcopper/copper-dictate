@@ -243,7 +243,7 @@ fn vocabulary_prompt(terms: &[String]) -> Result<Option<String>, String> {
     Ok(Some(prompt))
 }
 
-/// A conservative estimate without Whisper's tokenizer.
+/// An estimate without Whisper's tokenizer; above Whisper's count for most text, not all.
 fn estimated_tokens(prompt: &str) -> usize {
     prompt.len().div_ceil(2)
 }

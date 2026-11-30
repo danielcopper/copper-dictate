@@ -81,8 +81,6 @@ fn insertable(text: &str) -> Option<String> {
 
 const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
 
-/// The final text with its last sentence once where it ends with that sentence two or more
-/// times in a row, a side effect of the vocabulary prompt.
 fn without_repeated_last_sentence(text: String) -> String {
     let sentences = sentences(&text);
     let normalised = |sentence: &Range<usize>| comparable(&text[sentence.clone()]);
@@ -107,8 +105,6 @@ fn without_repeated_last_sentence(text: String) -> String {
     filtered
 }
 
-/// The sentences of a text with their closing punctuation, as byte ranges; a sentence end
-/// closes a sentence only before whitespace or at the end, so that "1.5" stays whole.
 fn sentences(text: &str) -> Vec<Range<usize>> {
     let mut sentences = Vec::new();
     let mut start = 0;
