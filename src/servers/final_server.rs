@@ -205,6 +205,7 @@ mod tests {
     use std::fs;
     use std::io::{self, BufReader, Write};
     use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -314,15 +315,7 @@ mod tests {
     fn a_key_from_the_environment_reaches_the_request_when_no_key_file_is_configured() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
         let dir = TempDir::new();
-        let config_path = dir.path().join("config.toml");
-        fs::write(
-            &config_path,
-            format!(
-                "[final]\nendpoint = {:?}\nmodel = \"whisper-large-v3\"\n",
-                fake.url
-            ),
-        )
-        .unwrap();
+        let config_path = write_config(&dir, &fake.url, "");
         let env = |name: &str| {
             (name == "COPPER_DICTATE_FINAL_API_KEY").then(|| OsString::from("sk-from-env"))
         };
@@ -598,18 +591,20 @@ mod tests {
         );
     }
 
-    fn request_for_config(extra: &str) -> Request {
-        let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
-        let dir = TempDir::new();
+    fn write_config(dir: &TempDir, url: &str, extra: &str) -> PathBuf {
         let config_path = dir.path().join("config.toml");
         fs::write(
             &config_path,
-            format!(
-                "[final]\nendpoint = {:?}\nmodel = \"whisper-large-v3\"\n{extra}",
-                fake.url
-            ),
+            format!("[final]\nendpoint = {url:?}\nmodel = \"whisper-large-v3\"\n{extra}"),
         )
         .unwrap();
+        config_path
+    }
+
+    fn request_for_config(extra: &str) -> Request {
+        let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &fake.url, extra);
         let config = config::load(&config_path, &|_: &str| None).unwrap();
 
         HttpFinalServer::new(config.final_server)

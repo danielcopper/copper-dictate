@@ -45,15 +45,18 @@ impl Sandbox {
         self.command(args).output().unwrap()
     }
 
-    /// Writes a configuration the daemon starts with, its final server unreachable.
-    fn write_config(&self) {
+    /// Writes a configuration the daemon starts with, its final server unreachable, plus `extra`.
+    fn write_config(&self, extra: &str) -> PathBuf {
         let config = self.path().join("config/copper-dictate/config.toml");
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         fs::write(
             &config,
-            "[final]\nendpoint = \"http://127.0.0.1:9/v1/audio/transcriptions\"\nmodel = \"m\"\n",
+            format!(
+                "[final]\nendpoint = \"http://127.0.0.1:9/v1/audio/transcriptions\"\nmodel = \"m\"\n{extra}"
+            ),
         )
         .unwrap();
+        config
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -434,16 +437,8 @@ fn the_daemon_does_not_start_with_a_missing_field_and_names_it() {
 fn the_daemon_does_not_start_with_a_vocabulary_prompt_over_the_limit_and_names_its_length_and_the_limit()
  {
     let sandbox = Sandbox::new("prompt");
-    let config = sandbox.path().join("config/copper-dictate/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
     let terms: Vec<String> = (0..60).map(|n| format!("Term {n}")).collect();
-    fs::write(
-        &config,
-        format!(
-            "[final]\nendpoint = \"http://127.0.0.1:9/v1/audio/transcriptions\"\nmodel = \"m\"\nterms = {terms:?}\n"
-        ),
-    )
-    .unwrap();
+    let config = sandbox.write_config(&format!("terms = {terms:?}\n"));
 
     // Without a runtime directory, a daemon that accepted the configuration fails instead of serving.
     let output = sandbox
@@ -490,7 +485,7 @@ fn start_daemon(mut daemon: Command) -> (Child, Vec<String>) {
 #[test]
 fn cancel_with_no_dictation_fails_and_says_there_is_nothing_to_cancel() {
     let sandbox = Sandbox::new("cancel-nothing");
-    sandbox.write_config();
+    sandbox.write_config("");
     let (mut daemon, _) = start_daemon(sandbox.command(&["daemon"]));
 
     let output = sandbox.run(&["cancel"]);
@@ -508,7 +503,7 @@ fn cancel_with_no_dictation_fails_and_says_there_is_nothing_to_cancel() {
 #[test]
 fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_insert() {
     let sandbox = Sandbox::new("no-wayland");
-    sandbox.write_config();
+    sandbox.write_config("");
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     let expected = [
         "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only the output of a toggle run without --no-print\n".to_owned(),
