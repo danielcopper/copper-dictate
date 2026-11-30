@@ -34,7 +34,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 - **Accurate final text** — when you stop, the recording goes once to a self-hosted OpenAI-compatible transcription
   server (`/v1/audio/transcriptions`) as 16 kHz mono WAV, with automatic language detection unless the server has a
   default language of its own; the recording is trimmed to the speech first, so the model gets no long silence to invent
-  text on, and a recording without speech is not sent at all
+  text on, and a recording without speech is not sent at all; a vocabulary prompt from your term list makes names and
+  technical terms come back spelled as you list them, and a last sentence the model repeats is dropped
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
@@ -79,8 +80,8 @@ prompt, so a term list whose prompt is longer stops the daemon at start, naming 
 length is estimated as the prompt's UTF-8 bytes divided by two, which is more than Whisper counts for most text. An
 empty term also stops the daemon at start. A final text that ends with its last sentence two or more times in a row, a
 known side effect of the prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?` or `…`
-before whitespace or the text's end (so `1.5` is no end), and are compared without regard to whitespace, case and the
-closing punctuation. This runs on every final text, with or without a term list.
+before whitespace or the text's end (so `1.5` is no end), and are compared after normalising whitespace and case,
+without the closing punctuation. This runs on every final text, with or without a term list.
 
 ```sh
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below
