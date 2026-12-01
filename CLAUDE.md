@@ -48,9 +48,10 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
 
 - **Setup** `mise run setup` (the toolchain from `rust-toolchain.toml`, the cargo tools and deno from `mise.toml`, and
   `core.hooksPath .githooks`; building also needs the ALSA development files and pkg-config: `libasound2-dev` and
-  `pkg-config` on Debian and Ubuntu) · **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the
-  binary's tests in `tests/`, the audio the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as
-  errors) · **Coverage** `mise run coverage` → `lcov.info`.
+  `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font: `fontconfig` and `fonts-dejavu-core`) ·
+  **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests in `tests/`, the audio
+  the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage**
+  `mise run coverage` → `lcov.info`.
 - **Layout** by role, in one binary crate: `src/session.rs` is the core; `src/audio/` the audio source, the speech
   detection and the kept recording of a failed dictation; `src/servers/` the server clients (today the final server's;
   the live server's comes here too); `src/daemon.rs` the daemon, with `daemon/protocol.rs` (the socket path and the

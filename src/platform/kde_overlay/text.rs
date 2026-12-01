@@ -181,7 +181,7 @@ impl Fonts {
                 }
             });
         }
-        (placed, pen / f64::from(scale))
+        (placed, pen)
     }
 }
 
@@ -242,7 +242,38 @@ fn narrow(value: f64) -> f32 {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{located, pattern, ui_family};
+    use super::super::scene::Span;
+    use super::{Fonts, located, pattern, ui_family};
+
+    #[test]
+    fn the_label_reaches_past_its_logical_width_at_twice_the_scale() {
+        let mut fonts = Fonts::load(&|_| None).unwrap();
+        let spans = [
+            Span {
+                text: "Limit reached".to_owned(),
+                hint: false,
+            },
+            Span {
+                text: "toggle to insert, cancel to discard".to_owned(),
+                hint: true,
+            },
+        ];
+        let logical = fonts.width(&spans);
+
+        let mask = fonts.mask(&spans, 2);
+
+        let rightmost = mask
+            .hint
+            .chunks_exact(mask.width)
+            .filter_map(|row| row.iter().rposition(|coverage| *coverage > 0))
+            .max()
+            .unwrap();
+        assert!(
+            f64::from(u32::try_from(rightmost).unwrap()) > 2.0 * logical - 8.0,
+            "the hint ends at {rightmost} of {} device pixels",
+            2.0 * logical
+        );
+    }
 
     #[test]
     fn the_ui_font_is_the_family_kdeglobals_names_in_general() {
