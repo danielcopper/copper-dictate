@@ -162,11 +162,11 @@ delivering no audio or not starting, and a `toggle` while a transcription runs. 
 offers a Retry action, which does what `copper-dictate retry` does without printing, and only when its recording is
 kept; when it could not be kept, the notification says why instead. Since the Retry action prints the text nowhere, it
 keeps the recording when the text cannot be pasted at the cursor, also when the paste fails after its key was sent and
-the text may have arrived all the same; a notification then says the text was not inserted and offers the Retry action
-again. A notification with the Retry action closes once its recording is retried, or at the next failure of the final
-server; one shown before a restart of the daemon still retries. A recording without speech is no failure and shows none,
-and neither does a `retry` with nothing to retry, which the Retry action says in the daemon's log; when the Retry action
-finds a kept recording it cannot read, a notification names the file and the reason. `enabled = false` in
+the text may have arrived all the same; a notification then says the text may not have reached the cursor and offers the
+Retry action again. A notification with the Retry action closes once its recording is retried, or at the next failure of
+the final server; one shown before a restart of the daemon still retries. A recording without speech is no failure and
+shows none, and neither does a `retry` with nothing to retry, which the Retry action says in the daemon's log; when the
+Retry action finds a kept recording it cannot read, a notification names the file and the reason. `enabled = false` in
 `[notifications]` turns the notifications off; `retry` works all the same. Without a session bus, the daemon says at
 start that it cannot show notifications and dictates on; a notification the desktop does not take is named on stderr.
 

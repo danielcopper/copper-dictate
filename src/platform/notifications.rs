@@ -225,7 +225,7 @@ fn unreadable(reason: &str) -> Message {
 fn not_inserted() -> Message {
     message(
         "Retry not inserted",
-        &format!("The final text could not be inserted at the cursor. {RETRY_OFFER}"),
+        &format!("The final text may not have reached the cursor. {RETRY_OFFER}"),
         true,
     )
 }
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(message.summary, "Retry not inserted");
         assert_eq!(
             message.body,
-            "The final text could not be inserted at the cursor. The recording is kept: Retry, or \
+            "The final text may not have reached the cursor. The recording is kept: Retry, or \
              `copper-dictate retry`, sends it again."
         );
         assert!(message.retry);
