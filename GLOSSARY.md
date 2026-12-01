@@ -27,7 +27,8 @@ _Avoid_: final transcript, result
 
 **Retry**:\
 Sending the recording of a dictation whose final text failed to the final server again, and inserting the final text it
-returns. The recording is kept for it until a retry succeeds or the next dictation the final server fails replaces it.
+returns, or putting it on the clipboard when the retry comes from the notification. The recording is kept for it until a
+retry succeeds or the next dictation the final server fails replaces it.
 
 ### Servers
 

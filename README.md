@@ -42,7 +42,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **A retry instead of a lost dictation** — when the transcription server cannot be reached or answers with an error,
   nothing is inserted, a desktop notification names the server and the reason, and the recording is kept until
-  `copper-dictate retry` or the notification's Retry action sends it again; other failures notify too
+  `copper-dictate retry` or the notification's Retry action sends it again (the Retry action puts the text on the
+  clipboard, since clicking it takes the focus); other failures notify too
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -159,22 +160,22 @@ stays, and the daemon says so. No shortcut runs `retry`.
 Every failed dictation and every refused `toggle` or `retry` also shows a desktop notification: the final server failing
 (named by the host and port of the endpoint, with the reason, and the status of an HTTP error), the microphone failing,
 delivering no audio or not starting, and a `toggle` while a transcription runs. Only a failure of the final server
-offers a Retry action, which does what `copper-dictate retry` does without printing, and only when its recording is
-kept; when it could not be kept, the notification says why instead. Since the Retry action prints the text nowhere, it
-keeps the recording when the text cannot be pasted at the cursor, also when the paste fails after its key was sent and
-the text may have arrived all the same; a notification then says the text may not have reached the cursor and offers the
-Retry action again. A notification with the Retry action does not expire, so KDE Plasma keeps it with its action in the
-notification history once the popup is gone; it closes once its recording is retried, or at the next failure of the
-final server. Every notification names the desktop entry `install-desktop` writes, since Plasma keeps notifications
-without an installed desktop entry out of its history: they reach the history once `install-desktop` has run, and
-without that entry the Retry action stays in the popup only. Since Plasma removes the actions of a notification whose
-daemon stopped, a daemon that starts with a kept recording it can read shows a notification with the Retry action for
-it, and one with a kept recording it cannot read names the file and the reason only in its log. A recording without
-speech is no failure and shows none, and neither does a `retry` with nothing to retry, which the Retry action says in
-the daemon's log; when the Retry action finds a kept recording it cannot read, a notification names the file and the
-reason. `enabled = false` in `[notifications]` turns the notifications off; `retry` works all the same. Without a
-session bus, the daemon says at start that it cannot show notifications and dictates on; a notification the desktop does
-not take is named on stderr.
+offers a Retry action, and only when its recording is kept; when it could not be kept, the notification says why
+instead. Clicking a notification moves the keyboard focus to it, so the Retry action does not insert: it sends the
+recording again and puts the final text, as an insertion would paste it, on the clipboard, a notification "Final text
+copied" says to paste it with Ctrl+V, and the kept recording is deleted. When the text cannot be put on the clipboard,
+the recording is kept, and a notification says why and offers the Retry action again. A notification with the Retry
+action does not expire, so KDE Plasma keeps it with its action in the notification history once the popup is gone; it
+closes once its recording is retried, or at the next failure of the final server. Every notification names the desktop
+entry `install-desktop` writes, since Plasma keeps notifications without an installed desktop entry out of its history:
+they reach the history once `install-desktop` has run, and without that entry the Retry action stays in the popup only.
+Since Plasma removes the actions of a notification whose daemon stopped, a daemon that starts with a kept recording it
+can read shows a notification with the Retry action for it, and one with a kept recording it cannot read names the file
+and the reason only in its log. A recording without speech is no failure and shows none, and neither does a `retry` with
+nothing to retry, which the Retry action says in the daemon's log; when the Retry action finds a kept recording it
+cannot read, a notification names the file and the reason. `enabled = false` in `[notifications]` turns the
+notifications off; `retry` works all the same. Without a session bus, the daemon says at start that it cannot show
+notifications and dictates on; a notification the desktop does not take is named on stderr.
 
 ### Shortcuts and autostart
 
@@ -210,15 +211,18 @@ pastes in terminals and in GUI text fields alike. It then puts back what the cli
 before (text, HTML, file lists and one image type, up to 64 MiB per selection), 200 ms after the window read the text or
 after `restore_timeout_ms` when nothing read it. Contents a password manager marked are not kept, so that selection is
 left empty, and a selection another application set in the meantime is left as it is. Of the types it keeps, one that
-does not come back is named on stderr with the reason.
+does not come back is named on stderr with the reason. The final text of a notification's Retry action is set as the
+clipboard alone, with the same mark, and stays there until another application sets the clipboard; a dictation in
+between puts it back like any previous contents.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon
 keeps the portal's token in `$XDG_STATE_HOME/copper-dictate/remote-desktop-token` (`~/.local/state/copper-dictate/` when
 the variable is unset). Without a Wayland session, without `ext-data-control` on the compositor, or with the portal
 missing, it says once on stderr why it cannot insert and keeps dictating, with the text on the output of `toggle` and
-`retry` only, while the Retry action of a notification keeps its recording; a final text that ends while the daemon's
-first remote-control session starts is not inserted either. When one insertion fails, the daemon puts the previous
+`retry` only; the Retry action of a notification then cannot copy its text either, keeps the recording and says why. A
+final text that ends while the daemon's first remote-control session starts is not inserted either, while the text of a
+Retry action during that start is copied once the start is done. When one insertion fails, the daemon puts the previous
 contents back where it can, says on stderr what failed and whether the paste key had been sent (then the text may be at
 the cursor all the same), and tries again with the next dictation. If the remote-control session has ended, that
 dictation opens a new one with the saved token. Plasma shows no "End" for this session in its tray: the remote control
