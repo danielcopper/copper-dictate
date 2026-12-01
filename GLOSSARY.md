@@ -27,7 +27,7 @@ _Avoid_: final transcript, result
 
 **Retry**:\
 Sending the recording of a dictation whose final text failed to the final server again, and inserting the final text it
-returns. The recording is kept for it until a retry succeeds or the next failed dictation replaces it.
+returns. The recording is kept for it until a retry succeeds or the next dictation the final server fails replaces it.
 
 ### Servers
 
@@ -44,8 +44,8 @@ _Avoid_: Whisper server
 ### Client
 
 **Core**:\
-The platform-independent part of the client that runs a dictation: audio and start, stop and cancel go in; what the
-overlay shows and the text to insert come out. The counterpart of the platform parts.
+The platform-independent part of the client that runs a dictation: audio and start, stop, cancel and retry go in; what
+the overlay shows and the text to insert come out. The counterpart of the platform parts.
 
 **Platform part**:\
 A part of the client that depends on the desktop it runs on, such as the shortcut, the insertion at the cursor and the
