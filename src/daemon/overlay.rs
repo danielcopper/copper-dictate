@@ -6,13 +6,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags};
+
 use crate::daemon::protocol::{OverlayMessage, write_message};
 use crate::log;
+use crate::platform;
 use crate::session::{Overlay, OverlayEvent};
 
 /// The events waiting for the overlay beyond which the oldest level gives way to a new event.
 const QUEUED: usize = 64;
-/// How long a write may take before the overlay counts as gone.
+/// How long a write may wait for room in the overlay's standard input before the overlay counts
+/// as gone.
 const WRITE_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) struct OverlayProcess {
@@ -24,8 +28,6 @@ type Start = Box<dyn Fn() -> Command + Send>;
 struct Shared {
     queue: Mutex<Queue>,
     queued: Condvar,
-    writes: Condvar,
-    deadline: Duration,
     err: Mutex<Box<dyn Write + Send>>,
 }
 
@@ -33,7 +35,6 @@ struct Shared {
 struct Queue {
     events: VecDeque<OverlayEvent>,
     child: Option<Child>,
-    writing_since: Option<Instant>,
     closed: bool,
 }
 
@@ -60,62 +61,22 @@ impl Shared {
         }
         queue.events.pop_front()
     }
-
-    /// Ends an overlay whose write has not finished by the deadline, which fails the write.
-    fn watch(&self) {
-        let mut queue = self.lock();
-        while !queue.closed {
-            let Some(since) = queue.writing_since else {
-                queue = self
-                    .writes
-                    .wait(queue)
-                    .unwrap_or_else(PoisonError::into_inner);
-                continue;
-            };
-            let left = self.deadline.saturating_sub(since.elapsed());
-            if !left.is_zero() {
-                queue = self
-                    .writes
-                    .wait_timeout(queue, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-                continue;
-            }
-            queue.writing_since = None;
-            let child = queue.child.take();
-            drop(queue);
-            if let Some(child) = child {
-                let status = end(child);
-                self.log(format_args!(
-                    "the overlay took no event for {} s, so it was ended ({status}); it shows \
-                     nothing until the next dictation starts it again",
-                    self.deadline.as_secs()
-                ));
-            }
-            queue = self.lock();
-        }
-    }
 }
 
 impl OverlayProcess {
     pub(crate) fn start(command: impl Fn() -> Command + Send + 'static) -> Self {
-        Self::feeding(command, WRITE_DEADLINE, Box::new(io::stderr()))
+        Self::start_with(command, Box::new(io::stderr()))
     }
 
-    fn feeding(
+    fn start_with(
         command: impl Fn() -> Command + Send + 'static,
-        deadline: Duration,
         err: Box<dyn Write + Send>,
     ) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
             queued: Condvar::new(),
-            writes: Condvar::new(),
-            deadline,
             err: Mutex::new(err),
         });
-        let watched = Arc::clone(&shared);
-        thread::spawn(move || watched.watch());
         let mut feeder = Feeder {
             shared: Arc::clone(&shared),
             command: Box::new(command),
@@ -153,7 +114,6 @@ impl Drop for OverlayProcess {
         let child = queue.child.take();
         drop(queue);
         self.shared.queued.notify_one();
-        self.shared.writes.notify_one();
         if let Some(child) = child {
             end(child);
         }
@@ -186,10 +146,7 @@ impl Feeder {
             let Some(input) = &mut self.input else {
                 return;
             };
-            self.shared.lock().writing_since = Some(Instant::now());
-            self.shared.writes.notify_one();
-            let written = write_message(input, &message(event));
-            self.shared.lock().writing_since = None;
+            let written = writable(input).and_then(|()| write_message(input, &message(event)));
             match written {
                 Ok(()) => return,
                 Err(error) => self.gone(&error),
@@ -232,7 +189,6 @@ impl Feeder {
         if queue.closed {
             return;
         }
-        // Without a child the watch has ended it and said so.
         let Some(child) = queue.child.take() else {
             return;
         };
@@ -242,6 +198,24 @@ impl Feeder {
             "the overlay is gone ({status}): {error}; it shows nothing until the next dictation starts it again"
         ));
     }
+}
+
+/// Waits until the overlay's standard input has room for a line, which a single writer of lines
+/// shorter than `PIPE_BUF` then writes without blocking.
+fn writable(input: &ChildStdin) -> io::Result<()> {
+    let until = Instant::now() + WRITE_DEADLINE;
+    while !platform::poll_until(&mut [PollFd::new(input, PollFlags::OUT)], Some(until))? {
+        if Instant::now() >= until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "a write to it waited {} s, so the daemon ended it",
+                    WRITE_DEADLINE.as_secs_f64()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn message(event: OverlayEvent) -> OverlayMessage {
@@ -369,9 +343,8 @@ mod tests {
     #[test]
     fn an_overlay_that_cannot_start_logs_each_try_and_never_blocks_a_dictation() {
         let log = Log::default();
-        let overlay = OverlayProcess::feeding(
+        let overlay = OverlayProcess::start_with(
             || Command::new("/nonexistent/copper-dictate-overlay"),
-            WRITE_DEADLINE,
             Box::new(log.clone()),
         );
         let started = Instant::now();
@@ -396,19 +369,20 @@ mod tests {
 
     /// Linux's default capacity of a pipe.
     const PIPE: usize = 64 * 1024;
+    /// poll(2) reports a pipe full once its last page is in use.
+    const PAGE: usize = 4096;
 
     #[test]
-    fn an_overlay_that_takes_no_event_for_two_seconds_is_ended_and_started_again() {
+    fn an_overlay_whose_full_input_stays_unread_for_two_seconds_is_ended_and_started_again() {
         let dir = TempDir::new();
         let file = dir.path().join("events");
         let log = Log::default();
-        let overlay = OverlayProcess::feeding(
+        let overlay = OverlayProcess::start_with(
             shell(
                 "echo started >> \"$0\"; [ -e \"$0.stalled\" ] && exec cat >> \"$0\"; \
                  : > \"$0.stalled\"; exec sleep 600",
                 &file,
             ),
-            WRITE_DEADLINE,
             Box::new(log.clone()),
         );
         wait_until(|| written(&file) == "started\n");
@@ -422,46 +396,63 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(1));
         }
+        let ended = filling.elapsed();
         overlay.show(OverlayEvent::Recording);
 
+        assert!(
+            (WRITE_DEADLINE..2 * WRITE_DEADLINE).contains(&ended),
+            "{ended:?}"
+        );
         wait_until(|| written(&file).ends_with("started\n{\"event\":\"recording\"}\n"));
         assert_eq!(
             written(&file),
             "started\nstarted\n{\"event\":\"recording\"}\n"
         );
-        let lines = log.lines();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].starts_with(
-                "copper-dictate: the overlay took no event for 2 s, so it was ended ("
-            ) && lines[0].ends_with("); it shows nothing until the next dictation starts it again"),
-            "{}",
-            lines[0]
+        assert_eq!(
+            log.lines(),
+            [
+                "copper-dictate: the overlay is gone (signal: 9 (SIGKILL)): a write to it waited 2 s, \
+                 so the daemon ended it; it shows nothing until the next dictation starts it again"
+            ]
         );
     }
 
     #[test]
-    fn an_overlay_that_reads_late_never_blocks_a_dictation_and_gets_every_state() {
+    fn an_overlay_that_reads_its_full_input_within_two_seconds_never_blocks_a_dictation_and_gets_every_state()
+     {
         let dir = TempDir::new();
         let file = dir.path().join("events");
-        let overlay = OverlayProcess::start(shell("sleep 3; cat > \"$0\"", &file));
+        let log = Log::default();
+        let overlay = OverlayProcess::start_with(
+            shell("echo started >> \"$0\"; sleep 1; exec cat >> \"$0\"", &file),
+            Box::new(log.clone()),
+        );
+        wait_until(|| written(&file) == "started\n");
         let level = OverlayEvent::Level { dbfs: -23.5 };
-        let started = Instant::now();
+        let mut slowest = Duration::ZERO;
+        let mut show = |event| {
+            let shown = Instant::now();
+            overlay.show(event);
+            slowest = slowest.max(shown.elapsed());
+        };
 
-        overlay.show(OverlayEvent::Recording);
-        for _ in 0..10_000 {
-            overlay.show(level);
+        show(OverlayEvent::Recording);
+        let filling = Instant::now();
+        while filling.elapsed() < Duration::from_millis(500) {
+            for _ in 0..50 {
+                show(level);
+            }
+            thread::sleep(Duration::from_millis(1));
         }
-        overlay.show(OverlayEvent::Transcribing);
-        overlay.show(OverlayEvent::Done);
-        overlay.show(OverlayEvent::Recording);
-        for _ in 0..10_000 {
-            overlay.show(level);
+        show(OverlayEvent::Transcribing);
+        show(OverlayEvent::Done);
+        show(OverlayEvent::Recording);
+        for _ in 0..1000 {
+            show(level);
         }
-        overlay.show(OverlayEvent::Cancelled);
+        show(OverlayEvent::Cancelled);
 
-        let burst = started.elapsed();
-        assert!(burst < Duration::from_secs(2), "{burst:?}");
+        assert!(slowest < Duration::from_millis(500), "{slowest:?}");
         wait_until(|| written(&file).ends_with("{\"event\":\"cancelled\"}\n"));
         let written = written(&file);
         let level_line = serde_json::to_string(&message(level)).unwrap();
@@ -470,6 +461,7 @@ mod tests {
         assert_eq!(
             states,
             [
+                "started",
                 "{\"event\":\"recording\"}",
                 "{\"event\":\"transcribing\"}",
                 "{\"event\":\"done\"}",
@@ -477,11 +469,13 @@ mod tests {
                 "{\"event\":\"cancelled\"}"
             ]
         );
+        let line = level_line.len() + 1;
         assert!(
-            levels.len() <= PIPE / level_line.len() + 1 + QUEUED,
+            ((PIPE - PAGE) / line..=PIPE / line + 1 + QUEUED).contains(&levels.len()),
             "{}",
             levels.len()
         );
+        assert_eq!(log.lines(), Vec::<String>::new());
     }
 
     #[test]

@@ -106,7 +106,7 @@ fn cannot_insert(reason: impl Display) {
 
 /// Waits until one of the descriptors is ready or the deadline passes, and says whether one
 /// is; a wait a signal interrupts ends with none ready.
-fn poll_until(fds: &mut [PollFd<'_>], until: Option<Instant>) -> io::Result<bool> {
+pub(crate) fn poll_until(fds: &mut [PollFd<'_>], until: Option<Instant>) -> io::Result<bool> {
     let timeout = until
         .map(|until| Timespec::try_from(until.saturating_duration_since(Instant::now())))
         .transpose()
