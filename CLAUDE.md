@@ -12,10 +12,11 @@ the text, keeps a repeated last sentence of it once, pastes the text at the curs
 limit the microphone stops and the dictation waits for one of the two. When the final server fails, nothing is inserted,
 the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `copper-dictate retry` sends it again; every
 failed dictation and refused `toggle` shows a desktop notification (`org.freedesktop.Notifications`), the one of a
-failed final server with a Retry action when its recording is kept. `copper-dictate install-desktop` binds `toggle` and
-`cancel` to global shortcuts on KDE Plasma and starts the daemon with the desktop session through a systemd user unit.
-`toggle`, `cancel`, `retry` and the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the
-configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API key comes from `api_key_file` or
+failed final server with a Retry action when its recording is kept, and the one after a Retry action whose text was not
+pasted with the Retry action again. `copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on
+KDE Plasma and starts the daemon with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and
+the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is
+`$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API key comes from `api_key_file` or
 `COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in `src/session.rs` is platform-independent,
 with the audio source, the speech detection, the final server, the insertion, the kept recording and the notifications
 behind traits. Planned: the live text from a realtime WebSocket server, and the overlay as a platform part behind an
