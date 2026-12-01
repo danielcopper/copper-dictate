@@ -4,6 +4,7 @@ mod data_control;
 mod kde;
 mod kde_setup;
 mod keyboard;
+mod notifications;
 mod remote_desktop;
 mod shortcuts;
 
@@ -20,6 +21,7 @@ use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
 pub(crate) use kde_setup::{SystemPrograms, install_desktop};
+pub(crate) use notifications::start as notifications;
 
 pub(crate) const PRINTING_TOGGLE_OUTPUT: &str = "the output of a toggle run without --no-print";
 

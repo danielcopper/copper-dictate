@@ -1,2 +1,2 @@
 pub(crate) mod final_server;
-mod wav;
+pub(crate) mod wav;

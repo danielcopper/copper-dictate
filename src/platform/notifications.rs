@@ -1,0 +1,659 @@
+use std::collections::HashMap;
+use std::future::poll_fn;
+use std::mem;
+use std::pin::Pin;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+
+use futures_core::Stream;
+use ureq::http::Uri;
+use zbus::wire::Variant;
+use zbus::{Connection, Proxy};
+
+use crate::config::NotificationConfig;
+use crate::log;
+use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
+
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
+const APP_NAME: &str = "copper-dictate";
+const RETRY: &str = "retry";
+/// Notification servers show an answer of any length; the final server's is cut to this.
+const ANSWER_LIMIT: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Message {
+    summary: String,
+    body: String,
+    retry: bool,
+}
+
+enum Command {
+    Show(Message),
+    /// Closes the notification that offers the retry, as its recording is being retried.
+    CloseRetry,
+}
+
+/// The calls to the desktop's notification service.
+trait Desktop: Send + 'static {
+    fn show(&mut self, message: &Message) -> zbus::Result<u32>;
+    fn close(&mut self, id: u32) -> zbus::Result<()>;
+}
+
+/// The desktop notification of every failed dictation and every refused toggle or retry; a
+/// failure of the final server offers a retry, which the receiver of [`start`] gets.
+pub(crate) struct Notifications {
+    enabled: bool,
+    server: String,
+    commands: Mutex<Sender<Command>>,
+}
+
+impl Notifier for Notifications {
+    fn refused(&self, refusal: &Refusal) {
+        self.send(Command::Show(refused(refusal)));
+    }
+
+    fn failed(&self, failure: &Failure) {
+        self.send(Command::Show(failed(&self.server, failure)));
+    }
+
+    fn retrying(&self) {
+        self.send(Command::CloseRetry);
+    }
+}
+
+impl Notifications {
+    fn send(&self, command: Command) {
+        if self.enabled {
+            let _ = self
+                .commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(command);
+        }
+    }
+}
+
+/// The notifications, and the retries their action asks for; without a session bus the
+/// daemon says so once and shows none.
+pub(crate) fn start(config: &NotificationConfig, endpoint: &Uri) -> (Notifications, Receiver<()>) {
+    let (retries, requested) = mpsc::channel();
+    let (commands, received) = mpsc::channel();
+    let notifications = Notifications {
+        enabled: config.enabled,
+        server: server_name(endpoint),
+        commands: Mutex::new(commands),
+    };
+    if config.enabled {
+        match zbus::block_on(Connection::session()) {
+            Ok(connection) => {
+                let shown = Shown::default();
+                let listening = connection.clone();
+                let actions = shown.clone();
+                spawn("notification actions", move || {
+                    listen(&listening, &actions, &retries);
+                });
+                spawn("notifications", move || {
+                    run(Bus { connection }, &received, &shown);
+                });
+            }
+            Err(error) => log::eprint(format_args!(
+                "cannot show desktop notifications: the session bus cannot be reached: {error}"
+            )),
+        }
+    }
+    (notifications, requested)
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
+    if let Err(error) = thread::Builder::new().name(name.to_owned()).spawn(run) {
+        log::eprint(format_args!("cannot show desktop notifications: {error}"));
+    }
+}
+
+/// The host and port of the final endpoint, without its path.
+fn server_name(endpoint: &Uri) -> String {
+    let host = endpoint.host().unwrap_or_default();
+    let port = endpoint
+        .port_u16()
+        .unwrap_or(if endpoint.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
+    format!("{host}:{port}")
+}
+
+fn refused(refusal: &Refusal) -> Message {
+    let (summary, body) = match refusal {
+        Refusal::Busy(Busy::Recording) => (
+            "Dictation running",
+            "A recording is in progress; stop or cancel it first.".to_owned(),
+        ),
+        Refusal::Busy(Busy::Transcribing) => (
+            "Dictation running",
+            "A transcription is still in progress; try again when its text is in.".to_owned(),
+        ),
+        Refusal::CannotStart(reason) => (
+            "Recording not started",
+            format!("The microphone does not start: {reason}"),
+        ),
+    };
+    message(summary, &body, false)
+}
+
+fn failed(server: &str, failure: &Failure) -> Message {
+    let body = match failure {
+        Failure::Recording(reason) => format!("The recording failed: {reason}"),
+        Failure::NoAudio => "The microphone delivered no audio, so nothing was sent.".to_owned(),
+        Failure::FinalServer(failure) => {
+            let reason = match failure {
+                ServerFailure::Unreachable(reason) => format!("cannot be reached: {reason}"),
+                ServerFailure::Status { status, answer } => {
+                    format!("answered with HTTP status {status}: {}", cut(answer))
+                }
+                ServerFailure::NoAnswer { seconds } => {
+                    format!("did not answer within {seconds} seconds")
+                }
+                ServerFailure::NoText(reason) => {
+                    format!("answered without a transcription: {reason}")
+                }
+            };
+            format!(
+                "The final server {server} {reason}. The recording is kept: Retry, or `copper-dictate retry`, sends it again."
+            )
+        }
+    };
+    message(
+        "Dictation failed",
+        &body,
+        matches!(failure, Failure::FinalServer(_)),
+    )
+}
+
+fn cut(answer: &str) -> String {
+    match answer.char_indices().nth(ANSWER_LIMIT) {
+        Some((end, _)) => format!("{}…", &answer[..end]),
+        None => answer.to_owned(),
+    }
+}
+
+/// The body may hold markup on some notification servers; the text stays text.
+fn message(summary: &str, body: &str, retry: bool) -> Message {
+    let body = body
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Message {
+        summary: summary.to_owned(),
+        body,
+        retry,
+    }
+}
+
+/// The id of the notification that offers the retry, while it stands.
+#[derive(Clone, Default)]
+struct Shown(Arc<Mutex<Option<u32>>>);
+
+impl Shown {
+    fn replace(&self, id: Option<u32>) -> Option<u32> {
+        mem::replace(
+            &mut self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            id,
+        )
+    }
+
+    fn offers_retry(&self, id: u32) -> bool {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) == Some(id)
+    }
+}
+
+/// Shows each message; the notification that offers the retry closes once its recording is
+/// retried or the next failure of the final server replaces it.
+fn run(mut desktop: impl Desktop, commands: &Receiver<Command>, shown: &Shown) {
+    for command in commands {
+        match command {
+            Command::Show(message) => {
+                if message.retry {
+                    close_retry(&mut desktop, shown);
+                }
+                match desktop.show(&message) {
+                    Ok(id) if message.retry => {
+                        shown.replace(Some(id));
+                    }
+                    Ok(_) => {}
+                    Err(error) => log::eprint(format_args!(
+                        "cannot show the desktop notification \"{}\": {error}",
+                        message.summary
+                    )),
+                }
+            }
+            Command::CloseRetry => close_retry(&mut desktop, shown),
+        }
+    }
+}
+
+fn close_retry(desktop: &mut impl Desktop, shown: &Shown) {
+    if let Some(id) = shown.replace(None)
+        && let Err(error) = desktop.close(id)
+    {
+        log::eprint(format_args!(
+            "cannot close the desktop notification that offers the retry: {error}"
+        ));
+    }
+}
+
+/// Asks for a retry when the action of the notification that offers it was invoked.
+fn on_action(shown: &Shown, id: u32, action: &str, retries: &Sender<()>) {
+    if action == RETRY && shown.offers_retry(id) {
+        let _ = retries.send(());
+    }
+}
+
+struct Bus {
+    connection: Connection,
+}
+
+impl Bus {
+    async fn proxy(&self) -> zbus::Result<Proxy<'_>> {
+        Proxy::new(
+            &self.connection,
+            NOTIFICATIONS,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS,
+        )
+        .await
+    }
+}
+
+impl Desktop for Bus {
+    fn close(&mut self, id: u32) -> zbus::Result<()> {
+        zbus::block_on(async { self.proxy().await?.call("CloseNotification", &(id,)).await })
+    }
+
+    fn show(&mut self, message: &Message) -> zbus::Result<u32> {
+        let actions: Vec<&str> = if message.retry {
+            vec![RETRY, "Retry"]
+        } else {
+            Vec::new()
+        };
+        let hints: HashMap<&str, Variant<'_>> = HashMap::new();
+        zbus::block_on(async {
+            self.proxy()
+                .await?
+                .call(
+                    "Notify",
+                    &(
+                        APP_NAME,
+                        0u32,
+                        "",
+                        message.summary.as_str(),
+                        message.body.as_str(),
+                        actions,
+                        hints,
+                        -1i32,
+                    ),
+                )
+                .await
+        })
+    }
+}
+
+fn listen(connection: &Connection, shown: &Shown, retries: &Sender<()>) {
+    let listened = zbus::block_on(async {
+        let proxy =
+            Proxy::new(connection, NOTIFICATIONS, NOTIFICATIONS_PATH, NOTIFICATIONS).await?;
+        let mut invoked = proxy.receive_signal("ActionInvoked").await?;
+        while let Some(signal) = poll_fn(|context| Pin::new(&mut invoked).poll_next(context)).await
+        {
+            if let Ok((id, action)) = signal.body().deserialize::<(u32, String)>() {
+                on_action(shown, id, &action, retries);
+            }
+        }
+        zbus::Result::Ok(())
+    });
+    if let Err(error) = listened {
+        log::eprint(format_args!(
+            "the retry action of desktop notifications does not work: {error}"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{Desktop, Message, Notifications, Shown, on_action, run, server_name};
+    use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
+    use crate::test_support::wait_until;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Show(Message),
+        Close(u32),
+    }
+
+    /// Numbers the notifications it shows from 101.
+    #[derive(Clone, Default)]
+    struct FakeDesktop {
+        calls: Arc<Mutex<Vec<Call>>>,
+    }
+
+    impl Desktop for FakeDesktop {
+        fn show(&mut self, message: &Message) -> zbus::Result<u32> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Call::Show(message.clone()));
+            let shown = calls
+                .iter()
+                .filter(|call| matches!(call, Call::Show(_)))
+                .count();
+            Ok(u32::try_from(shown).unwrap() + 100)
+        }
+
+        fn close(&mut self, id: u32) -> zbus::Result<()> {
+            self.calls.lock().unwrap().push(Call::Close(id));
+            Ok(())
+        }
+    }
+
+    struct Shows {
+        notifications: Notifications,
+        desktop: FakeDesktop,
+        shown: Shown,
+    }
+
+    impl Shows {
+        fn new(enabled: bool) -> Self {
+            let (commands, received) = mpsc::channel();
+            let desktop = FakeDesktop::default();
+            let shown = Shown::default();
+            thread::spawn({
+                let desktop = desktop.clone();
+                let shown = shown.clone();
+                move || run(desktop, &received, &shown)
+            });
+            Self {
+                notifications: Notifications {
+                    enabled,
+                    server: "whisper.lan:8000".to_owned(),
+                    commands: Mutex::new(commands),
+                },
+                desktop,
+                shown,
+            }
+        }
+
+        fn calls(&self, count: usize) -> Vec<Call> {
+            wait_until(|| self.desktop.calls.lock().unwrap().len() >= count);
+            self.desktop.calls.lock().unwrap().clone()
+        }
+
+        fn messages(&self, count: usize) -> Vec<Message> {
+            wait_until(|| self.messages_now().len() >= count);
+            self.messages_now()
+        }
+
+        fn messages_now(&self) -> Vec<Message> {
+            self.desktop
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Show(message) => Some(message.clone()),
+                    Call::Close(_) => None,
+                })
+                .collect()
+        }
+
+        fn failed(&self, failure: ServerFailure) -> Message {
+            self.notifications.failed(&Failure::FinalServer(failure));
+            self.messages(1).pop().unwrap()
+        }
+
+        fn server_failed(&self) {
+            self.notifications
+                .failed(&Failure::FinalServer(ServerFailure::Unreachable(
+                    "down".to_owned(),
+                )));
+        }
+
+        /// Waits until every command sent so far has been handled.
+        fn settled(&self) {
+            let marker = Refusal::CannotStart("marker".to_owned());
+            self.notifications.refused(&marker);
+            wait_until(|| {
+                self.messages_now()
+                    .last()
+                    .is_some_and(|message| message.body.ends_with("marker"))
+            });
+        }
+    }
+
+    fn retries_after(shown: &Shown, id: u32, action: &str) -> Receiver<()> {
+        let (retries, requested) = mpsc::channel();
+        on_action(shown, id, action, &retries);
+        requested
+    }
+
+    #[test]
+    fn an_unreachable_final_server_is_named_by_host_and_port_with_the_reason_and_offers_a_retry() {
+        let message =
+            Shows::new(true).failed(ServerFailure::Unreachable("Connection refused".to_owned()));
+
+        assert_eq!(message.summary, "Dictation failed");
+        assert!(
+            message.body.starts_with(
+                "The final server whisper.lan:8000 cannot be reached: Connection refused."
+            ),
+            "{}",
+            message.body
+        );
+        assert!(message.retry);
+    }
+
+    #[test]
+    fn an_http_error_names_the_server_and_the_status_and_offers_a_retry() {
+        let message = Shows::new(true).failed(ServerFailure::Status {
+            status: 503,
+            answer: "<busy>".to_owned(),
+        });
+
+        assert!(
+            message.body.starts_with(
+                "The final server whisper.lan:8000 answered with HTTP status 503: &lt;busy&gt;."
+            ),
+            "{}",
+            message.body
+        );
+        assert!(message.retry);
+    }
+
+    #[test]
+    fn every_failure_of_the_final_server_offers_a_retry() {
+        for failure in [
+            ServerFailure::NoAnswer { seconds: 32 },
+            ServerFailure::NoText("missing field `text`".to_owned()),
+        ] {
+            let message = Shows::new(true).failed(failure.clone());
+
+            assert!(message.retry, "{failure:?}");
+            assert!(message.body.contains("whisper.lan:8000"), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_answer_is_cut_short() {
+        let message = Shows::new(true).failed(ServerFailure::Status {
+            status: 500,
+            answer: "x".repeat(1000),
+        });
+
+        assert!(
+            message
+                .body
+                .contains(&format!("500: {}…. ", "x".repeat(200))),
+            "{}",
+            message.body
+        );
+    }
+
+    #[test]
+    fn a_refusal_and_a_failed_recording_notify_without_the_retry() {
+        let shows = Shows::new(true);
+
+        shows
+            .notifications
+            .refused(&Refusal::CannotStart("no input device".to_owned()));
+        shows
+            .notifications
+            .refused(&Refusal::Busy(Busy::Transcribing));
+        shows.notifications.refused(&Refusal::Busy(Busy::Recording));
+        shows
+            .notifications
+            .failed(&Failure::Recording("the device is gone".to_owned()));
+        shows.notifications.failed(&Failure::NoAudio);
+
+        let messages = shows.messages(5);
+        assert_eq!(messages.len(), 5);
+        assert!(
+            messages.iter().all(|message| !message.retry),
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages[0].body,
+            "The microphone does not start: no input device"
+        );
+        assert_eq!(messages[3].body, "The recording failed: the device is gone");
+    }
+
+    #[test]
+    fn with_the_notifications_turned_off_nothing_is_shown_or_closed() {
+        let shows = Shows::new(false);
+
+        shows.server_failed();
+        shows
+            .notifications
+            .refused(&Refusal::Busy(Busy::Transcribing));
+        shows.notifications.retrying();
+        thread::sleep(Duration::from_millis(100));
+
+        assert_eq!(*shows.desktop.calls.lock().unwrap(), []);
+    }
+
+    #[test]
+    fn the_retry_action_of_the_notification_that_offers_it_asks_for_a_retry() {
+        let shows = Shows::new(true);
+        shows.server_failed();
+        wait_until(|| shows.shown.offers_retry(101));
+
+        assert_eq!(retries_after(&shows.shown, 101, "retry").try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn no_other_action_or_notification_asks_for_a_retry() {
+        let shows = Shows::new(true);
+        shows.server_failed();
+        wait_until(|| shows.shown.offers_retry(101));
+
+        assert!(retries_after(&shows.shown, 7, "retry").try_recv().is_err());
+        assert!(
+            retries_after(&shows.shown, 101, "default")
+                .try_recv()
+                .is_err()
+        );
+
+        shows.notifications.failed(&Failure::NoAudio);
+        shows.settled();
+        assert!(
+            retries_after(&shows.shown, 102, "retry")
+                .try_recv()
+                .is_err(),
+            "a notification without the action"
+        );
+    }
+
+    #[test]
+    fn a_retry_closes_the_notification_that_offered_it() {
+        let shows = Shows::new(true);
+        shows.server_failed();
+
+        shows.notifications.retrying();
+
+        let calls = shows.calls(2);
+        assert_eq!(calls[1], Call::Close(101));
+        assert!(
+            retries_after(&shows.shown, 101, "retry")
+                .try_recv()
+                .is_err(),
+            "its action asks for nothing any more"
+        );
+    }
+
+    #[test]
+    fn the_next_failure_of_the_final_server_closes_the_notification_that_offered_the_retry() {
+        let shows = Shows::new(true);
+        shows.server_failed();
+        shows.server_failed();
+
+        let calls = shows.calls(3);
+
+        assert!(matches!(&calls[0], Call::Show(message) if message.retry));
+        assert_eq!(calls[1], Call::Close(101));
+        assert!(matches!(&calls[2], Call::Show(message) if message.retry));
+        wait_until(|| shows.shown.offers_retry(102));
+    }
+
+    #[test]
+    fn a_notification_without_the_retry_closes_none() {
+        let shows = Shows::new(true);
+        shows.server_failed();
+
+        shows.notifications.failed(&Failure::NoAudio);
+        shows
+            .notifications
+            .refused(&Refusal::Busy(Busy::Transcribing));
+        shows.settled();
+
+        assert!(
+            !shows
+                .desktop
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| matches!(call, Call::Close(_))),
+            "nothing closed"
+        );
+        assert!(shows.shown.offers_retry(101));
+    }
+
+    #[test]
+    fn a_retry_with_no_notification_offering_it_closes_none() {
+        let shows = Shows::new(true);
+
+        shows.notifications.retrying();
+        shows.settled();
+
+        assert_eq!(shows.calls(1).len(), 1, "only the marker was shown");
+    }
+
+    #[test]
+    fn the_server_is_named_by_host_and_port_with_the_schemes_port_when_none_is_given() {
+        let name = |endpoint: &str| server_name(&endpoint.parse().unwrap());
+
+        assert_eq!(
+            name("http://whisper.lan:8000/v1/audio/transcriptions"),
+            "whisper.lan:8000"
+        );
+        assert_eq!(
+            name("https://whisper.example/v1/audio/transcriptions"),
+            "whisper.example:443"
+        );
+        assert_eq!(name("http://10.0.0.5/v1"), "10.0.0.5:80");
+    }
+}

@@ -6,6 +6,7 @@ use std::io::{self, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
 
@@ -13,9 +14,7 @@ use thiserror::Error;
 
 use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_message};
 use crate::log;
-use crate::session::{
-    Busy, Cancelled, Failure, NoText, Outcome, Refusal, ServerFailure, Session, Transcript,
-};
+use crate::session::{Busy, Cancelled, Failure, NoText, Outcome, Refusal, ServerFailure, Session};
 use crate::xdg;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -80,6 +79,7 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
     let outcome = match read_message::<Request>(&mut BufReader::new(connection)) {
         Ok(None) => return Ok(()),
         Ok(Some(Request::Toggle)) => session.toggle(),
+        Ok(Some(Request::Retry)) => session.retry(),
         Ok(Some(Request::Cancel)) => {
             return write_message(connection, &cancel_reply(session.cancel()));
         }
@@ -111,26 +111,31 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
     Ok(())
 }
 
+/// Retries the kept recording whenever a notification's action asks; the final text is
+/// inserted and printed nowhere.
+pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session) {
+    for () in retries {
+        if session.retry() == Outcome::NothingToRetry {
+            log::eprint("the notification's retry found no recording kept");
+        }
+    }
+}
+
 fn reply(outcome: &Outcome) -> Reply {
     let message = match outcome {
         Outcome::Started => return Reply::Recording,
-        Outcome::Done(Transcript {
-            final_text: Ok(text),
-            glitches,
-        }) => {
+        Outcome::Done(Ok(final_text)) => {
             return Reply::Text {
-                text: text.clone(),
-                glitches: *glitches,
+                text: final_text.text.clone(),
+                glitches: final_text.glitches,
             };
         }
-        Outcome::Done(Transcript {
-            final_text: Err(no_text),
-            ..
-        }) => no_text_message(no_text),
+        Outcome::Done(Err(no_text)) => no_text_message(no_text),
         Outcome::Refused(refusal) => refusal_message(refusal),
         Outcome::Cancelled => {
             "the dictation was cancelled, so its final text is discarded".to_owned()
         }
+        Outcome::NothingToRetry => "nothing to retry: no recording is kept".to_owned(),
     };
     Reply::Error { message }
 }
@@ -138,6 +143,9 @@ fn reply(outcome: &Outcome) -> Reply {
 fn refusal_message(refusal: &Refusal) -> String {
     match refusal {
         Refusal::Busy(Busy::Transcribing) => "a transcription is already in progress".to_owned(),
+        Refusal::Busy(Busy::Recording) => {
+            "a recording is in progress; stop or cancel it first".to_owned()
+        }
         Refusal::CannotStart(reason) => format!("cannot start the recording: {reason}"),
     }
 }
@@ -201,14 +209,14 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{BindError, bind, serve, serve_connections};
+    use super::{BindError, bind, serve, serve_connections, serve_retries};
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
     use crate::servers::final_server::HttpFinalServer;
-    use crate::session::{Outcome, Refusal, Session};
+    use crate::session::{Outcome, Parts, Recording, Refusal, Session};
     use crate::test_support::{
-        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeMicrophone, TempDir, decode,
-        final_server_config, test_session, wait_until,
+        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeInsertion, FakeKeptRecording,
+        FakeMicrophone, TempDir, decode, final_server_config, parts, test_session, wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
@@ -233,6 +241,11 @@ mod tests {
         /// Runs `copper-dictate cancel` against this daemon: (succeeded, stdout, stderr).
         fn cancel(&self) -> (bool, String, String) {
             self.send(&Request::Cancel)
+        }
+
+        /// Runs `copper-dictate retry` against this daemon: (succeeded, stdout, stderr).
+        fn retry(&self) -> (bool, String, String) {
+            self.send(&Request::Retry)
         }
 
         fn send(&self, request: &Request) -> (bool, String, String) {
@@ -775,5 +788,124 @@ mod tests {
             )
         );
         assert!(received.lock().unwrap().is_empty());
+    }
+
+    /// A session whose kept recording and insertions the test reads, recording from the
+    /// microphone the test holds.
+    struct Retrying {
+        session: Arc<Session>,
+        kept: FakeKeptRecording,
+        inserted: Arc<std::sync::Mutex<Vec<String>>>,
+        _microphone: std::sync::mpsc::Receiver<&'static str>,
+    }
+
+    fn retrying_session(final_server: FakeFinalServer) -> Retrying {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let kept = FakeKeptRecording::default();
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let session = Session::new(
+            Parts {
+                kept: Box::new(kept.clone()),
+                insertion: Box::new(insertion),
+                ..parts(Box::new(microphone), Box::new(final_server))
+            },
+            Vec::new(),
+            NO_LIMIT,
+        );
+        Retrying {
+            session,
+            kept,
+            inserted,
+            _microphone: events,
+        }
+    }
+
+    #[test]
+    fn retry_prints_and_inserts_the_final_text_of_the_kept_recording() {
+        let final_server = FakeFinalServer::answering(&[Err("timed out"), Ok("back again")]);
+        let Retrying {
+            session,
+            kept,
+            inserted,
+            _microphone,
+            ..
+        } = retrying_session(final_server);
+        let daemon = Daemon::start(Arc::clone(&session));
+        daemon.toggle();
+        assert!(!daemon.toggle().0);
+
+        assert_eq!(
+            daemon.retry(),
+            (true, "back again\n".to_owned(), String::new())
+        );
+
+        assert_eq!(*inserted.lock().unwrap(), ["back again"]);
+        assert_eq!(*kept.kept.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn retry_without_a_kept_recording_fails_and_says_there_is_nothing_to_retry() {
+        let Retrying {
+            session,
+            _microphone,
+            ..
+        } = retrying_session(FakeFinalServer::answering(&[]));
+        let daemon = Daemon::start(session);
+
+        assert_eq!(
+            daemon.retry(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: nothing to retry: no recording is kept\n".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn retry_during_a_recording_fails_and_says_a_recording_is_in_progress() {
+        let Retrying {
+            session,
+            kept,
+            _microphone,
+            ..
+        } = retrying_session(FakeFinalServer::answering(&[]));
+        *kept.kept.lock().unwrap() = Some(Recording { samples: vec![1] });
+        let daemon = Daemon::start(session);
+        daemon.toggle();
+
+        assert_eq!(
+            daemon.retry(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: a recording is in progress; stop or cancel it first\n".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_inserts_the_final_text() {
+        let final_server = FakeFinalServer::answering(&[Ok("from the action")]);
+        let Retrying {
+            session,
+            kept,
+            inserted,
+            _microphone,
+            ..
+        } = retrying_session(final_server);
+        *kept.kept.lock().unwrap() = Some(Recording { samples: vec![1] });
+        let (retries, requested) = std::sync::mpsc::channel();
+        thread::spawn({
+            let session = Arc::clone(&session);
+            move || serve_retries(&requested, &session)
+        });
+
+        retries.send(()).unwrap();
+
+        wait_until(|| !inserted.lock().unwrap().is_empty());
+        assert_eq!(*inserted.lock().unwrap(), ["from the action"]);
+        assert!(!session.holds_a_transcript(), "nothing kept for a toggle");
     }
 }

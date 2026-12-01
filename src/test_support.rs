@@ -12,8 +12,8 @@ use std::{fs, process};
 
 use crate::config::{ApiKey, FinalServerConfig};
 use crate::session::{
-    AudioSource, BoxError, Capture, FinalServer, Insertion, Recording, ServerFailure, Session,
-    SpeechDetector, Stopped,
+    AudioSource, BoxError, Capture, Failure, FinalServer, Insertion, KeptRecording, Notifier,
+    Parts, Recording, Refusal, ServerFailure, Session, SpeechDetector, Stopped,
 };
 
 pub(crate) struct TempDir(PathBuf);
@@ -352,6 +352,58 @@ impl Insertion for FakeInsertion {
     }
 }
 
+/// Keeps the recording in memory.
+#[derive(Clone, Default)]
+pub(crate) struct FakeKeptRecording {
+    pub(crate) kept: Arc<Mutex<Option<Recording>>>,
+}
+
+impl KeptRecording for FakeKeptRecording {
+    fn keep(&self, recording: &Recording) {
+        *self.kept.lock().unwrap() = Some(recording.clone());
+    }
+
+    fn recording(&self) -> Option<Recording> {
+        self.kept.lock().unwrap().clone()
+    }
+
+    fn discard(&self) {
+        *self.kept.lock().unwrap() = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Notice {
+    Refused(Refusal),
+    Failed(Failure),
+    Retrying,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FakeNotifier {
+    pub(crate) notices: Arc<Mutex<Vec<Notice>>>,
+}
+
+impl Notifier for FakeNotifier {
+    fn refused(&self, refusal: &Refusal) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(Notice::Refused(refusal.clone()));
+    }
+
+    fn failed(&self, failure: &Failure) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(Notice::Failed(failure.clone()));
+    }
+
+    fn retrying(&self) {
+        self.notices.lock().unwrap().push(Notice::Retrying);
+    }
+}
+
 /// Hears speech in every sample that is not zero.
 pub(crate) struct FakeSpeechDetector;
 
@@ -402,13 +454,25 @@ pub(crate) fn test_session_inserting(
     max_recording: Duration,
 ) -> Arc<Session> {
     Session::new(
-        audio,
-        Box::new(FakeSpeechDetector),
-        final_server,
+        Parts {
+            insertion: Box::new(insertion),
+            ..parts(audio, final_server)
+        },
         Vec::new(),
-        Box::new(insertion),
         max_recording,
     )
+}
+
+/// The parts of a [`test_session`], each a fake nobody looks at.
+pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServer>) -> Parts {
+    Parts {
+        audio,
+        speech_detector: Box::new(FakeSpeechDetector),
+        final_server,
+        insertion: Box::new(FakeInsertion::default()),
+        kept: Box::new(FakeKeptRecording::default()),
+        notifier: Box::new(FakeNotifier::default()),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

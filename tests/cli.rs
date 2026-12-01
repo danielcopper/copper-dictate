@@ -108,6 +108,18 @@ fn toggle_without_a_running_daemon_fails_and_says_so() {
 }
 
 #[test]
+fn retry_without_a_running_daemon_fails_and_says_so() {
+    let sandbox = Sandbox::new("retry");
+
+    let output = sandbox.run(&["retry"]);
+
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("the daemon is not running"), "{stderr}");
+}
+
+#[test]
 fn cancel_without_a_running_daemon_fails_and_says_so() {
     let sandbox = Sandbox::new("cancel");
 
@@ -501,9 +513,25 @@ fn cancel_with_no_dictation_fails_and_says_there_is_nothing_to_cancel() {
 }
 
 #[test]
+fn without_a_session_bus_the_daemon_starts_and_says_it_cannot_show_notifications() {
+    let sandbox = Sandbox::new("no-bus");
+    sandbox.write_config("");
+
+    let lines = lines_until_listening(sandbox.command(&["daemon"]));
+
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[1].starts_with(
+            "copper-dictate: cannot show desktop notifications: the session bus cannot be reached: "
+        ),
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_insert() {
     let sandbox = Sandbox::new("no-wayland");
-    sandbox.write_config("");
+    sandbox.write_config("[notifications]\nenabled = false\n");
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     let expected = [
         "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only the output of a toggle run without --no-print\n".to_owned(),

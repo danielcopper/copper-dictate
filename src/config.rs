@@ -24,6 +24,12 @@ pub(crate) struct Config {
     pub(crate) replacements: Vec<Replacement>,
     pub(crate) max_recording: Duration,
     pub(crate) insertion: InsertionConfig,
+    pub(crate) notifications: NotificationConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotificationConfig {
+    pub(crate) enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +119,20 @@ struct File {
     recording: RecordingSection,
     #[serde(default)]
     insertion: InsertionSection,
+    #[serde(default)]
+    notifications: NotificationsSection,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NotificationsSection {
+    enabled: bool,
+}
+
+impl Default for NotificationsSection {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Deserialize)]
@@ -258,6 +278,9 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         insertion: InsertionConfig {
             restore_timeout: Duration::from_millis(file.insertion.restore_timeout_ms),
         },
+        notifications: NotificationConfig {
+            enabled: file.notifications.enabled,
+        },
     })
 }
 
@@ -306,7 +329,7 @@ mod tests {
 
     use super::{
         ApiKey, Config, ConfigError, FinalServerConfig, InsertionConfig, KeyError,
-        estimated_tokens, load, path,
+        NotificationConfig, estimated_tokens, load, path,
     };
     use crate::session::Replacement;
     use crate::test_support::TempDir;
@@ -421,8 +444,22 @@ mod tests {
                 insertion: InsertionConfig {
                     restore_timeout: Duration::from_secs(1),
                 },
+                notifications: NotificationConfig { enabled: true },
             }
         );
+    }
+
+    #[test]
+    fn the_notifications_can_be_turned_off() {
+        let dir = TempDir::new();
+        let config_path = write_config(
+            &dir,
+            &format!("{MINIMAL}\n[notifications]\nenabled = false\n"),
+        );
+
+        let config = load(&config_path, &env(&[])).unwrap();
+
+        assert_eq!(config.notifications, NotificationConfig { enabled: false });
     }
 
     #[test]

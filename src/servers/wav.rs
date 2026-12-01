@@ -40,6 +40,23 @@ pub(crate) fn encode(samples: &[i16]) -> Result<Vec<u8>, TooLong> {
     Ok(wav)
 }
 
+/// The samples of a file [`encode`] wrote; `None` for any other.
+pub(crate) fn decode(wav: &[u8]) -> Option<Vec<i16>> {
+    let (header, data) = wav.split_at_checked(HEADER_LEN as usize)?;
+    let empty = encode(&[]).ok()?;
+    let data_len = u32::try_from(data.len()).ok()?;
+    let lengths_match = header[4..8] == (data_len + HEADER_LEN - 8).to_le_bytes()
+        && header[40..44] == data_len.to_le_bytes();
+    let same_format = header[..4] == empty[..4] && header[8..40] == empty[8..40];
+    let (samples, rest) = data.as_chunks::<2>();
+    (lengths_match && same_format && rest.is_empty()).then(|| {
+        samples
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect()
+    })
+}
+
 fn data_len(samples: usize) -> Option<u32> {
     u32::try_from(samples)
         .ok()
@@ -76,6 +93,30 @@ mod tests {
 
         assert_eq!(wav.len(), 44);
         assert_eq!(decode(&wav).samples, Vec::<i16>::new());
+    }
+
+    #[test]
+    fn decodes_what_it_encoded() {
+        let samples = [0, 1, -1, i16::MAX, i16::MIN, 1234];
+
+        assert_eq!(
+            super::decode(&encode(&samples).unwrap()),
+            Some(samples.to_vec())
+        );
+        assert_eq!(super::decode(&encode(&[]).unwrap()), Some(Vec::new()));
+    }
+
+    #[test]
+    fn decodes_no_other_file() {
+        let wav = encode(&[1, 2, 3]).unwrap();
+        let mut stereo = wav.clone();
+        stereo[22] = 2;
+        let mut odd = wav.clone();
+        odd.push(0);
+
+        for other in [&b"RIFF"[..], &wav[..wav.len() - 1], &stereo, &odd, &[0; 50]] {
+            assert_eq!(super::decode(other), None);
+        }
     }
 
     #[test]

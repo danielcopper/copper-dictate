@@ -13,16 +13,18 @@ use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread;
 
 use clap::{Parser, Subcommand};
 
+use crate::audio::kept::{self, KeptFile};
 use crate::audio::microphone::Microphone;
 use crate::audio::speech::EarshotDetector;
 use crate::config::Config;
 use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
 use crate::servers::final_server::HttpFinalServer;
-use crate::session::{AudioSource, BoxError, Insertion, Session};
+use crate::session::{AudioSource, BoxError, Insertion, KeptRecording, Notifier, Parts, Session};
 use crate::xdg::Env;
 
 #[derive(Debug, Parser)]
@@ -45,6 +47,13 @@ enum Command {
     },
     /// Discard the running dictation: its recording, or the final text its transcription returns
     Cancel,
+    /// Send the kept recording of the last dictation the final server failed to it again, insert the final text
+    /// and print it
+    Retry {
+        /// Do not print the final text; errors and warnings still go to stderr
+        #[arg(long)]
+        no_print: bool,
+    },
     /// Set up the shortcuts on KDE Plasma and the start of the daemon with the desktop session: write the desktop
     /// entry and the systemd user unit, both naming this binary, enable and restart the unit, rebuild KDE's
     /// application database, and check that the daemon runs
@@ -64,6 +73,7 @@ fn main() -> ExitCode {
         },
         Command::Toggle { no_print } => send(&env, &Request::Toggle, !no_print),
         Command::Cancel => send(&env, &Request::Cancel, true),
+        Command::Retry { no_print } => send(&env, &Request::Retry, !no_print),
         Command::InstallDesktop => match std::env::current_exe() {
             Ok(binary) => platform::install_desktop(
                 &env,
@@ -107,7 +117,19 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     let socket = protocol::socket_path(env)?;
     let listener = daemon::bind(&socket)?;
     let insertion = platform::insertion(env, &config.insertion);
-    let session = session(config, Box::new(Microphone), insertion);
+    let (notifications, retries) =
+        platform::notifications(&config.notifications, &config.final_server.endpoint);
+    let session = session(
+        config,
+        Box::new(Microphone),
+        insertion,
+        Box::new(KeptFile::new(kept::path(env))),
+        Box::new(notifications),
+    );
+    thread::spawn({
+        let session = Arc::clone(&session);
+        move || daemon::serve_retries(&retries, &session)
+    });
     log::eprint(format_args!("listening at {}", socket.display()));
     daemon::serve(&listener, &session);
     Ok(())
@@ -117,13 +139,19 @@ fn session(
     config: Config,
     audio: Box<dyn AudioSource>,
     insertion: Box<dyn Insertion>,
+    kept: Box<dyn KeptRecording>,
+    notifier: Box<dyn Notifier>,
 ) -> Arc<Session> {
     Session::new(
-        audio,
-        Box::new(EarshotDetector),
-        Box::new(HttpFinalServer::new(config.final_server)),
+        Parts {
+            audio,
+            speech_detector: Box::new(EarshotDetector),
+            final_server: Box::new(HttpFinalServer::new(config.final_server)),
+            insertion,
+            kept,
+            notifier,
+        },
         config.replacements,
-        insertion,
         config.max_recording,
     )
 }
@@ -135,13 +163,252 @@ mod tests {
 
     use clap::CommandFactory;
 
+    use std::fs;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
     use super::{Cli, session};
-    use crate::config::{Config, InsertionConfig};
-    use crate::session::{NoText, Outcome, Replacement, SPEECH_MARGIN, Transcript};
-    use crate::test_support::{
-        DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeMicrophone, decode,
-        final_server_config, quiet_noise, source_files, speech_clip, wait_until,
+    use crate::audio::kept::KeptFile;
+    use crate::config::{Config, InsertionConfig, NotificationConfig};
+    use crate::daemon::protocol::Request;
+    use crate::daemon::{self, client};
+    use crate::platform;
+    use crate::session::{
+        Failure, FinalText, NoText, Outcome, Replacement, SPEECH_MARGIN, ServerFailure, Session,
     };
+    use crate::test_support::{
+        DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
+        FakeNotifier, Notice, TempDir, decode, final_server_config, quiet_noise, source_files,
+        speech_clip, wait_until,
+    };
+
+    fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
+        session(
+            config,
+            Box::new(microphone),
+            Box::new(FakeInsertion::default()),
+            Box::new(FakeKeptRecording::default()),
+            Box::new(FakeNotifier::default()),
+        )
+    }
+
+    /// A daemon's session that keeps its recording under `state` and records the speech clip.
+    struct Daemon {
+        session: Arc<Session>,
+        _microphone: std::sync::mpsc::Receiver<&'static str>,
+        inserted: Arc<std::sync::Mutex<Vec<String>>>,
+        notices: Arc<std::sync::Mutex<Vec<Notice>>>,
+    }
+
+    impl Daemon {
+        fn start(url: &str, state: &TempDir) -> Self {
+            let insertion = FakeInsertion::default();
+            let notifier = FakeNotifier::default();
+            let (microphone, events) = FakeMicrophone::new(speech_clip());
+            Self {
+                _microphone: events,
+                inserted: insertion.inserted.clone(),
+                notices: notifier.notices.clone(),
+                session: session(
+                    config(url, Duration::from_secs(3600)),
+                    Box::new(microphone),
+                    Box::new(insertion),
+                    Box::new(KeptFile::new(Some(kept_file(state)))),
+                    Box::new(notifier),
+                ),
+            }
+        }
+
+        fn dictate(&self) -> Outcome {
+            self.session.toggle();
+            self.session.toggle()
+        }
+
+        fn inserted(&self) -> Vec<String> {
+            self.inserted.lock().unwrap().clone()
+        }
+
+        fn notices(&self) -> Vec<Notice> {
+            self.notices.lock().unwrap().clone()
+        }
+    }
+
+    fn kept_file(state: &TempDir) -> PathBuf {
+        state.path().join("copper-dictate/failed-recording.wav")
+    }
+
+    fn files_in(state: &TempDir) -> Vec<PathBuf> {
+        fn collect(dir: &std::path::Path, files: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, files);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(state.path(), &mut files);
+        files
+    }
+
+    fn unreachable_url() -> String {
+        let unused = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        format!("http://{unused}/v1/audio/transcriptions")
+    }
+
+    fn final_server_failed(failure: &Notice) -> Option<&ServerFailure> {
+        match failure {
+            Notice::Failed(Failure::FinalServer(failure)) => Some(failure),
+            Notice::Refused(_) | Notice::Failed(_) | Notice::Retrying => None,
+        }
+    }
+
+    #[test]
+    fn with_the_final_server_unreachable_nothing_is_inserted_and_the_notification_has_the_reason() {
+        let state = TempDir::new();
+        let daemon = Daemon::start(&unreachable_url(), &state);
+
+        assert!(matches!(
+            daemon.dictate(),
+            Outcome::Done(Err(NoText::Failed(Failure::FinalServer(
+                ServerFailure::Unreachable(_)
+            ))))
+        ));
+
+        assert_eq!(daemon.inserted(), Vec::<String>::new());
+        let notices = daemon.notices();
+        assert_eq!(notices.len(), 1);
+        let Some(ServerFailure::Unreachable(reason)) = final_server_failed(&notices[0]) else {
+            panic!("{notices:?}");
+        };
+        assert_ne!(reason, "");
+        assert!(kept_file(&state).exists(), "the recording is kept");
+    }
+
+    #[test]
+    fn with_an_http_error_nothing_is_inserted_and_the_notification_has_the_status() {
+        let fake = FakeHttpServer::start(vec![(503, "overloaded".to_owned())]);
+        let state = TempDir::new();
+        let daemon = Daemon::start(&fake.url, &state);
+
+        daemon.dictate();
+
+        assert_eq!(daemon.inserted(), Vec::<String>::new());
+        assert_eq!(
+            daemon
+                .notices()
+                .iter()
+                .map(final_server_failed)
+                .collect::<Vec<_>>(),
+            [Some(&ServerFailure::Status {
+                status: 503,
+                answer: "overloaded".to_owned()
+            })]
+        );
+        assert!(kept_file(&state).exists(), "the recording is kept");
+    }
+
+    #[test]
+    fn a_successful_dictation_leaves_no_audio_file_behind() {
+        let fake = FakeHttpServer::start(vec![(200, r#"{"text":"fine"}"#.to_owned())]);
+        let state = TempDir::new();
+        let daemon = Daemon::start(&fake.url, &state);
+
+        daemon.dictate();
+
+        assert_eq!(daemon.inserted(), ["fine"]);
+        assert_eq!(files_in(&state), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_kept_recording_outlives_a_restart_and_a_retry_after_it_inserts_its_text_and_deletes_it() {
+        let fake = FakeHttpServer::start(vec![
+            (503, "down".to_owned()),
+            (200, r#"{"text":"after the restart"}"#.to_owned()),
+        ]);
+        let state = TempDir::new();
+        let before = Daemon::start(&fake.url, &state);
+        before.dictate();
+        let sent = decode(
+            &fake
+                .requests
+                .recv()
+                .unwrap()
+                .multipart()
+                .pop()
+                .unwrap()
+                .data,
+        );
+        drop(before);
+
+        let after = Daemon::start(&fake.url, &state);
+        assert_eq!(
+            after.session.retry(),
+            Outcome::Done(Ok(FinalText {
+                text: "after the restart".to_owned(),
+                glitches: 0,
+            }))
+        );
+
+        let resent = decode(
+            &fake
+                .requests
+                .recv()
+                .unwrap()
+                .multipart()
+                .pop()
+                .unwrap()
+                .data,
+        );
+        assert!(resent == sent, "the same audio is sent again");
+        assert_eq!(after.inserted(), ["after the restart"]);
+        assert_eq!(files_in(&state), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn with_the_notifications_turned_off_a_failure_shows_none_and_retry_still_inserts_the_text() {
+        let fake = FakeHttpServer::start(vec![
+            (503, "down".to_owned()),
+            (200, r#"{"text":"retried"}"#.to_owned()),
+        ]);
+        let state = TempDir::new();
+        let runtime = TempDir::new();
+        let mut config = config(&fake.url, Duration::from_secs(3600));
+        config.notifications = NotificationConfig { enabled: false };
+        let (notifications, _retries) =
+            platform::notifications(&config.notifications, &config.final_server.endpoint);
+        let insertion = FakeInsertion::default();
+        let inserted = insertion.inserted.clone();
+        let (microphone, _events) = FakeMicrophone::new(speech_clip());
+        let session = session(
+            config,
+            Box::new(microphone),
+            Box::new(insertion),
+            Box::new(KeptFile::new(Some(kept_file(&state)))),
+            Box::new(notifications),
+        );
+        let socket = runtime.path().join("daemon.sock");
+        let listener = daemon::bind(&socket).unwrap();
+        std::thread::spawn({
+            let session = Arc::clone(&session);
+            move || daemon::serve(&listener, &session)
+        });
+        session.toggle();
+        session.toggle();
+
+        let mut out = Vec::new();
+        let succeeded = client::run(&socket, &Request::Retry, &mut out, &mut Vec::new());
+
+        assert!(succeeded);
+        assert_eq!(out, b"retried\n");
+        assert_eq!(*inserted.lock().unwrap(), ["retried"]);
+    }
 
     const ROLES: [&str; 4] = ["audio", "daemon", "platform", "servers"];
     const AT_THE_TOP: [&str; 6] = [
@@ -158,11 +425,7 @@ mod tests {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"at the limit"}"#.to_owned())]);
         let (microphone, events) = FakeMicrophone::new(speech_clip());
         let config = config(&fake.url, Duration::from_millis(300));
-        let session = session(
-            config,
-            Box::new(microphone),
-            Box::new(FakeInsertion::default()),
-        );
+        let session = with_fakes(config, microphone);
 
         assert_eq!(session.toggle(), Outcome::Started);
         assert_eq!(events.recv_timeout(Duration::from_secs(10)), Ok("start"));
@@ -182,6 +445,7 @@ mod tests {
             insertion: InsertionConfig {
                 restore_timeout: Duration::from_secs(1),
             },
+            notifications: NotificationConfig { enabled: true },
         }
     }
 
@@ -192,20 +456,10 @@ mod tests {
         let silence = quiet_noise(5);
         let (microphone, _events) =
             FakeMicrophone::new([silence.clone(), clip.clone(), silence].concat());
-        let session = session(
-            config(&fake.url, Duration::from_secs(3600)),
-            Box::new(microphone),
-            Box::new(FakeInsertion::default()),
-        );
+        let session = with_fakes(config(&fake.url, Duration::from_secs(3600)), microphone);
 
         session.toggle();
-        assert!(matches!(
-            session.toggle(),
-            Outcome::Done(Transcript {
-                final_text: Ok(_),
-                ..
-            })
-        ));
+        assert!(matches!(session.toggle(), Outcome::Done(Ok(_))));
 
         let request = fake.requests.recv_timeout(Duration::from_secs(10)).unwrap();
         let sent = decode(&request.multipart().pop().unwrap().data).samples;
@@ -230,20 +484,16 @@ mod tests {
         let (microphone, _events) = FakeMicrophone::new(speech_clip());
         let mut config = config(&fake.url, Duration::from_secs(3600));
         config.replacements = vec![Replacement::new("Cloud Code", "Claude Code").unwrap()];
-        let session = session(
-            config,
-            Box::new(microphone),
-            Box::new(FakeInsertion::default()),
-        );
+        let session = with_fakes(config, microphone);
 
         session.toggle();
 
         assert_eq!(
             session.toggle(),
-            Outcome::Done(Transcript {
-                final_text: Ok("Ich nutze Claude Code.".to_owned()),
+            Outcome::Done(Ok(FinalText {
+                text: "Ich nutze Claude Code.".to_owned(),
                 glitches: 0,
-            })
+            }))
         );
     }
 
@@ -251,21 +501,11 @@ mod tests {
     fn the_daemons_session_sends_nothing_for_a_recording_without_speech() {
         let fake = FakeHttpServer::start(Vec::new());
         let (microphone, _events) = FakeMicrophone::new(quiet_noise(5));
-        let session = session(
-            config(&fake.url, Duration::from_secs(3600)),
-            Box::new(microphone),
-            Box::new(FakeInsertion::default()),
-        );
+        let session = with_fakes(config(&fake.url, Duration::from_secs(3600)), microphone);
 
         session.toggle();
 
-        assert_eq!(
-            session.toggle(),
-            Outcome::Done(Transcript {
-                final_text: Err(NoText::NoSpeech),
-                glitches: 0,
-            })
-        );
+        assert_eq!(session.toggle(), Outcome::Done(Err(NoText::NoSpeech)));
     }
 
     #[test]
