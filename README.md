@@ -165,13 +165,16 @@ keeps the recording when the text cannot be pasted at the cursor, also when the 
 the text may have arrived all the same; a notification then says the text may not have reached the cursor and offers the
 Retry action again. A notification with the Retry action does not expire, so KDE Plasma keeps it with its action in the
 notification history once the popup is gone; it closes once its recording is retried, or at the next failure of the
-final server. Since Plasma removes the actions of a notification whose daemon stopped, a daemon that starts with a kept
-recording it can read shows a notification with the Retry action for it, and one with a kept recording it cannot read
-names the file and the reason only in its log. A recording without speech is no failure and shows none, and neither does
-a `retry` with nothing to retry, which the Retry action says in the daemon's log; when the Retry action finds a kept
-recording it cannot read, a notification names the file and the reason. `enabled = false` in `[notifications]` turns the
-notifications off; `retry` works all the same. Without a session bus, the daemon says at start that it cannot show
-notifications and dictates on; a notification the desktop does not take is named on stderr.
+final server. Every notification names the desktop entry `install-desktop` writes, since Plasma keeps notifications
+without an installed desktop entry out of its history: they reach the history once `install-desktop` has run, and
+without that entry the Retry action stays in the popup only. Since Plasma removes the actions of a notification whose
+daemon stopped, a daemon that starts with a kept recording it can read shows a notification with the Retry action for
+it, and one with a kept recording it cannot read names the file and the reason only in its log. A recording without
+speech is no failure and shows none, and neither does a `retry` with nothing to retry, which the Retry action says in
+the daemon's log; when the Retry action finds a kept recording it cannot read, a notification names the file and the
+reason. `enabled = false` in `[notifications]` turns the notifications off; `retry` works all the same. Without a
+session bus, the daemon says at start that it cannot show notifications and dictates on; a notification the desktop does
+not take is named on stderr.
 
 ### Shortcuts and autostart
 

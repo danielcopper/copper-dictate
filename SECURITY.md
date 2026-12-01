@@ -53,11 +53,12 @@ copper-dictate runs as a daemon under your user and records from the default mic
   `toggle --no-print`; a final text that could not be inserted is then nowhere, while a dictation the final server
   failed is kept for `retry` as above. A `toggle` or `retry` you run yourself prints the final text on stdout.
 - **Desktop notifications** go over the session bus to the desktop's notification service
-  (`org.freedesktop.Notifications`), which may keep them in its history: why a dictation failed or a `toggle` was
-  refused, with the final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer, and
-  at the daemon's start that a recording is kept for a retry. The ones that offer a retry are marked resident and do not
-  expire, so the service keeps them until the daemon closes them. They carry no dictated text. `enabled = false` in
-  `[notifications]` turns them off.
+  (`org.freedesktop.Notifications`), which may keep them in its history (KDE Plasma does once `install-desktop` has
+  written the desktop entry `copper-dictate` they name): why a dictation failed or a `toggle` was refused, with the
+  final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer, and at the daemon's
+  start that a recording is kept for a retry. The ones that offer a retry are marked resident and do not expire, so the
+  service keeps them until the daemon closes them. They carry no dictated text. `enabled = false` in `[notifications]`
+  turns them off.
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after
