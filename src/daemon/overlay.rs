@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::daemon::protocol::{OverlayMessage, write_message};
 use crate::log;
@@ -11,6 +12,8 @@ use crate::session::{Overlay, OverlayEvent};
 
 /// The events waiting for the overlay beyond which the oldest level gives way to a new event.
 const QUEUED: usize = 64;
+/// How long a write may take before the overlay counts as gone.
+const WRITE_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) struct OverlayProcess {
     shared: Arc<Shared>,
@@ -21,6 +24,8 @@ type Start = Box<dyn Fn() -> Command + Send>;
 struct Shared {
     queue: Mutex<Queue>,
     queued: Condvar,
+    writes: Condvar,
+    deadline: Duration,
     err: Mutex<Box<dyn Write + Send>>,
 }
 
@@ -28,6 +33,7 @@ struct Shared {
 struct Queue {
     events: VecDeque<OverlayEvent>,
     child: Option<Child>,
+    writing_since: Option<Instant>,
     closed: bool,
 }
 
@@ -54,22 +60,62 @@ impl Shared {
         }
         queue.events.pop_front()
     }
+
+    /// Ends an overlay whose write has not finished by the deadline, which fails the write.
+    fn watch(&self) {
+        let mut queue = self.lock();
+        while !queue.closed {
+            let Some(since) = queue.writing_since else {
+                queue = self
+                    .writes
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let left = self.deadline.saturating_sub(since.elapsed());
+            if !left.is_zero() {
+                queue = self
+                    .writes
+                    .wait_timeout(queue, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                continue;
+            }
+            queue.writing_since = None;
+            let child = queue.child.take();
+            drop(queue);
+            if let Some(child) = child {
+                let status = end(child);
+                self.log(format_args!(
+                    "the overlay took no event for {} s, so it was ended ({status}); it shows \
+                     nothing until the next dictation starts it again",
+                    self.deadline.as_secs()
+                ));
+            }
+            queue = self.lock();
+        }
+    }
 }
 
 impl OverlayProcess {
     pub(crate) fn start(command: impl Fn() -> Command + Send + 'static) -> Self {
-        Self::logging_to(command, Box::new(io::stderr()))
+        Self::feeding(command, WRITE_DEADLINE, Box::new(io::stderr()))
     }
 
-    fn logging_to(
+    fn feeding(
         command: impl Fn() -> Command + Send + 'static,
+        deadline: Duration,
         err: Box<dyn Write + Send>,
     ) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
             queued: Condvar::new(),
+            writes: Condvar::new(),
+            deadline,
             err: Mutex::new(err),
         });
+        let watched = Arc::clone(&shared);
+        thread::spawn(move || watched.watch());
         let mut feeder = Feeder {
             shared: Arc::clone(&shared),
             command: Box::new(command),
@@ -107,6 +153,7 @@ impl Drop for OverlayProcess {
         let child = queue.child.take();
         drop(queue);
         self.shared.queued.notify_one();
+        self.shared.writes.notify_one();
         if let Some(child) = child {
             end(child);
         }
@@ -139,7 +186,11 @@ impl Feeder {
             let Some(input) = &mut self.input else {
                 return;
             };
-            match write_message(input, &message(event)) {
+            self.shared.lock().writing_since = Some(Instant::now());
+            self.shared.writes.notify_one();
+            let written = write_message(input, &message(event));
+            self.shared.lock().writing_since = None;
+            match written {
                 Ok(()) => return,
                 Err(error) => self.gone(&error),
             }
@@ -181,12 +232,14 @@ impl Feeder {
         if queue.closed {
             return;
         }
-        let child = queue.child.take();
+        // Without a child the watch has ended it and said so.
+        let Some(child) = queue.child.take() else {
+            return;
+        };
         drop(queue);
-        let status = child.map(end);
+        let status = end(child);
         self.shared.log(format_args!(
-            "the overlay is gone ({}): {error}; it shows nothing until the next dictation starts it again",
-            status.unwrap_or_else(|| "not started".to_owned())
+            "the overlay is gone ({status}): {error}; it shows nothing until the next dictation starts it again"
         ));
     }
 }
@@ -222,7 +275,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{OverlayProcess, QUEUED, message};
+    use super::{OverlayProcess, QUEUED, WRITE_DEADLINE, message};
     use crate::session::{Overlay, OverlayEvent};
     use crate::test_support::{TempDir, documented_overlay_lines, every_overlay_event, wait_until};
 
@@ -316,8 +369,9 @@ mod tests {
     #[test]
     fn an_overlay_that_cannot_start_logs_each_try_and_never_blocks_a_dictation() {
         let log = Log::default();
-        let overlay = OverlayProcess::logging_to(
+        let overlay = OverlayProcess::feeding(
             || Command::new("/nonexistent/copper-dictate-overlay"),
+            WRITE_DEADLINE,
             Box::new(log.clone()),
         );
         let started = Instant::now();
@@ -342,6 +396,49 @@ mod tests {
 
     /// Linux's default capacity of a pipe.
     const PIPE: usize = 64 * 1024;
+
+    #[test]
+    fn an_overlay_that_takes_no_event_for_two_seconds_is_ended_and_started_again() {
+        let dir = TempDir::new();
+        let file = dir.path().join("events");
+        let log = Log::default();
+        let overlay = OverlayProcess::feeding(
+            shell(
+                "echo started >> \"$0\"; [ -e \"$0.stalled\" ] && exec cat >> \"$0\"; \
+                 : > \"$0.stalled\"; exec sleep 600",
+                &file,
+            ),
+            WRITE_DEADLINE,
+            Box::new(log.clone()),
+        );
+        wait_until(|| written(&file) == "started\n");
+
+        overlay.show(OverlayEvent::Recording);
+        let filling = Instant::now();
+        while log.lines().is_empty() {
+            assert!(filling.elapsed() < Duration::from_secs(10), "timed out");
+            for _ in 0..50 {
+                overlay.show(OverlayEvent::Level { dbfs: -23.5 });
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        overlay.show(OverlayEvent::Recording);
+
+        wait_until(|| written(&file).ends_with("started\n{\"event\":\"recording\"}\n"));
+        assert_eq!(
+            written(&file),
+            "started\nstarted\n{\"event\":\"recording\"}\n"
+        );
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "copper-dictate: the overlay took no event for 2 s, so it was ended ("
+            ) && lines[0].ends_with("); it shows nothing until the next dictation starts it again"),
+            "{}",
+            lines[0]
+        );
+    }
 
     #[test]
     fn an_overlay_that_reads_late_never_blocks_a_dictation_and_gets_every_state() {

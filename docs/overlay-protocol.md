@@ -2,8 +2,9 @@
 
 The overlay is a process of its own: the daemon, in a Wayland session, starts `copper-dictate overlay` when it starts
 itself and writes the overlay's events to that process's standard input. A dictation that starts while the overlay
-process is gone (it could not start, or it ended) starts it again. Nothing else feeds the overlay: there is no socket,
-and the end of its standard input tells the overlay that the daemon is gone, so it ends too (#14, D1, D4 and D5).
+process is gone (it could not start, it ended, or the daemon ended it for taking no events) starts it again. Nothing
+else feeds the overlay: there is no socket, and the end of its standard input tells the overlay that the daemon is gone,
+so it ends too (#14, D1, D4 and D5).
 
 ## Framing
 
@@ -43,8 +44,10 @@ A dictation's events come in this order, `level` between the others while the mi
 A `cancel` ends a dictation at any of these steps with `cancelled`. No `level` comes after `at_limit` or `transcribing`.
 A retry (`copper-dictate retry` or the notification's Retry action) is no dictation and sends no events (#14, D8).
 
-When the overlay does not take its events in time, the daemon drops the oldest `level` events it holds for it, never the
-others, so a dictation never waits for its overlay (#14, D12).
+When the overlay does not take its events in time, the daemon holds up to 64 events for it and then drops the oldest
+`level` events, never the others, so a dictation never waits for its overlay (#14, D12 and D15). An overlay that has not
+taken an event within two seconds counts as gone: the daemon ends it, says so on stderr, and the next dictation starts
+it again (#14, D14).
 
 ## Examples
 
