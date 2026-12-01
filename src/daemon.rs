@@ -14,7 +14,9 @@ use thiserror::Error;
 
 use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_message};
 use crate::log;
-use crate::session::{Busy, Cancelled, Failure, NoText, Outcome, Refusal, ServerFailure, Session};
+use crate::session::{
+    Busy, Cancelled, Failure, NoText, Outcome, Refusal, RetryBy, ServerFailure, Session, Transcript,
+};
 use crate::xdg;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -76,10 +78,10 @@ fn serve_connections(
 }
 
 fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
-    let (command, outcome) = match read_message::<Request>(&mut BufReader::new(connection)) {
+    let (request, outcome) = match read_message::<Request>(&mut BufReader::new(connection)) {
         Ok(None) => return Ok(()),
-        Ok(Some(Request::Toggle)) => ("toggle", session.toggle()),
-        Ok(Some(Request::Retry)) => ("retry", session.retry()),
+        Ok(Some(Request::Toggle)) => (Request::Toggle, session.toggle()),
+        Ok(Some(Request::Retry)) => (Request::Retry, session.retry(RetryBy::Command)),
         Ok(Some(Request::Cancel)) => {
             return write_message(connection, &cancel_reply(session.cancel()));
         }
@@ -99,21 +101,35 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
     let Outcome::Done(transcript) = outcome else {
         return Err(error);
     };
-    if session.keep(transcript) {
-        log::eprint(format_args!(
-            "the {command} went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print"
-        ));
-    } else {
-        log::eprint(format_args!(
-            "the {command} went away before its final text or failure arrived, and a new dictation has begun; it is lost"
-        ));
-    }
+    log::eprint(went_away(&request, transcript, session));
     Ok(())
+}
+
+/// Holds the transcript of a toggle whose client went away for the next toggle; what the log
+/// says about it.
+fn went_away(request: &Request, transcript: Transcript, session: &Session) -> String {
+    if *request == Request::Retry {
+        return match transcript {
+            Ok(_) => {
+                "the retry went away before its final text arrived, so the text is not printed"
+                    .to_owned()
+            }
+            Err(no_text) => format!(
+                "the retry went away before its failure arrived: {}",
+                no_text_message(&no_text)
+            ),
+        };
+    }
+    if session.keep(transcript) {
+        "the toggle went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print".to_owned()
+    } else {
+        "the toggle went away before its final text or failure arrived, and a new dictation has begun; it is lost".to_owned()
+    }
 }
 
 pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session, out: &mut dyn Write) {
     for () in retries {
-        let found = match session.retry() {
+        let found = match session.retry(RetryBy::Notification) {
             Outcome::NothingToRetry => "no recording kept".to_owned(),
             Outcome::KeptUnreadable(reason) => format!("no recording it can send: {reason}"),
             _ => continue,
@@ -211,15 +227,18 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{BindError, bind, serve, serve_connections, serve_retries};
+    use super::{BindError, bind, serve, serve_connections, serve_retries, went_away};
     use crate::audio::kept::KeptFile;
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
     use crate::servers::final_server::HttpFinalServer;
-    use crate::session::{Outcome, Parts, Recording, Refusal, Session};
+    use crate::session::{
+        Failure, FinalText, NoText, Outcome, Parts, Recording, Refusal, ServerFailure, Session,
+    };
     use crate::test_support::{
-        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeKeptRecording, FakeMicrophone,
-        TempDir, Watched, decode, final_server_config, parts, test_session, wait_until,
+        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeInsertion, FakeKeptRecording,
+        FakeMicrophone, TempDir, Watched, decode, final_server_config, parts, test_session,
+        wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
@@ -273,8 +292,12 @@ mod tests {
     }
 
     fn toggle_and_go_away(session: &Arc<Session>) {
+        go_away_after(b"{\"command\":\"toggle\"}\n", session);
+    }
+
+    fn go_away_after(request: &[u8], session: &Arc<Session>) {
         let (client, accepted) = UnixStream::pair().unwrap();
-        (&client).write_all(b"{\"command\":\"toggle\"}\n").unwrap();
+        (&client).write_all(request).unwrap();
         drop(client);
         let _ = super::handle(&accepted, session);
     }
@@ -949,5 +972,66 @@ mod tests {
                 file.display()
             )
         );
+    }
+
+    #[test]
+    fn a_retry_whose_client_went_away_leaves_nothing_for_the_next_toggle() {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("retried")])),
+            &FakeKeptRecording::holding(Recording { samples: vec![7] }),
+        );
+
+        go_away_after(b"{\"command\":\"retry\"}\n", &watched.session);
+
+        assert_eq!(watched.inserted(), ["retried"]);
+        assert!(!watched.session.holds_a_transcript());
+        assert_eq!(watched.session.toggle(), Outcome::Started);
+        assert_eq!(events.try_recv(), Ok("start"));
+    }
+
+    #[test]
+    fn the_log_says_a_retry_went_away_with_its_failure_and_holds_nothing() {
+        let session = test_session(
+            Box::new(FakeMicrophone::new(vec![1]).0),
+            Box::new(FakeFinalServer::answering(&[])),
+            NO_LIMIT,
+        );
+        let text = Ok(FinalText {
+            text: "retried".to_owned(),
+            glitches: 0,
+        });
+        let failure = Err(NoText::Failed(Failure::FinalServer {
+            failure: ServerFailure::Unreachable("still down".to_owned()),
+            kept: Ok(()),
+        }));
+
+        assert_eq!(
+            went_away(&Request::Retry, text, &session),
+            "the retry went away before its final text arrived, so the text is not printed"
+        );
+        assert_eq!(
+            went_away(&Request::Retry, failure, &session),
+            "the retry went away before its failure arrived: the final server failed: still down"
+        );
+        assert!(!session.holds_a_transcript());
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_whose_text_cannot_be_inserted_keeps_the_recording() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let kept = FakeKeptRecording::holding(Recording { samples: vec![7] });
+        let watched = Watched::keeping_inserting(
+            FakeInsertion::failing(),
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("not pasted")])),
+            &kept,
+        );
+
+        logged_by_an_action_retry(&watched.session);
+
+        assert_eq!(watched.inserted(), ["not pasted"]);
+        assert_eq!(kept.current(), Some(Recording { samples: vec![7] }));
     }
 }

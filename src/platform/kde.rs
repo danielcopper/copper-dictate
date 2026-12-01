@@ -15,7 +15,7 @@ use crate::platform::contents::{self, Previous, RestoreClock, Snapshot};
 use crate::platform::data_control::{Clipboard, ClipboardError, Incoming, SELECTIONS, Selection};
 use crate::platform::keyboard::{Keyboard, KeyboardError};
 use crate::platform::remote_desktop::{self, PortalError, RemoteDesktop, Started};
-use crate::session::Insertion;
+use crate::session::{Inserted, Insertion};
 use crate::xdg;
 
 #[derive(Debug, Error)]
@@ -44,37 +44,51 @@ impl PasteError {
 #[derive(Debug, Error)]
 enum Trouble {
     #[error(
-        "cannot insert this final text at the cursor: {0}; it reaches only {output}, and the next \
-         dictation tries again",
-        output = platform::PRINTING_OUTPUT
+        "cannot insert this final text at the cursor: {0}; it reaches only {output}, {kept}, and \
+         the next dictation tries again",
+        output = platform::PRINTING_OUTPUT,
+        kept = platform::RETRY_KEEPS
     )]
     NotPasted(PasteError),
     #[error(
         "the paste key was sent, but then {0}; if the final text is not at the cursor, only \
-         {output} has it",
-        output = platform::PRINTING_OUTPUT
+         {output} has it, and {kept}",
+        output = platform::PRINTING_OUTPUT,
+        kept = platform::RETRY_KEEPS
     )]
     AfterTheKey(PasteError),
     #[error("the {0}'s previous contents do not come back after the insertion: {1}")]
     NotRestored(Selection, ClipboardError),
 }
 
+impl Trouble {
+    /// Whether the final text may not be at the cursor.
+    fn may_be_missing(&self) -> bool {
+        matches!(self, Self::NotPasted(_) | Self::AfterTheKey(_))
+    }
+}
+
+/// A final text, and where the insertion says whether it was pasted.
+type Pasting = (String, Sender<bool>);
+
 /// Inserts by pasting: the final text goes to the clipboard and the primary selection, the
 /// paste key is sent, and the previous contents come back.
 pub(crate) struct Paste {
-    texts: Sender<String>,
+    texts: Sender<Pasting>,
     wake: Mutex<PipeWriter>,
 }
 
 impl Insertion for Paste {
-    fn insert(&self, text: String) {
-        if self.texts.send(text).is_ok() {
+    fn insert(&self, text: String) -> Inserted {
+        let (pasted, inserted) = Inserted::channel();
+        if self.texts.send((text, pasted)).is_ok() {
             let _ = self
                 .wake
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .write(&[1]);
         }
+        inserted
     }
 }
 
@@ -103,7 +117,7 @@ pub(crate) fn start(config: &InsertionConfig, token_file: Option<PathBuf>) -> io
 /// Opens the clipboard and the remote control session at the start, where the portal asks
 /// or notifies; a final text that ends meanwhile is not inserted, as the focus may have moved
 /// on by then.
-fn run<D: Desktop>(mut worker: Worker<D>, texts: &Receiver<String>) {
+fn run<D: Desktop>(mut worker: Worker<D>, texts: &Receiver<Pasting>) {
     if let Err(error) = worker.open() {
         if !error.asks_again() {
             platform::cannot_insert(error);
@@ -131,8 +145,10 @@ fn run<D: Desktop>(mut worker: Worker<D>, texts: &Receiver<String>) {
                 "the insertion at the cursor stopped: {error}; the next dictation starts it again"
             )),
         }
-        for text in texts.try_iter() {
-            for trouble in worker.insert(&text) {
+        for (text, pasted) in texts.try_iter() {
+            let troubles = worker.insert(&text);
+            let _ = pasted.send(!troubles.iter().any(Trouble::may_be_missing));
+            for trouble in troubles {
                 log::eprint(format_args!("{trouble}"));
             }
         }
@@ -572,11 +588,12 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{Answer, Desktop, PasteError, PasteKey, Selections, Trouble, Worker, run};
+    use super::{Answer, Desktop, PasteError, PasteKey, Pasting, Selections, Trouble, Worker, run};
     use crate::platform::contents::{Lost, Previous, Snapshot};
     use crate::platform::data_control::{ClipboardError, Selection};
     use crate::platform::keyboard::KeyboardError;
     use crate::platform::remote_desktop::{self, PortalError, Started};
+    use crate::session::Inserted;
     use crate::test_support::TempDir;
     use crate::xdg;
 
@@ -640,7 +657,7 @@ mod tests {
         portal_waits: bool,
         pending_answer: Option<(Sender<Answered>, Answered)>,
         /// Under `run`: the final text each wait between dictations brings, until none is left.
-        dictations: Option<(Sender<String>, Vec<&'static str>)>,
+        dictations: Option<(Sender<Pasting>, Vec<Pasting>)>,
     }
 
     impl Script {
@@ -718,19 +735,30 @@ mod tests {
         assert!(troubles.is_empty(), "{troubles:?}");
     }
 
-    /// Runs the insertion's loop over these dictations, with `early` queued before it starts.
+    /// Runs the insertion's loop over these dictations, with `early` queued before it starts;
+    /// whether each text, the early ones first, was pasted.
     fn run_dictations(
         script: &Shared,
         token_file: Option<PathBuf>,
         early: &[&str],
         dictations: Vec<&'static str>,
-    ) {
+    ) -> Vec<bool> {
         let (texts, received) = mpsc::channel();
+        let mut inserted = Vec::new();
+        let mut pasting = |text: &str| {
+            let (pasted, receipt) = Inserted::channel();
+            inserted.push(receipt);
+            (text.to_owned(), pasted)
+        };
         for text in early {
-            texts.send((*text).to_owned()).unwrap();
+            texts.send(pasting(text)).unwrap();
         }
+        let dictations = dictations.into_iter().map(&mut pasting).collect();
         script.borrow_mut().dictations = Some((texts, dictations));
         run(worker(script, token_file), &received);
+        drop(received);
+        script.borrow_mut().dictations = None;
+        inserted.into_iter().map(Inserted::pasted).collect()
     }
 
     struct FakeDesktop(Shared);
@@ -825,7 +853,7 @@ mod tests {
                     if dictations.is_empty() {
                         return Err(io::Error::other("no dictation left").into());
                     }
-                    texts.send(dictations.remove(0).to_owned()).unwrap();
+                    texts.send(dictations.remove(0)).unwrap();
                 }
                 return script
                     .step("wait between dictations".to_owned())
@@ -1087,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_may_not_be_at_the_cursor_is_said_to_reach_only_a_toggle_that_prints_it() {
+    fn a_text_that_may_not_be_at_the_cursor_names_the_printing_run_and_the_kept_recording() {
         let failed = || PasteError::from(KeyboardError::Paused);
 
         for trouble in [Trouble::NotPasted(failed()), Trouble::AfterTheKey(failed())] {
@@ -1096,7 +1124,22 @@ mod tests {
                 message.contains("only the output of a toggle or retry run without --no-print"),
                 "{message}"
             );
+            assert!(
+                message.contains("a retry from the notification keeps its recording"),
+                "{message}"
+            );
         }
+    }
+
+    #[test]
+    fn only_a_trouble_that_may_keep_the_text_from_the_cursor_counts_as_not_pasted() {
+        let failed = || PasteError::from(KeyboardError::Paused);
+
+        assert!(Trouble::NotPasted(failed()).may_be_missing());
+        assert!(Trouble::AfterTheKey(failed()).may_be_missing());
+        assert!(
+            !Trouble::NotRestored(Selection::Clipboard, ClipboardError::Finished).may_be_missing()
+        );
     }
 
     #[test]
@@ -1369,6 +1412,25 @@ mod tests {
     }
 
     #[test]
+    fn each_dictation_says_whether_its_text_was_pasted() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        failing(&script, "press Shift+Insert", Failure::Paused);
+
+        assert_eq!(
+            run_dictations(&script, None, &[], vec!["lost", "pasted"]),
+            [false, true]
+        );
+    }
+
+    #[test]
+    fn a_text_whose_paste_key_was_sent_before_a_failure_counts_as_not_pasted() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        failing(&script, "wait", Failure::Clipboard);
+
+        assert_eq!(run_dictations(&script, None, &[], vec!["pasted"]), [false]);
+    }
+
+    #[test]
     fn a_session_lost_between_dictations_is_opened_again_for_the_next_one() {
         let script = script([Previous::Empty, Previous::Empty]);
         failing(&script, "wait between dictations", Failure::SessionEnded);
@@ -1394,8 +1456,9 @@ mod tests {
     fn a_final_text_that_ends_before_the_insertion_is_ready_is_not_inserted() {
         let script = script([Previous::Empty, Previous::Empty]);
 
-        run_dictations(&script, None, &["early"], vec!["pasted"]);
+        let pasted = run_dictations(&script, None, &["early"], vec!["pasted"]);
 
+        assert_eq!(pasted, [false, true]);
         let happened = happened(&script);
         assert!(
             !happened.contains(&"offer the clipboard: early".to_owned()),
@@ -1412,8 +1475,9 @@ mod tests {
         let script = script([Previous::Empty, Previous::Empty]);
         failing(&script, "open a session without a token", Failure::NoPortal);
 
-        run_dictations(&script, None, &[], vec!["lost"]);
+        let pasted = run_dictations(&script, None, &[], vec!["lost"]);
 
+        assert_eq!(pasted, [false]);
         assert_eq!(happened(&script), OPENED);
     }
 

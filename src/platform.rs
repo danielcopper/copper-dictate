@@ -16,7 +16,7 @@ use rustix::event::{PollFd, Timespec, poll};
 
 use crate::config::InsertionConfig;
 use crate::log;
-use crate::session::Insertion;
+use crate::session::{Inserted, Insertion};
 use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
@@ -24,13 +24,17 @@ pub(crate) use kde_setup::{SystemPrograms, install_desktop};
 pub(crate) use notifications::start as notifications;
 
 pub(crate) const PRINTING_OUTPUT: &str = "the output of a toggle or retry run without --no-print";
+pub(crate) const RETRY_KEEPS: &str = "a retry from the notification keeps its recording";
 
 /// Where the desktop offers no way to insert: the final text reaches only the output of a
-/// `toggle` or `retry` run without `--no-print`.
+/// `toggle` or `retry` run without `--no-print`, and a retry from the notification keeps its
+/// recording.
 pub(crate) struct NoInsertion;
 
 impl Insertion for NoInsertion {
-    fn insert(&self, _text: String) {}
+    fn insert(&self, _text: String) -> Inserted {
+        Inserted::never()
+    }
 }
 
 /// The insertion this desktop allows; where there is none, it says why once and inserts nowhere.
@@ -52,7 +56,7 @@ pub(crate) fn insertion(env: Env<'_>, config: &InsertionConfig) -> Box<dyn Inser
 
 fn cannot_insert(reason: impl Display) {
     log::eprint(format_args!(
-        "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_OUTPUT}"
+        "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_OUTPUT}, and {RETRY_KEEPS}"
     ));
 }
 

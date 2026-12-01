@@ -176,7 +176,8 @@ mod tests {
     use crate::daemon::{self, client};
     use crate::platform;
     use crate::session::{
-        Failure, FinalText, NoText, Outcome, Replacement, SPEECH_MARGIN, ServerFailure, Session,
+        Failure, FinalText, NoText, Outcome, Replacement, RetryBy, SPEECH_MARGIN, ServerFailure,
+        Session,
     };
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
@@ -239,7 +240,9 @@ mod tests {
     fn final_server_failed(failure: &Notice) -> Option<&ServerFailure> {
         match failure {
             Notice::Failed(Failure::FinalServer { failure, .. }) => Some(failure),
-            Notice::Refused(_) | Notice::Failed(_) | Notice::Retrying => None,
+            Notice::Refused(_) | Notice::Failed(_) | Notice::Retrying | Notice::Unreadable(_) => {
+                None
+            }
         }
     }
 
@@ -324,7 +327,7 @@ mod tests {
 
         let (after, _after_events) = daemon_session(&fake.url, &state);
         assert_eq!(
-            after.session.retry(),
+            after.session.retry(RetryBy::Command),
             Outcome::Done(Ok(FinalText {
                 text: "after the restart".to_owned(),
                 glitches: 0,

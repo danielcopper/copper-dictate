@@ -1,9 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
-use std::mem;
 use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use futures_core::Stream;
@@ -18,7 +17,8 @@ use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 const APP_NAME: &str = "copper-dictate";
-const RETRY: &str = "retry";
+/// Other applications' notifications may send their actions to this daemon too.
+const RETRY: &str = "copper-dictate-retry";
 /// Notification servers show an answer of any length; the final server's is cut to this.
 const ANSWER_LIMIT: usize = 200;
 
@@ -65,6 +65,10 @@ impl Notifier for Notifications {
     fn retrying(&self) {
         self.send(Command::CloseRetry);
     }
+
+    fn unreadable(&self, reason: &str) {
+        self.send(Command::Show(unreadable(reason)));
+    }
 }
 
 impl Notifications {
@@ -89,6 +93,8 @@ impl Notifier for NoNotifications {
     fn failed(&self, _failure: &Failure) {}
 
     fn retrying(&self) {}
+
+    fn unreadable(&self, _reason: &str) {}
 }
 
 /// The notifications, and the retries their action asks for; without a session bus the
@@ -202,6 +208,14 @@ fn failed(server: &str, failure: &Failure) -> Message {
     )
 }
 
+fn unreadable(reason: &str) -> Message {
+    message(
+        "Retry failed",
+        &format!("Nothing was sent: {reason}."),
+        false,
+    )
+}
+
 fn cut(answer: &str) -> String {
     match answer.char_indices().nth(ANSWER_LIMIT) {
         Some((end, _)) => format!("{}…", &answer[..end]),
@@ -222,20 +236,44 @@ fn message(summary: &str, body: &str, retry: bool) -> Message {
     }
 }
 
-/// The id of the notification that offers the retry, while it stands.
+/// The notifications this daemon showed, and the one among them that offers the retry while
+/// it stands.
 #[derive(Clone, Default)]
-struct Shown(Arc<Mutex<Option<u32>>>);
+struct Shown(Arc<Mutex<Ids>>);
+
+#[derive(Default)]
+struct Ids {
+    offering_retry: Option<u32>,
+    all: HashSet<u32>,
+}
 
 impl Shown {
-    fn replace(&self, id: Option<u32>) -> Option<u32> {
-        mem::replace(
-            &mut self.0.lock().unwrap_or_else(PoisonError::into_inner),
-            id,
-        )
+    fn ids(&self) -> MutexGuard<'_, Ids> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn add(&self, id: u32, offers_retry: bool) {
+        let mut ids = self.ids();
+        ids.all.insert(id);
+        if offers_retry {
+            ids.offering_retry = Some(id);
+        }
+    }
+
+    fn take_retry(&self) -> Option<u32> {
+        self.ids().offering_retry.take()
+    }
+
+    #[cfg(test)]
     fn offers_retry(&self, id: u32) -> bool {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) == Some(id)
+        self.ids().offering_retry == Some(id)
+    }
+
+    /// Whether a retry action on `id` asks for a retry: on the notification that offers it,
+    /// or on one this daemon did not show, such as one from before its restart.
+    fn retries(&self, id: u32) -> bool {
+        let ids = self.ids();
+        ids.offering_retry == Some(id) || !ids.all.contains(&id)
     }
 }
 
@@ -243,10 +281,7 @@ fn run(mut desktop: impl Desktop, commands: &Receiver<Command>, shown: &Shown) {
     for command in commands {
         match command {
             Command::Show(message) => match desktop.show(&message) {
-                Ok(id) if message.retry => {
-                    shown.replace(Some(id));
-                }
-                Ok(_) => {}
+                Ok(id) => shown.add(id, message.retry),
                 Err(error) => log::eprint(format_args!(
                     "cannot show the desktop notification \"{}\": {error}",
                     message.summary
@@ -258,7 +293,7 @@ fn run(mut desktop: impl Desktop, commands: &Receiver<Command>, shown: &Shown) {
 }
 
 fn close_retry(desktop: &mut impl Desktop, shown: &Shown) {
-    if let Some(id) = shown.replace(None)
+    if let Some(id) = shown.take_retry()
         && let Err(error) = desktop.close(id)
     {
         log::eprint(format_args!(
@@ -268,7 +303,7 @@ fn close_retry(desktop: &mut impl Desktop, shown: &Shown) {
 }
 
 fn on_action(shown: &Shown, id: u32, action: &str, retries: &Sender<()>) {
-    if action == RETRY && shown.offers_retry(id) {
+    if action == RETRY && shown.retries(id) {
         let _ = retries.send(());
     }
 }
@@ -349,7 +384,9 @@ mod tests {
 
     use ureq::http::Uri;
 
-    use super::{Desktop, Message, Notifications, Shown, on_action, run, server_name, start_with};
+    use super::{
+        Desktop, Message, Notifications, RETRY, Shown, on_action, run, server_name, start_with,
+    };
     use crate::config::NotificationConfig;
     use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
     use crate::test_support::wait_until;
@@ -552,6 +589,24 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_recording_a_retry_cannot_read_is_notified_with_the_reason_and_without_the_retry() {
+        let shows = Shows::new();
+
+        shows
+            .notifications
+            .unreadable("the kept recording /state/failed-recording.wav is not a recording copper-dictate wrote");
+
+        let message = shows.messages(1).pop().unwrap();
+        assert_eq!(message.summary, "Retry failed");
+        assert_eq!(
+            message.body,
+            "Nothing was sent: the kept recording /state/failed-recording.wav is not a recording \
+             copper-dictate wrote."
+        );
+        assert!(!message.retry);
+    }
+
+    #[test]
     fn a_long_answer_is_cut_short() {
         let message = Shows::new().failed(ServerFailure::Status {
             status: 500,
@@ -616,7 +671,14 @@ mod tests {
         shows.server_failed();
         wait_until(|| shows.shown.offers_retry(101));
 
-        assert_eq!(retries_after(&shows.shown, 101, "retry").try_recv(), Ok(()));
+        assert_eq!(retries_after(&shows.shown, 101, RETRY).try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn the_retry_action_of_a_notification_from_before_a_restart_asks_for_a_retry() {
+        let shows = Shows::new();
+
+        assert_eq!(retries_after(&shows.shown, 7, RETRY).try_recv(), Ok(()));
     }
 
     #[test]
@@ -625,7 +687,10 @@ mod tests {
         shows.server_failed();
         wait_until(|| shows.shown.offers_retry(101));
 
-        assert!(retries_after(&shows.shown, 7, "retry").try_recv().is_err());
+        assert!(
+            retries_after(&shows.shown, 7, "retry").try_recv().is_err(),
+            "another application's action"
+        );
         assert!(
             retries_after(&shows.shown, 101, "default")
                 .try_recv()
@@ -635,9 +700,7 @@ mod tests {
         shows.notifications.failed(&Failure::NoAudio);
         shows.settled();
         assert!(
-            retries_after(&shows.shown, 102, "retry")
-                .try_recv()
-                .is_err(),
+            retries_after(&shows.shown, 102, RETRY).try_recv().is_err(),
             "a notification without the action"
         );
     }
@@ -652,9 +715,7 @@ mod tests {
         let calls = shows.calls(2);
         assert_eq!(calls[1], Call::Close(101));
         assert!(
-            retries_after(&shows.shown, 101, "retry")
-                .try_recv()
-                .is_err(),
+            retries_after(&shows.shown, 101, RETRY).try_recv().is_err(),
             "its action asks for nothing any more"
         );
     }

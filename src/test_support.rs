@@ -12,9 +12,9 @@ use std::{fs, process};
 
 use crate::config::{ApiKey, FinalServerConfig};
 use crate::session::{
-    AudioSource, BoxError, Capture, Failure, FinalServer, Insertion, KeptRecording, NotTranscribed,
-    Notifier, Outcome, Parts, Recording, Refusal, Replacement, ServerFailure, Session,
-    SpeechDetector, Stopped,
+    AudioSource, BoxError, Capture, Failure, FinalServer, Inserted, Insertion, KeptRecording,
+    NotTranscribed, Notifier, Outcome, Parts, Recording, Refusal, Replacement, ServerFailure,
+    Session, SpeechDetector, Stopped,
 };
 
 pub(crate) struct TempDir(PathBuf);
@@ -342,14 +342,28 @@ impl FinalServer for FakeFinalServer {
     }
 }
 
+/// Takes every final text; pastes each unless made with [`FakeInsertion::failing`].
 #[derive(Clone, Default)]
 pub(crate) struct FakeInsertion {
     pub(crate) inserted: Arc<Mutex<Vec<String>>>,
+    fails: bool,
+}
+
+impl FakeInsertion {
+    pub(crate) fn failing() -> Self {
+        Self {
+            fails: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Insertion for FakeInsertion {
-    fn insert(&self, text: String) {
+    fn insert(&self, text: String) -> Inserted {
         self.inserted.lock().unwrap().push(text);
+        let (pasted, inserted) = Inserted::channel();
+        pasted.send(!self.fails).unwrap();
+        inserted
     }
 }
 
@@ -390,6 +404,7 @@ pub(crate) enum Notice {
     Refused(Refusal),
     Failed(Failure),
     Retrying,
+    Unreadable(String),
 }
 
 #[derive(Clone, Default)]
@@ -414,6 +429,13 @@ impl Notifier for FakeNotifier {
 
     fn retrying(&self) {
         self.notices.lock().unwrap().push(Notice::Retrying);
+    }
+
+    fn unreadable(&self, reason: &str) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(Notice::Unreadable(reason.to_owned()));
     }
 }
 
@@ -486,7 +508,13 @@ impl Watched {
     pub(crate) fn build(
         build: impl FnOnce(Box<dyn Insertion>, Box<dyn Notifier>) -> Arc<Session>,
     ) -> Self {
-        let insertion = FakeInsertion::default();
+        Self::inserting_with(FakeInsertion::default(), build)
+    }
+
+    fn inserting_with(
+        insertion: FakeInsertion,
+        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Notifier>) -> Arc<Session>,
+    ) -> Self {
         let notifier = FakeNotifier::default();
         let session = build(Box::new(insertion.clone()), Box::new(notifier.clone()));
         Self {
@@ -501,7 +529,16 @@ impl Watched {
         replacements: Vec<Replacement>,
         max_recording: Duration,
     ) -> Self {
-        Self::build(|insertion, notifier| {
+        Self::of_inserting(FakeInsertion::default(), parts, replacements, max_recording)
+    }
+
+    fn of_inserting(
+        insertion: FakeInsertion,
+        parts: Parts,
+        replacements: Vec<Replacement>,
+        max_recording: Duration,
+    ) -> Self {
+        Self::inserting_with(insertion, |insertion, notifier| {
             Session::new(
                 Parts {
                     insertion,
@@ -519,7 +556,17 @@ impl Watched {
         final_server: Box<dyn FinalServer>,
         kept: &FakeKeptRecording,
     ) -> Self {
-        Self::of(
+        Self::keeping_inserting(FakeInsertion::default(), audio, final_server, kept)
+    }
+
+    pub(crate) fn keeping_inserting(
+        insertion: FakeInsertion,
+        audio: Box<dyn AudioSource>,
+        final_server: Box<dyn FinalServer>,
+        kept: &FakeKeptRecording,
+    ) -> Self {
+        Self::of_inserting(
+            insertion,
             Parts {
                 kept: Box::new(kept.clone()),
                 ..parts(audio, final_server)
