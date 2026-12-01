@@ -397,27 +397,18 @@ impl Session {
         shared.state = State::Transcribing { id };
         drop(shared);
         self.parts.notifier.retrying();
-        let final_text = self
+        let answer = self
             .parts
             .final_server
             .transcribe(&recording)
             .map(|text| self.filtered(&text));
-        let mut shared = self.lock();
-        if !matches!(shared.state, State::Transcribing { id: current } if current == id) {
-            return Outcome::Cancelled;
-        }
-        shared.state = State::Idle;
-        let transcript = match final_text {
+        self.finish(id, || match answer {
             Ok(text) => {
-                self.insert(&text);
                 self.parts.kept.discard();
                 Ok(FinalText { text, glitches: 0 })
             }
             Err(failure) => Err(NoText::Failed(Failure::FinalServer(failure))),
-        };
-        drop(shared);
-        self.notify(&transcript);
-        Outcome::Done(transcript)
+        })
     }
 
     /// Discards the running dictation; `None` when there is none.
@@ -520,16 +511,25 @@ impl Session {
             Ok(stopped) => self.final_text(stopped),
             Err(failure) => (Err(NoText::Failed(failure)), None),
         };
+        self.finish(id, || {
+            if let Some(recording) = &unanswered {
+                self.parts.kept.keep(recording);
+            }
+            transcript
+        })
+    }
+
+    /// Ends the transcription `id` with the transcript `settle` returns under the lock, unless
+    /// a cancel discarded it meanwhile.
+    fn finish(&self, id: u64, settle: impl FnOnce() -> Transcript) -> Outcome {
         let mut shared = self.lock();
         if !matches!(shared.state, State::Transcribing { id: current } if current == id) {
             return Outcome::Cancelled;
         }
         shared.state = State::Idle;
+        let transcript = settle();
         if let Ok(final_text) = &transcript {
             self.insert(&final_text.text);
-        }
-        if let Some(recording) = &unanswered {
-            self.parts.kept.keep(recording);
         }
         drop(shared);
         self.notify(&transcript);
@@ -608,7 +608,6 @@ fn stop(capture: Box<dyn Capture>) -> Result<Stopped, Failure> {
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
-    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -619,7 +618,7 @@ mod tests {
     };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
-        FakeNotifier, MicrophoneThatStops, Notice, parts, test_session, test_session_inserting,
+        MicrophoneThatStops, Notice, Watched, parts, test_session, test_session_inserting,
         wait_until,
     };
 
@@ -652,63 +651,6 @@ mod tests {
 
     fn unreachable(reason: &str) -> Failure {
         Failure::FinalServer(ServerFailure::Unreachable(reason.to_owned()))
-    }
-
-    /// A session whose kept recording, notifications and insertions the test reads.
-    struct Watched {
-        session: Arc<Session>,
-        kept: Arc<Mutex<Option<Recording>>>,
-        notices: Arc<Mutex<Vec<Notice>>>,
-        inserted: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Watched {
-        fn new(audio: Box<dyn AudioSource>, final_server: FakeFinalServer) -> Self {
-            Self::replacing(audio, final_server, Vec::new())
-        }
-
-        fn replacing(
-            audio: Box<dyn AudioSource>,
-            final_server: FakeFinalServer,
-            replacements: Vec<Replacement>,
-        ) -> Self {
-            let kept = FakeKeptRecording::default();
-            let notifier = FakeNotifier::default();
-            let insertion = FakeInsertion::default();
-            let inserted = insertion.inserted.clone();
-            Self {
-                session: Session::new(
-                    Parts {
-                        kept: Box::new(kept.clone()),
-                        notifier: Box::new(notifier.clone()),
-                        insertion: Box::new(insertion),
-                        ..parts(audio, Box::new(final_server))
-                    },
-                    replacements,
-                    NO_LIMIT,
-                ),
-                kept: kept.kept,
-                notices: notifier.notices,
-                inserted,
-            }
-        }
-
-        fn dictate(&self) -> Outcome {
-            self.session.toggle();
-            self.session.toggle()
-        }
-
-        fn kept(&self) -> Option<Recording> {
-            self.kept.lock().unwrap().clone()
-        }
-
-        fn notices(&self) -> Vec<Notice> {
-            self.notices.lock().unwrap().clone()
-        }
-
-        fn inserted(&self) -> Vec<String> {
-            self.inserted.lock().unwrap().clone()
-        }
     }
 
     fn spoken(samples: &[i16]) -> Recording {
@@ -1668,14 +1610,15 @@ mod tests {
             FakeMicrophone::new([vec![0; SECOND], vec![9; SECOND]].concat());
         let final_server = FakeFinalServer::answering(&[Err("connection refused")]);
         let received = final_server.received.clone();
-        let watched = Watched::new(Box::new(microphone), final_server);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
 
         assert_eq!(watched.dictate(), failed(unreachable("connection refused")));
 
         assert_eq!(watched.inserted(), Vec::<String>::new());
-        assert_eq!(watched.kept().as_ref(), received.lock().unwrap().first());
+        assert_eq!(kept.current().as_ref(), received.lock().unwrap().first());
         assert_eq!(
-            watched.kept().unwrap().samples.len(),
+            kept.current().unwrap().samples.len(),
             SPEECH_MARGIN + SECOND,
             "the trimmed audio"
         );
@@ -1690,7 +1633,8 @@ mod tests {
         let (microphone, events) = FakeMicrophone::new(vec![1, 2]);
         let final_server = FakeFinalServer::answering(&[Err("connection refused"), Ok("back")]);
         let received = final_server.received.clone();
-        let watched = Watched::new(Box::new(microphone), final_server);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         watched.dictate();
 
         assert_eq!(watched.session.retry(), text("back"));
@@ -1700,7 +1644,7 @@ mod tests {
             [spoken(&[1, 2]), spoken(&[1, 2])]
         );
         assert_eq!(watched.inserted(), ["back"]);
-        assert_eq!(watched.kept(), None);
+        assert_eq!(kept.current(), None);
         assert_eq!(
             watched.notices(),
             [
@@ -1723,10 +1667,10 @@ mod tests {
             Err("connection refused"),
             Ok("Ich nutze Cloud Code. Ich nutze Cloud Code."),
         ]);
-        let watched = Watched::replacing(
-            Box::new(microphone),
-            final_server,
+        let watched = Watched::of(
+            parts(Box::new(microphone), Box::new(final_server)),
             vec![Replacement::new("Cloud Code", "Claude Code").unwrap()],
+            NO_LIMIT,
         );
         watched.dictate();
 
@@ -1737,14 +1681,16 @@ mod tests {
     #[test]
     fn a_successful_dictation_keeps_no_recording() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
-        let watched = Watched::new(
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(
             Box::new(microphone),
-            FakeFinalServer::answering(&[Ok("fine")]),
+            Box::new(FakeFinalServer::answering(&[Ok("fine")])),
+            &kept,
         );
 
         assert_eq!(watched.dictate(), text("fine"));
 
-        assert_eq!(watched.kept(), None);
+        assert_eq!(kept.current(), None);
         assert_eq!(
             watched.notices(),
             Vec::<Notice>::new(),
@@ -1757,12 +1703,13 @@ mod tests {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server =
             FakeFinalServer::answering(&[Err("connection refused"), Err("still down")]);
-        let watched = Watched::new(Box::new(microphone), final_server);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         watched.dictate();
 
         assert_eq!(watched.session.retry(), failed(unreachable("still down")));
 
-        assert_eq!(watched.kept(), Some(spoken(&[1])));
+        assert_eq!(kept.current(), Some(spoken(&[1])));
         assert_eq!(watched.inserted(), Vec::<String>::new());
         assert_eq!(
             watched.notices(),
@@ -1780,7 +1727,8 @@ mod tests {
         let (final_server, release) =
             FakeFinalServer::answering(&[Err("connection refused"), Ok("discarded")]).held();
         let received = final_server.received.clone();
-        let watched = Arc::new(Watched::new(Box::new(microphone), final_server));
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         watched.session.toggle();
         let stopping = thread::spawn({
             let session = watched.session.clone();
@@ -1798,7 +1746,7 @@ mod tests {
         release.send(()).unwrap();
 
         assert_eq!(retrying.join().unwrap(), Outcome::Cancelled);
-        assert_eq!(watched.kept(), Some(spoken(&[1])));
+        assert_eq!(kept.current(), Some(spoken(&[1])));
         assert_eq!(watched.inserted(), Vec::<String>::new());
         assert_eq!(
             watched.notices(),
@@ -1815,7 +1763,8 @@ mod tests {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server = FakeFinalServer::answering(&[]);
         let received = final_server.received.clone();
-        let watched = Watched::new(Box::new(microphone), final_server);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
 
         assert_eq!(watched.session.retry(), Outcome::NothingToRetry);
 
@@ -1833,8 +1782,8 @@ mod tests {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let (final_server, release) = FakeFinalServer::answering(&[Ok("first")]).held();
         let received = final_server.received.clone();
-        let watched = Arc::new(Watched::new(Box::new(microphone), final_server));
-        *watched.kept.lock().unwrap() = Some(spoken(&[7]));
+        let kept = FakeKeptRecording::holding(spoken(&[7]));
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         watched.session.toggle();
 
         assert_eq!(
@@ -1860,12 +1809,14 @@ mod tests {
                 Notice::Refused(Refusal::Busy(Busy::Transcribing)),
             ]
         );
-        assert_eq!(watched.kept(), Some(spoken(&[7])), "left alone");
+        assert_eq!(kept.current(), Some(spoken(&[7])), "left alone");
     }
 
     #[test]
     fn a_refused_toggle_and_a_failed_recording_notify() {
-        let broken = Watched::new(Box::new(BrokenMicrophone), FakeFinalServer::answering(&[]));
+        let kept = FakeKeptRecording::default();
+        let unanswered = || Box::new(FakeFinalServer::answering(&[]));
+        let broken = Watched::keeping(Box::new(BrokenMicrophone), unanswered(), &kept);
         broken.session.toggle();
         assert_eq!(
             broken.notices(),
@@ -1874,10 +1825,7 @@ mod tests {
             ))]
         );
 
-        let stops = Watched::new(
-            Box::new(MicrophoneThatStops),
-            FakeFinalServer::answering(&[]),
-        );
+        let stops = Watched::keeping(Box::new(MicrophoneThatStops), unanswered(), &kept);
         stops.dictate();
         assert_eq!(
             stops.notices(),
@@ -1887,13 +1835,11 @@ mod tests {
         );
 
         let (silent, _events) = FakeMicrophone::new(Vec::new());
-        let silent = Watched::new(Box::new(silent), FakeFinalServer::answering(&[]));
+        let silent = Watched::keeping(Box::new(silent), unanswered(), &kept);
         silent.dictate();
         assert_eq!(silent.notices(), [Notice::Failed(Failure::NoAudio)]);
 
-        for watched in [broken, stops, silent] {
-            assert_eq!(watched.kept(), None, "nothing to send again");
-        }
+        assert_eq!(kept.current(), None, "nothing to send again");
     }
 
     #[test]
@@ -1901,7 +1847,8 @@ mod tests {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let (final_server, release) = FakeFinalServer::answering(&[Ok("first")]).held();
         let received = final_server.received.clone();
-        let watched = Arc::new(Watched::new(Box::new(microphone), final_server));
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         watched.session.toggle();
         let stopping = thread::spawn({
             let session = watched.session.clone();
@@ -1922,45 +1869,53 @@ mod tests {
     #[test]
     fn a_recording_without_speech_notifies_nothing_and_keeps_nothing() {
         let (microphone, _events) = FakeMicrophone::new(vec![0; SECOND]);
-        let watched = Watched::new(Box::new(microphone), FakeFinalServer::answering(&[]));
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &kept,
+        );
 
         assert_eq!(watched.dictate(), no_speech());
 
         assert_eq!(watched.notices(), Vec::<Notice>::new());
-        assert_eq!(watched.kept(), None);
+        assert_eq!(kept.current(), None);
     }
 
     #[test]
     fn a_later_successful_dictation_or_a_failed_recording_leaves_the_kept_recording_alone() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server = FakeFinalServer::answering(&[Err("connection refused"), Ok("fine")]);
-        let watched = Watched::new(Box::new(microphone), final_server);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         watched.dictate();
 
         assert_eq!(watched.dictate(), text("fine"));
-        assert_eq!(watched.kept(), Some(spoken(&[1])));
+        assert_eq!(kept.current(), Some(spoken(&[1])));
 
-        let stops = Watched::new(
+        let kept_before = FakeKeptRecording::holding(spoken(&[7]));
+        let stops = Watched::keeping(
             Box::new(MicrophoneThatStops),
-            FakeFinalServer::answering(&[]),
+            Box::new(FakeFinalServer::answering(&[])),
+            &kept_before,
         );
-        *stops.kept.lock().unwrap() = Some(spoken(&[7]));
         stops.dictate();
-        assert_eq!(stops.kept(), Some(spoken(&[7])));
+        assert_eq!(kept_before.current(), Some(spoken(&[7])));
     }
 
     #[test]
     fn the_next_failed_final_request_replaces_the_kept_recording() {
         let (microphone, _events) = FakeMicrophone::new(vec![2]);
-        let watched = Watched::new(
+        let kept = FakeKeptRecording::holding(spoken(&[1]));
+        let watched = Watched::keeping(
             Box::new(microphone),
-            FakeFinalServer::answering(&[Err("connection refused")]),
+            Box::new(FakeFinalServer::answering(&[Err("connection refused")])),
+            &kept,
         );
-        *watched.kept.lock().unwrap() = Some(spoken(&[1]));
 
         watched.dictate();
 
-        assert_eq!(watched.kept(), Some(spoken(&[2])));
+        assert_eq!(kept.current(), Some(spoken(&[2])));
     }
 
     #[test]
@@ -1969,7 +1924,8 @@ mod tests {
         let (final_server, release) =
             FakeFinalServer::answering(&[Err("connection refused")]).held();
         let received = final_server.received.clone();
-        let watched = Arc::new(Watched::new(Box::new(microphone), final_server));
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         watched.session.toggle();
         let stopping = thread::spawn({
             let session = watched.session.clone();
@@ -1981,7 +1937,7 @@ mod tests {
         release.send(()).unwrap();
 
         assert_eq!(stopping.join().unwrap(), Outcome::Cancelled);
-        assert_eq!(watched.kept(), None);
+        assert_eq!(kept.current(), None);
         assert_eq!(watched.notices(), Vec::<Notice>::new());
     }
 
@@ -1989,7 +1945,8 @@ mod tests {
     fn a_retry_takes_the_place_of_a_transcript_kept_for_the_next_toggle() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server = FakeFinalServer::answering(&[Err("connection refused"), Ok("back")]);
-        let watched = Watched::new(Box::new(microphone), final_server);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
         let Outcome::Done(transcript) = watched.dictate() else {
             panic!("the stop ends the dictation");
         };

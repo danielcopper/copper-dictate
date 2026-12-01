@@ -117,14 +117,14 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     let socket = protocol::socket_path(env)?;
     let listener = daemon::bind(&socket)?;
     let insertion = platform::insertion(env, &config.insertion);
-    let (notifications, retries) =
+    let (notifier, retries) =
         platform::notifications(&config.notifications, &config.final_server.endpoint);
     let session = session(
         config,
         Box::new(Microphone),
         insertion,
         Box::new(KeptFile::new(kept::path(env))),
-        Box::new(notifications),
+        notifier,
     );
     thread::spawn({
         let session = Arc::clone(&session);
@@ -167,6 +167,7 @@ mod tests {
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::mpsc::Receiver;
 
     use super::{Cli, session};
     use crate::audio::kept::KeptFile;
@@ -179,8 +180,8 @@ mod tests {
     };
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
-        FakeNotifier, Notice, TempDir, decode, final_server_config, quiet_noise, source_files,
-        speech_clip, wait_until,
+        FakeNotifier, Notice, TempDir, Watched, decode, final_server_config, quiet_noise,
+        source_files, speech_clip, wait_until,
     };
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
@@ -193,45 +194,18 @@ mod tests {
         )
     }
 
-    /// A daemon's session that keeps its recording under `state` and records the speech clip.
-    struct Daemon {
-        session: Arc<Session>,
-        _microphone: std::sync::mpsc::Receiver<&'static str>,
-        inserted: Arc<std::sync::Mutex<Vec<String>>>,
-        notices: Arc<std::sync::Mutex<Vec<Notice>>>,
-    }
-
-    impl Daemon {
-        fn start(url: &str, state: &TempDir) -> Self {
-            let insertion = FakeInsertion::default();
-            let notifier = FakeNotifier::default();
-            let (microphone, events) = FakeMicrophone::new(speech_clip());
-            Self {
-                _microphone: events,
-                inserted: insertion.inserted.clone(),
-                notices: notifier.notices.clone(),
-                session: session(
-                    config(url, Duration::from_secs(3600)),
-                    Box::new(microphone),
-                    Box::new(insertion),
-                    Box::new(KeptFile::new(Some(kept_file(state)))),
-                    Box::new(notifier),
-                ),
-            }
-        }
-
-        fn dictate(&self) -> Outcome {
-            self.session.toggle();
-            self.session.toggle()
-        }
-
-        fn inserted(&self) -> Vec<String> {
-            self.inserted.lock().unwrap().clone()
-        }
-
-        fn notices(&self) -> Vec<Notice> {
-            self.notices.lock().unwrap().clone()
-        }
+    fn daemon_session(url: &str, state: &TempDir) -> (Watched, Receiver<&'static str>) {
+        let (microphone, events) = FakeMicrophone::new(speech_clip());
+        let watched = Watched::build(|insertion, notifier| {
+            session(
+                config(url, Duration::from_secs(3600)),
+                Box::new(microphone),
+                insertion,
+                Box::new(KeptFile::new(Some(kept_file(state)))),
+                notifier,
+            )
+        });
+        (watched, events)
     }
 
     fn kept_file(state: &TempDir) -> PathBuf {
@@ -272,7 +246,7 @@ mod tests {
     #[test]
     fn with_the_final_server_unreachable_nothing_is_inserted_and_the_notification_has_the_reason() {
         let state = TempDir::new();
-        let daemon = Daemon::start(&unreachable_url(), &state);
+        let (daemon, _events) = daemon_session(&unreachable_url(), &state);
 
         assert!(matches!(
             daemon.dictate(),
@@ -295,7 +269,7 @@ mod tests {
     fn with_an_http_error_nothing_is_inserted_and_the_notification_has_the_status() {
         let fake = FakeHttpServer::start(vec![(503, "overloaded".to_owned())]);
         let state = TempDir::new();
-        let daemon = Daemon::start(&fake.url, &state);
+        let (daemon, _events) = daemon_session(&fake.url, &state);
 
         daemon.dictate();
 
@@ -318,7 +292,7 @@ mod tests {
     fn a_successful_dictation_leaves_no_audio_file_behind() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"fine"}"#.to_owned())]);
         let state = TempDir::new();
-        let daemon = Daemon::start(&fake.url, &state);
+        let (daemon, _events) = daemon_session(&fake.url, &state);
 
         daemon.dictate();
 
@@ -333,7 +307,7 @@ mod tests {
             (200, r#"{"text":"after the restart"}"#.to_owned()),
         ]);
         let state = TempDir::new();
-        let before = Daemon::start(&fake.url, &state);
+        let (before, _before_events) = daemon_session(&fake.url, &state);
         before.dictate();
         let sent = decode(
             &fake
@@ -347,7 +321,7 @@ mod tests {
         );
         drop(before);
 
-        let after = Daemon::start(&fake.url, &state);
+        let (after, _after_events) = daemon_session(&fake.url, &state);
         assert_eq!(
             after.session.retry(),
             Outcome::Done(Ok(FinalText {
@@ -391,7 +365,7 @@ mod tests {
             Box::new(microphone),
             Box::new(insertion),
             Box::new(KeptFile::new(Some(kept_file(&state)))),
-            Box::new(notifications),
+            notifications,
         );
         let socket = runtime.path().join("daemon.sock");
         let listener = daemon::bind(&socket).unwrap();

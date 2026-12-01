@@ -6,8 +6,8 @@ use serde::Deserialize;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
+use crate::audio::wav;
 use crate::config::FinalServerConfig;
-use crate::servers::wav;
 use crate::session::{FinalServer, Recording, ServerFailure};
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.

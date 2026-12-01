@@ -221,16 +221,16 @@ mise run gate    # most of CI's checks, run locally (the list: mise.toml)
 ```
 
 The client is one binary crate, its modules grouped by role. `src/session.rs` is the core, the platform-independent
-logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono) and the
-speech detection that finds where to cut the silence, and the file that keeps the recording of a dictation the final
-server failed, `src/servers/` the clients of the servers (today the final server's, with its WAV encoding),
-`src/platform/` the platform parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the
-remote-desktop portal and its emulated keyboard, and which clipboard contents are kept and when they come back; the
-desktop notifications of failures and their Retry action; and the setup `install-desktop` runs on KDE Plasma, which
-writes the shortcuts' desktop entry and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the
-socket protocol it shares with `toggle`, `cancel` and `retry` in `src/daemon/protocol.rs` and the client of those three
-commands in `src/daemon/client.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines
-(`log.rs`) sit at the top.
+logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono), the speech
+detection that finds where to cut the silence, the WAV encoding and the file that keeps the recording of a dictation the
+final server failed, `src/servers/` the clients of the servers (today the final server's), `src/platform/` the platform
+parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal and its
+emulated keyboard, and which clipboard contents are kept and when they come back; the desktop notifications of failures
+and their Retry action; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry
+and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with
+`toggle`, `cancel` and `retry` in `src/daemon/protocol.rs` and the client of those three commands in
+`src/daemon/client.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit
+at the top.
 
 ## License
 

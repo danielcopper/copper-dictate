@@ -16,6 +16,7 @@ use crate::platform::data_control::{Clipboard, ClipboardError, Incoming, SELECTI
 use crate::platform::keyboard::{Keyboard, KeyboardError};
 use crate::platform::remote_desktop::{self, PortalError, RemoteDesktop, Started};
 use crate::session::Insertion;
+use crate::xdg;
 
 #[derive(Debug, Error)]
 enum PasteError {
@@ -282,7 +283,7 @@ impl SavedToken {
         match new_token {
             Some(token) => {
                 if let Some(file) = &self.file
-                    && let Err(error) = remote_desktop::write_token(file, &token)
+                    && let Err(error) = xdg::write_private(file, token.as_bytes())
                 {
                     log::eprint(format_args!(
                         "cannot keep the remote control permission in {}: {error}; the next \
@@ -300,7 +301,7 @@ impl SavedToken {
     fn forget(&mut self) {
         self.token = None;
         if let Some(file) = &self.file
-            && let Err(error) = remote_desktop::forget_token(file)
+            && let Err(error) = xdg::remove_if_present(file)
         {
             log::eprint(format_args!(
                 "cannot delete the remote control permission in {}: {error}; the file left \
@@ -577,6 +578,7 @@ mod tests {
     use crate::platform::keyboard::KeyboardError;
     use crate::platform::remote_desktop::{self, PortalError, Started};
     use crate::test_support::TempDir;
+    use crate::xdg;
 
     #[derive(Debug, Clone, Copy)]
     enum Failure {
@@ -706,7 +708,7 @@ mod tests {
 
     fn saved_token(dir: &TempDir, token: &str) -> PathBuf {
         let token_file = dir.path().join("state/copper-dictate/remote-desktop-token");
-        remote_desktop::write_token(&token_file, token).unwrap();
+        xdg::write_private(&token_file, token.as_bytes()).unwrap();
         token_file
     }
 

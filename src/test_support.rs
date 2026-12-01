@@ -13,7 +13,8 @@ use std::{fs, process};
 use crate::config::{ApiKey, FinalServerConfig};
 use crate::session::{
     AudioSource, BoxError, Capture, Failure, FinalServer, Insertion, KeptRecording, Notifier,
-    Parts, Recording, Refusal, ServerFailure, Session, SpeechDetector, Stopped,
+    Outcome, Parts, Recording, Refusal, Replacement, ServerFailure, Session, SpeechDetector,
+    Stopped,
 };
 
 pub(crate) struct TempDir(PathBuf);
@@ -341,7 +342,7 @@ impl FinalServer for FakeFinalServer {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FakeInsertion {
     pub(crate) inserted: Arc<Mutex<Vec<String>>>,
 }
@@ -352,10 +353,21 @@ impl Insertion for FakeInsertion {
     }
 }
 
-/// Keeps the recording in memory.
 #[derive(Clone, Default)]
 pub(crate) struct FakeKeptRecording {
-    pub(crate) kept: Arc<Mutex<Option<Recording>>>,
+    kept: Arc<Mutex<Option<Recording>>>,
+}
+
+impl FakeKeptRecording {
+    pub(crate) fn holding(recording: Recording) -> Self {
+        Self {
+            kept: Arc::new(Mutex::new(Some(recording))),
+        }
+    }
+
+    pub(crate) fn current(&self) -> Option<Recording> {
+        self.kept.lock().unwrap().clone()
+    }
 }
 
 impl KeptRecording for FakeKeptRecording {
@@ -461,6 +473,73 @@ pub(crate) fn test_session_inserting(
         Vec::new(),
         max_recording,
     )
+}
+
+pub(crate) struct Watched {
+    pub(crate) session: Arc<Session>,
+    insertion: FakeInsertion,
+    notifier: FakeNotifier,
+}
+
+impl Watched {
+    pub(crate) fn build(
+        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Notifier>) -> Arc<Session>,
+    ) -> Self {
+        let insertion = FakeInsertion::default();
+        let notifier = FakeNotifier::default();
+        let session = build(Box::new(insertion.clone()), Box::new(notifier.clone()));
+        Self {
+            session,
+            insertion,
+            notifier,
+        }
+    }
+
+    pub(crate) fn of(
+        parts: Parts,
+        replacements: Vec<Replacement>,
+        max_recording: Duration,
+    ) -> Self {
+        Self::build(|insertion, notifier| {
+            Session::new(
+                Parts {
+                    insertion,
+                    notifier,
+                    ..parts
+                },
+                replacements,
+                max_recording,
+            )
+        })
+    }
+
+    pub(crate) fn keeping(
+        audio: Box<dyn AudioSource>,
+        final_server: Box<dyn FinalServer>,
+        kept: &FakeKeptRecording,
+    ) -> Self {
+        Self::of(
+            Parts {
+                kept: Box::new(kept.clone()),
+                ..parts(audio, final_server)
+            },
+            Vec::new(),
+            Duration::from_secs(3600),
+        )
+    }
+
+    pub(crate) fn dictate(&self) -> Outcome {
+        self.session.toggle();
+        self.session.toggle()
+    }
+
+    pub(crate) fn inserted(&self) -> Vec<String> {
+        self.insertion.inserted.lock().unwrap().clone()
+    }
+
+    pub(crate) fn notices(&self) -> Vec<Notice> {
+        self.notifier.notices.lock().unwrap().clone()
+    }
 }
 
 /// The parts of a [`test_session`], each a fake nobody looks at.

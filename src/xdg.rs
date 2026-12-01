@@ -1,7 +1,7 @@
 use std::ffi::OsString;
-use std::fs::DirBuilder;
-use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Looks up an environment variable; tests pass their own instead of the process's.
@@ -14,6 +14,27 @@ pub(crate) fn app_dir(base: &Path) -> PathBuf {
 /// Creates the directory and any missing parents so that only the user can open them.
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// Writes the file, and creates its directory, so that only the user can open them.
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        create_private_dir(dir)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(contents)
+}
+
+pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn config_home(env: Env<'_>) -> Option<PathBuf> {
@@ -44,7 +65,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use super::create_private_dir;
+    use super::{create_private_dir, remove_if_present, write_private};
     use crate::test_support::TempDir;
 
     #[test]
@@ -59,5 +80,31 @@ mod tests {
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&parent), 0o700);
+    }
+
+    #[test]
+    fn a_private_file_and_its_directory_open_only_to_the_user_and_a_rewrite_replaces_it() {
+        let base = TempDir::new();
+        let path = base.path().join("state/copper-dictate/file");
+
+        write_private(&path, b"a longer first content").unwrap();
+        write_private(&path, b"second").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn a_removed_file_is_gone_and_removing_a_missing_one_is_no_error() {
+        let base = TempDir::new();
+        let path = base.path().join("file");
+        std::fs::write(&path, "x").unwrap();
+
+        remove_if_present(&path).unwrap();
+
+        assert!(!path.exists());
+        remove_if_present(&path).unwrap();
     }
 }

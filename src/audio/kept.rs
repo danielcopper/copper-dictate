@@ -1,10 +1,9 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::audio::wav;
 use crate::log;
-use crate::servers::wav;
 use crate::session::{KeptRecording, Recording};
 use crate::xdg::{self, Env};
 
@@ -76,27 +75,17 @@ impl KeptRecording for KeptFile {
 
 fn write(path: &Path, recording: &Recording) -> io::Result<()> {
     let wav = wav::encode(&recording.samples).map_err(io::Error::other)?;
-    if let Some(dir) = path.parent() {
-        xdg::create_private_dir(dir)?;
-    }
     let partial = path.with_extension("wav.part");
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&partial)?
-        .write_all(&wav)?;
+    xdg::write_private(&partial, &wav)?;
     fs::rename(&partial, path)
 }
 
 fn remove(path: &Path) {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => log::eprint(format_args!(
+    if let Err(error) = xdg::remove_if_present(path) {
+        log::eprint(format_args!(
             "cannot delete the kept recording {}: {error}",
             path.display()
-        )),
-        _ => {}
+        ));
     }
 }
 

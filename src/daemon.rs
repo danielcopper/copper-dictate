@@ -213,10 +213,10 @@ mod tests {
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
     use crate::servers::final_server::HttpFinalServer;
-    use crate::session::{Outcome, Parts, Recording, Refusal, Session};
+    use crate::session::{Outcome, Recording, Refusal, Session};
     use crate::test_support::{
-        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeInsertion, FakeKeptRecording,
-        FakeMicrophone, TempDir, decode, final_server_config, parts, test_session, wait_until,
+        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeKeptRecording, FakeMicrophone,
+        TempDir, Watched, decode, final_server_config, test_session, wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
@@ -790,48 +790,13 @@ mod tests {
         assert!(received.lock().unwrap().is_empty());
     }
 
-    /// A session whose kept recording and insertions the test reads, recording from the
-    /// microphone the test holds.
-    struct Retrying {
-        session: Arc<Session>,
-        kept: FakeKeptRecording,
-        inserted: Arc<std::sync::Mutex<Vec<String>>>,
-        _microphone: std::sync::mpsc::Receiver<&'static str>,
-    }
-
-    fn retrying_session(final_server: FakeFinalServer) -> Retrying {
-        let (microphone, events) = FakeMicrophone::new(vec![1]);
-        let kept = FakeKeptRecording::default();
-        let insertion = FakeInsertion::default();
-        let inserted = insertion.inserted.clone();
-        let session = Session::new(
-            Parts {
-                kept: Box::new(kept.clone()),
-                insertion: Box::new(insertion),
-                ..parts(Box::new(microphone), Box::new(final_server))
-            },
-            Vec::new(),
-            NO_LIMIT,
-        );
-        Retrying {
-            session,
-            kept,
-            inserted,
-            _microphone: events,
-        }
-    }
-
     #[test]
     fn retry_prints_and_inserts_the_final_text_of_the_kept_recording() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server = FakeFinalServer::answering(&[Err("timed out"), Ok("back again")]);
-        let Retrying {
-            session,
-            kept,
-            inserted,
-            _microphone,
-            ..
-        } = retrying_session(final_server);
-        let daemon = Daemon::start(Arc::clone(&session));
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
+        let daemon = Daemon::start(Arc::clone(&watched.session));
         daemon.toggle();
         assert!(!daemon.toggle().0);
 
@@ -840,18 +805,19 @@ mod tests {
             (true, "back again\n".to_owned(), String::new())
         );
 
-        assert_eq!(*inserted.lock().unwrap(), ["back again"]);
-        assert_eq!(*kept.kept.lock().unwrap(), None);
+        assert_eq!(watched.inserted(), ["back again"]);
+        assert_eq!(kept.current(), None);
     }
 
     #[test]
     fn retry_without_a_kept_recording_fails_and_says_there_is_nothing_to_retry() {
-        let Retrying {
-            session,
-            _microphone,
-            ..
-        } = retrying_session(FakeFinalServer::answering(&[]));
-        let daemon = Daemon::start(session);
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &FakeKeptRecording::default(),
+        );
+        let daemon = Daemon::start(watched.session);
 
         assert_eq!(
             daemon.retry(),
@@ -865,14 +831,13 @@ mod tests {
 
     #[test]
     fn retry_during_a_recording_fails_and_says_a_recording_is_in_progress() {
-        let Retrying {
-            session,
-            kept,
-            _microphone,
-            ..
-        } = retrying_session(FakeFinalServer::answering(&[]));
-        *kept.kept.lock().unwrap() = Some(Recording { samples: vec![1] });
-        let daemon = Daemon::start(session);
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &FakeKeptRecording::holding(Recording { samples: vec![1] }),
+        );
+        let daemon = Daemon::start(watched.session);
         daemon.toggle();
 
         assert_eq!(
@@ -887,25 +852,25 @@ mod tests {
 
     #[test]
     fn a_retry_the_notification_asks_for_inserts_the_final_text() {
-        let final_server = FakeFinalServer::answering(&[Ok("from the action")]);
-        let Retrying {
-            session,
-            kept,
-            inserted,
-            _microphone,
-            ..
-        } = retrying_session(final_server);
-        *kept.kept.lock().unwrap() = Some(Recording { samples: vec![1] });
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("from the action")])),
+            &FakeKeptRecording::holding(Recording { samples: vec![1] }),
+        );
         let (retries, requested) = std::sync::mpsc::channel();
         thread::spawn({
-            let session = Arc::clone(&session);
+            let session = Arc::clone(&watched.session);
             move || serve_retries(&requested, &session)
         });
 
         retries.send(()).unwrap();
 
-        wait_until(|| !inserted.lock().unwrap().is_empty());
-        assert_eq!(*inserted.lock().unwrap(), ["from the action"]);
-        assert!(!session.holds_a_transcript(), "nothing kept for a toggle");
+        wait_until(|| !watched.inserted().is_empty());
+        assert_eq!(watched.inserted(), ["from the action"]);
+        assert!(
+            !watched.session.holds_a_transcript(),
+            "nothing kept for a toggle"
+        );
     }
 }
