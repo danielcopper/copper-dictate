@@ -239,7 +239,8 @@ mod tests {
         let error = kept.keep(&recording(&[2])).unwrap_err();
 
         assert!(
-            error.starts_with(&format!("{}: ", file.display())),
+            error.starts_with(&format!("{}: ", file.display()))
+                && !error.contains("could not be deleted"),
             "{error}"
         );
         assert_eq!(kept.recording(), Ok(None));
