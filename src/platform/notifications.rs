@@ -43,7 +43,8 @@ trait Desktop: Send + 'static {
 }
 
 /// The desktop notification of every failed dictation and every refused toggle or retry; a
-/// failure of the final server offers a retry, which the receiver of [`start`] gets.
+/// failure of the final server whose recording is kept offers a retry, which the receiver of
+/// [`start`] gets.
 struct Notifications {
     server: String,
     commands: Sender<Command>,

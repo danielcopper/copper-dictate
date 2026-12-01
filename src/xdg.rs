@@ -16,7 +16,8 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-/// Writes the file, and creates its directory, so that only the user can open them.
+/// Creates the file and its missing directories open only to the user; ones already there keep
+/// their mode.
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
