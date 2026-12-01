@@ -159,12 +159,15 @@ stays, and the daemon says so. No shortcut runs `retry`.
 
 Every failed dictation and every refused `toggle` or `retry` also shows a desktop notification: the final server failing
 (named by the host and port of the endpoint, with the reason, and the status of an HTTP error), the microphone failing,
-delivering no audio or not starting, and a `toggle` while a transcription runs. Only a failure of the final server
-offers a Retry action, and only when its recording is kept; when it could not be kept, the notification says why
+delivering no audio or not starting, and a `toggle` while a transcription runs. Of these failures, only one of the final
+server offers a Retry action, and only when its recording is kept; when it could not be kept, the notification says why
 instead. Clicking a notification moves the keyboard focus to it, so the Retry action does not insert: it sends the
 recording again and puts the final text, as an insertion would paste it, on the clipboard, a notification "Final text
-copied" says to paste it with Ctrl+V, and the kept recording is deleted. When the text cannot be put on the clipboard,
-the recording is kept, and a notification says why and offers the Retry action again. A notification with the Retry
+copied" says to paste it with Ctrl+V, and the kept recording is deleted. A final text that comes back blank is copied
+nowhere and deletes the recording too, and a notification "Retry gave no text" says so. When the text cannot be put on
+the clipboard, the daemon's log gives the reason, the recording is kept, and a notification "Final text not copied" says
+why and offers the Retry action again; when the recording is no longer kept by then (a newer failure replaced it, say),
+that notification says the text could not be kept either and offers no Retry action. A notification with the Retry
 action does not expire, so KDE Plasma keeps it with its action in the notification history once the popup is gone; it
 closes once its recording is retried, or at the next failure of the final server. Every notification names the desktop
 entry `install-desktop` writes, since Plasma keeps notifications without an installed desktop entry out of its history:
@@ -212,15 +215,15 @@ before (text, HTML, file lists and one image type, up to 64 MiB per selection), 
 after `restore_timeout_ms` when nothing read it. Contents a password manager marked are not kept, so that selection is
 left empty, and a selection another application set in the meantime is left as it is. Of the types it keeps, one that
 does not come back is named on stderr with the reason. The final text of a notification's Retry action is set as the
-clipboard alone, with the same mark, and stays there until another application sets the clipboard; a dictation in
-between puts it back like any previous contents.
+clipboard alone and without that mark, so Klipper's history keeps it, and it stays there until another application sets
+the clipboard; a dictation in between puts it back like any previous contents.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon
 keeps the portal's token in `$XDG_STATE_HOME/copper-dictate/remote-desktop-token` (`~/.local/state/copper-dictate/` when
 the variable is unset). Without a Wayland session, without `ext-data-control` on the compositor, or with the portal
 missing, it says once on stderr why it cannot insert and keeps dictating, with the text on the output of `toggle` and
-`retry` only; the Retry action of a notification then cannot copy its text either, keeps the recording and says why. A
+`retry` only; the Retry action of a notification then cannot copy its text either, keeps the recording and says so. A
 final text that ends while the daemon's first remote-control session starts is not inserted either, while the text of a
 Retry action during that start is copied once the start is done. When one insertion fails, the daemon puts the previous
 contents back where it can, says on stderr what failed and whether the paste key had been sent (then the text may be at
