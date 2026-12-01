@@ -483,8 +483,42 @@ delegate_dispatch2!(OverlayWindow);
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
     use super::{LONGEST_LINE, Lines};
     use crate::session::OverlayEvent;
+
+    #[test]
+    fn every_line_the_protocol_document_shows_reads_as_its_event() {
+        let document = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/overlay-protocol.md"),
+        )
+        .unwrap();
+        let mut lines = Lines::default();
+
+        let read: Vec<OverlayEvent> = document
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("{\"event\""))
+            .flat_map(|line| lines.push(format!("{line}\n").as_bytes()))
+            .map(Result::unwrap)
+            .collect();
+
+        assert_eq!(
+            read,
+            [
+                OverlayEvent::Recording,
+                OverlayEvent::Level { dbfs: -23.5 },
+                OverlayEvent::LimitNear { seconds: 60 },
+                OverlayEvent::AtLimit,
+                OverlayEvent::Transcribing,
+                OverlayEvent::Done,
+                OverlayEvent::Cancelled,
+                OverlayEvent::Failed,
+            ]
+        );
+    }
 
     #[test]
     fn events_arrive_whole_however_the_lines_are_cut() {
