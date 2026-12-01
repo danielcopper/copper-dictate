@@ -58,7 +58,7 @@ pub(crate) fn insertion(
             Err(error) => format!("the insertion does not start: {error}"),
         }
     } else {
-        "no Wayland session (WAYLAND_DISPLAY is not set)".to_owned()
+        "no Wayland session (WAYLAND_DISPLAY is not set or empty)".to_owned()
     };
     cannot_insert(&reason);
     (
@@ -145,7 +145,7 @@ mod tests {
 
         assert_eq!(
             copying.copy("text".to_owned()),
-            Err("no Wayland session (WAYLAND_DISPLAY is not set)".to_owned())
+            Err("no Wayland session (WAYLAND_DISPLAY is not set or empty)".to_owned())
         );
     }
 
