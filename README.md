@@ -269,11 +269,13 @@ detection that finds where to cut the silence, the WAV encoding and the file tha
 final server failed, `src/servers/` the clients of the servers (today the final server's), `src/platform/` the platform
 parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal and its
 emulated keyboard, and which clipboard contents are kept and when they come back; the desktop notifications of failures
-and their Retry action; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry
-and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with
-`toggle`, `cancel` and `retry` in `src/daemon/protocol.rs` and the client of those three commands in
-`src/daemon/client.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit
-at the top.
+and their Retry action; the overlay on KDE Plasma: the layer-shell surface it draws on, the reading of the daemon's
+events, the scene and its motion, and the painting of the pill and its text; and the setup `install-desktop` runs on KDE
+Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit), and `src/daemon.rs` the
+daemon, with the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing of the overlay's
+standard input, in `src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the
+overlay process it starts and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories
+(`xdg.rs`) and the log lines (`log.rs`) sit at the top.
 
 ## License
 
