@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn the_colours_are_breezes() {
+    fn the_colours_are_the_mockups() {
         assert_eq!(bgra(WHITE, 1.0), [0xfc, 0xfc, 0xfc, 0xff]);
         assert_eq!(bgra(ORANGE, 1.0), [0x00, 0x74, 0xf6, 0xff]);
         assert_eq!(bgra(BLUE, 1.0), [0xe9, 0xae, 0x3d, 0xff]);

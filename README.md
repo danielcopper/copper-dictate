@@ -244,8 +244,9 @@ While a dictation runs on KDE Plasma (Wayland), a small pill shows at the bottom
 above the panel. White bars follow the microphone's loudness; one minute before `max_seconds` (halfway for a limit under
 two minutes) they turn orange and the time left counts down beside them; at the limit a flat orange line and "Limit
 reached" say that the microphone stopped; blue bars that swell from the middle say that the final text follows. The pill
-sinks out once the text is inserted, the dictation is cancelled or it fails. It takes neither the keyboard focus nor a
-click, so typing and clicks reach the window beneath. A retry shows no overlay.
+sinks out once the dictation ends: its text is on the way to the cursor, it held no speech, it is cancelled or it fails.
+It takes neither the keyboard focus nor a click, so typing and clicks reach the window beneath. A retry shows no
+overlay.
 
 The overlay is a process of its own, `copper-dictate overlay`, that the daemon starts with itself and feeds the events
 [docs/overlay-protocol.md](docs/overlay-protocol.md) describes on its standard input; it ends with the daemon. When it

@@ -20,7 +20,7 @@ table lists them. An overlay skips a line it cannot read and goes on with the ne
 | `limit_near`   | `seconds`: whole number | The recording limit is near; `seconds` is the time left, rounded up.                                              |
 | `at_limit`     | none                    | The microphone stopped at the recording limit; the dictation waits for a `toggle` or a `cancel`.                  |
 | `transcribing` | none                    | A `toggle` ended the recording or its wait at the limit; its final text is on the way, unless it holds no speech. |
-| `done`         | none                    | The dictation ended: its final text is inserted, or it held no speech.                                            |
+| `done`         | none                    | The dictation ended: its final text went to the insertion, or it held no speech.                                  |
 | `cancelled`    | none                    | A `cancel` discarded the dictation.                                                                               |
 | `failed`       | none                    | The dictation failed: the recording, or the final server.                                                         |
 

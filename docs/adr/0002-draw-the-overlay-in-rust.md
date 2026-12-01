@@ -41,8 +41,8 @@ font fontconfig picks for Plasma's UI font.
 
 - Drawing, text layout and scaling are the client's own code and its own tests, on a pixel buffer; whatever needs a real
   compositor is checked on a real desktop.
-- The overlay does not follow the Plasma theme by itself: its colours are Breeze dark's, fixed in the code, and only the
-  font family is read from Plasma's settings (`kdeglobals`).
+- The overlay does not follow the Plasma theme by itself: its colours are Breeze dark's and the mockup's hint grey,
+  fixed in the code, and only the font family is read from Plasma's settings (`kdeglobals`).
 - Fractional scaling has no handling of its own: the overlay draws at the integer scale the compositor reports for its
   surface, and the compositor scales that to the screen.
 - Another desktop gets an overlay of its own behind the same protocol; a layer-shell compositor other than KWin can run
