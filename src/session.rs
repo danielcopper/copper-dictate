@@ -731,9 +731,7 @@ impl Session {
         })
     }
 
-    /// Ends the transcription `id` with the transcript `settle` returns under the lock, and
-    /// inserts its final text when the transcription inserts, unless a cancel discarded it
-    /// meanwhile.
+    /// `settle` runs under the lock, so a cancel cannot slip in between.
     fn finish(&self, id: u64, settle: impl FnOnce() -> Transcript) -> Outcome {
         let mut shared = self.lock();
         let transcription = match shared.state {
