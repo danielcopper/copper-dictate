@@ -129,13 +129,26 @@ fn went_away(request: &Request, transcript: Transcript, session: &Session) -> St
 
 pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session, out: &mut dyn Write) {
     for () in retries {
-        let found = match session.retry(RetryBy::Notification) {
-            Outcome::NothingToRetry => "no recording kept".to_owned(),
-            Outcome::KeptUnreadable(reason) => format!("no recording it can send: {reason}"),
-            _ => continue,
-        };
-        let _ = log::write(out, format_args!("the notification's retry found {found}"));
+        if let Some(logged) = logged_after_an_action_retry(session.retry(RetryBy::Notification)) {
+            let _ = log::write(out, format_args!("the notification's retry {logged}"));
+        }
     }
+}
+
+fn logged_after_an_action_retry(outcome: Outcome) -> Option<String> {
+    Some(match outcome {
+        Outcome::NothingToRetry => "found no recording kept".to_owned(),
+        Outcome::KeptUnreadable(reason) => format!("found no recording it can send: {reason}"),
+        Outcome::NotCopied { reason, kept } => format!(
+            "could not put its final text on the clipboard: {reason}; {}",
+            if kept {
+                "its recording is kept"
+            } else {
+                "its recording is no longer kept, so the text is lost"
+            }
+        ),
+        _ => return None,
+    })
 }
 
 fn reply(outcome: &Outcome) -> Reply {
@@ -154,6 +167,9 @@ fn reply(outcome: &Outcome) -> Reply {
         }
         Outcome::NothingToRetry => "nothing to retry: no recording is kept".to_owned(),
         Outcome::KeptUnreadable(reason) => reason.clone(),
+        Outcome::NotCopied { reason, .. } => {
+            format!("the final text could not be put on the clipboard: {reason}")
+        }
     };
     Reply::Error { message }
 }
@@ -227,7 +243,10 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{BindError, bind, serve, serve_connections, serve_retries, went_away};
+    use super::{
+        BindError, bind, logged_after_an_action_retry, serve, serve_connections, serve_retries,
+        went_away,
+    };
     use crate::audio::kept::KeptFile;
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
@@ -957,6 +976,38 @@ mod tests {
         assert_eq!(
             logged_by_an_action_retry(&watched.session),
             "copper-dictate: the notification's retry found no recording kept\n"
+        );
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_whose_text_cannot_be_copied_says_why_in_the_log() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping_inserting(
+            FakeInsertion::not_copying(),
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("back")])),
+            &FakeKeptRecording::holding(Recording { samples: vec![1] }),
+        );
+
+        assert_eq!(
+            logged_by_an_action_retry(&watched.session),
+            "copper-dictate: the notification's retry could not put its final text on the \
+             clipboard: the clipboard is gone; its recording is kept\n"
+        );
+    }
+
+    #[test]
+    fn a_text_not_copied_whose_recording_is_no_longer_kept_is_logged_as_lost() {
+        assert_eq!(
+            logged_after_an_action_retry(Outcome::NotCopied {
+                reason: "no seat".to_owned(),
+                kept: false
+            }),
+            Some(
+                "could not put its final text on the clipboard: no seat; its recording is no \
+                 longer kept, so the text is lost"
+                    .to_owned()
+            )
         );
     }
 

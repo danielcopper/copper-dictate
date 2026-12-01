@@ -61,10 +61,6 @@ trait Desktop: Send + 'static {
     fn close(&mut self, id: u32) -> zbus::Result<()>;
 }
 
-/// The desktop notification of every failed dictation and every refused toggle or retry, and of
-/// the clipboard a retry from the notification put its final text on; a failure of the final
-/// server whose recording is kept, a retry whose final text could not be copied and a recording
-/// kept at the daemon's start offer a retry, which the receiver of [`start`] gets.
 struct Notifications {
     server: String,
     commands: Sender<Command>,
@@ -94,9 +90,15 @@ impl Notifier for Notifications {
         self.send(Command::Show(copied()));
     }
 
-    fn not_copied(&self, reason: &str) {
-        self.send(Command::CloseRetry);
-        self.send(Command::Show(not_copied(reason)));
+    fn not_copied(&self, reason: &str, kept: bool) {
+        if kept {
+            self.send(Command::CloseRetry);
+        }
+        self.send(Command::Show(not_copied(reason, kept)));
+    }
+
+    fn blank(&self) {
+        self.send(Command::Show(blank()));
     }
 
     fn kept(&self) {
@@ -131,7 +133,9 @@ impl Notifier for NoNotifications {
 
     fn copied(&self) {}
 
-    fn not_copied(&self, _reason: &str) {}
+    fn not_copied(&self, _reason: &str, _kept: bool) {}
+
+    fn blank(&self) {}
 
     fn kept(&self) {}
 }
@@ -260,13 +264,25 @@ fn copied() -> Message {
     )
 }
 
-fn not_copied(reason: &str) -> Message {
+fn not_copied(reason: &str, kept: bool) -> Message {
+    let after = if kept {
+        RETRY_OFFER
+    } else {
+        "The text could not be kept: its recording is no longer the one kept for a retry."
+    };
     message(
         "Final text not copied",
-        &format!(
-            "The retried final text could not be put on the clipboard: {reason}. {RETRY_OFFER}"
-        ),
-        true,
+        &format!("The retried final text could not be put on the clipboard: {reason}. {after}"),
+        kept,
+    )
+}
+
+fn blank() -> Message {
+    message(
+        "Retry gave no text",
+        "The final server answered the retry without any text, so nothing was copied and the \
+         recording is deleted.",
+        false,
     )
 }
 
@@ -686,7 +702,7 @@ mod tests {
 
         shows
             .notifications
-            .not_copied("the compositor ended the clipboard device");
+            .not_copied("the compositor ended the clipboard device", true);
 
         let message = shows.messages(2).pop().unwrap();
         assert_eq!(message.summary, "Final text not copied");
@@ -708,12 +724,58 @@ mod tests {
         let shows = Shows::new();
         shows.server_failed();
 
-        shows.notifications.not_copied("no seat");
+        shows.notifications.not_copied("no seat", true);
 
         let calls = shows.calls(3);
         assert_eq!(calls[1], Call::Close(101));
         assert!(matches!(&calls[2], Call::Show(message) if message.retry));
         wait_until(|| shows.shown.offers_retry(102));
+    }
+
+    #[test]
+    fn a_retried_text_not_copied_whose_recording_is_no_longer_kept_says_it_is_lost_without_the_retry()
+     {
+        let shows = Shows::new();
+        shows.server_failed();
+
+        shows.notifications.not_copied("no seat", false);
+
+        shows.settled();
+        let calls = shows.calls(3);
+        assert!(
+            !calls.iter().any(|call| matches!(call, Call::Close(_))),
+            "{calls:?}"
+        );
+        let Call::Show(message) = &calls[1] else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(message.summary, "Final text not copied");
+        assert_eq!(
+            message.body,
+            "The retried final text could not be put on the clipboard: no seat. The text could \
+             not be kept: its recording is no longer the one kept for a retry."
+        );
+        assert!(!message.retry);
+        assert!(
+            shows.shown.offers_retry(101),
+            "the newer recording's retry stays"
+        );
+    }
+
+    #[test]
+    fn a_retry_that_gave_no_text_says_the_recording_is_deleted_without_the_retry() {
+        let shows = Shows::new();
+
+        shows.notifications.blank();
+
+        let message = shows.messages(1).pop().unwrap();
+        assert_eq!(message.summary, "Retry gave no text");
+        assert_eq!(
+            message.body,
+            "The final server answered the retry without any text, so nothing was copied and the \
+             recording is deleted."
+        );
+        assert!(!message.retry);
     }
 
     #[test]
@@ -845,7 +907,7 @@ mod tests {
     fn a_notification_that_offers_the_retry_does_not_expire_and_is_resident() {
         let shows = Shows::new();
         shows.server_failed();
-        shows.notifications.not_copied("no seat");
+        shows.notifications.not_copied("no seat", true);
         shows.notifications.kept();
 
         let messages = shows.messages(3);
@@ -875,8 +937,10 @@ mod tests {
         });
         shows.notifications.unreadable("permission denied");
         shows.notifications.copied();
+        shows.notifications.not_copied("no seat", false);
+        shows.notifications.blank();
 
-        let messages = shows.messages(5);
+        let messages = shows.messages(7);
 
         for message in &messages {
             assert!(!message.retry, "{message:?}");

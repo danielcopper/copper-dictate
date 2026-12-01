@@ -417,7 +417,8 @@ pub(crate) enum Notice {
     Retrying,
     Unreadable(String),
     Copied,
-    NotCopied(String),
+    NotCopied { reason: String, kept: bool },
+    Blank,
     Kept,
 }
 
@@ -456,11 +457,15 @@ impl Notifier for FakeNotifier {
         self.notices.lock().unwrap().push(Notice::Copied);
     }
 
-    fn not_copied(&self, reason: &str) {
-        self.notices
-            .lock()
-            .unwrap()
-            .push(Notice::NotCopied(reason.to_owned()));
+    fn not_copied(&self, reason: &str, kept: bool) {
+        self.notices.lock().unwrap().push(Notice::NotCopied {
+            reason: reason.to_owned(),
+            kept,
+        });
+    }
+
+    fn blank(&self) {
+        self.notices.lock().unwrap().push(Notice::Blank);
     }
 
     fn kept(&self) {
@@ -565,7 +570,7 @@ impl Watched {
         Self::of_inserting(FakeInsertion::default(), parts, replacements, max_recording)
     }
 
-    fn of_inserting(
+    pub(crate) fn of_inserting(
         insertion: FakeInsertion,
         parts: Parts,
         replacements: Vec<Replacement>,

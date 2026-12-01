@@ -256,7 +256,8 @@ mod tests {
             | Notice::Retrying
             | Notice::Unreadable(_)
             | Notice::Copied
-            | Notice::NotCopied(_)
+            | Notice::NotCopied { .. }
+            | Notice::Blank
             | Notice::Kept => None,
         }
     }

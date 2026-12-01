@@ -155,8 +155,10 @@ pub(crate) trait Notifier: Send + Sync {
     /// The final text of a retry the notification asked for is on the clipboard.
     fn copied(&self);
     /// The final text of a retry the notification asked for is not on the clipboard, with the
-    /// reason; its recording is kept.
-    fn not_copied(&self, reason: &str);
+    /// reason, and whether its recording is still kept.
+    fn not_copied(&self, reason: &str, kept: bool);
+    /// The final text of a retry the notification asked for is blank; its recording is deleted.
+    fn blank(&self);
     /// The daemon starts with a recording kept for a retry.
     fn kept(&self);
 }
@@ -314,6 +316,12 @@ pub(crate) enum Outcome {
     NothingToRetry,
     /// The kept recording cannot be read, with the reason.
     KeptUnreadable(String),
+    /// The final text of a retry from the notification is not on the clipboard, with the reason,
+    /// and whether its recording is still kept.
+    NotCopied {
+        reason: String,
+        kept: bool,
+    },
     Done(Transcript),
     /// A cancel discarded the dictation while its final text was on the way.
     Cancelled,
@@ -476,31 +484,39 @@ impl Session {
         });
         if by == RetryBy::Notification
             && let Outcome::Done(Ok(final_text)) = &outcome
+            && let Err(not_copied) = self.copy(&recording, &final_text.text)
         {
-            self.copy(&recording, &final_text.text);
+            return not_copied;
         }
         outcome
     }
 
-    /// Discards the retried recording unless its final text could not be copied; a recording a
-    /// newer failure kept meanwhile has a notification of its own.
-    fn copy(&self, retried: &Recording, text: &str) {
+    /// Discards the retried recording unless its final text could not be copied; a kept
+    /// recording it cannot read counts as the retried one.
+    fn copy(&self, retried: &Recording, text: &str) -> Result<(), Outcome> {
         let copied = insertable(text).map(|text| self.parts.copying.copy(text));
         let shared = self.lock();
         let still_kept = self
             .parts
             .kept
             .recording()
-            .is_ok_and(|kept| kept.as_ref() == Some(retried));
+            .map_or(true, |kept| kept.as_ref() == Some(retried));
         if still_kept && !matches!(copied, Some(Err(_))) {
             self.parts.kept.discard();
         }
         drop(shared);
         match copied {
             Some(Ok(())) => self.parts.notifier.copied(),
-            Some(Err(reason)) if still_kept => self.parts.notifier.not_copied(&reason),
-            Some(Err(_)) | None => {}
+            None => self.parts.notifier.blank(),
+            Some(Err(reason)) => {
+                self.parts.notifier.not_copied(&reason, still_kept);
+                return Err(Outcome::NotCopied {
+                    reason,
+                    kept: still_kept,
+                });
+            }
         }
+        Ok(())
     }
 
     /// Discards the running dictation; `None` when there is none.
@@ -701,6 +717,7 @@ fn stop(capture: Box<dyn Capture>) -> Result<Stopped, Failure> {
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -2231,20 +2248,104 @@ mod tests {
             &kept,
         );
 
-        assert_eq!(watched.session.retry(RetryBy::Notification), text("back"));
+        assert_eq!(
+            watched.session.retry(RetryBy::Notification),
+            not_copied(true)
+        );
 
         assert_eq!(kept.current(), Some(spoken(&[7])));
         assert_eq!(
             watched.notices(),
-            [
-                Notice::Retrying,
-                Notice::NotCopied(FakeInsertion::NOT_COPIED.to_owned())
-            ]
+            [Notice::Retrying, notice_not_copied(true)]
         );
     }
 
+    fn not_copied(kept: bool) -> Outcome {
+        Outcome::NotCopied {
+            reason: FakeInsertion::NOT_COPIED.to_owned(),
+            kept,
+        }
+    }
+
+    fn notice_not_copied(kept: bool) -> Notice {
+        Notice::NotCopied {
+            reason: FakeInsertion::NOT_COPIED.to_owned(),
+            kept,
+        }
+    }
+
+    /// Reads its recording once; every later read fails.
+    struct ReadOnce {
+        kept: FakeKeptRecording,
+        read: AtomicBool,
+    }
+
+    impl KeptRecording for ReadOnce {
+        fn keep(&self, recording: &Recording) -> Result<(), String> {
+            self.kept.keep(recording)
+        }
+
+        fn recording(&self) -> Result<Option<Recording>, String> {
+            if self.read.swap(true, Ordering::SeqCst) {
+                return Err("cannot read the kept recording: permission denied".to_owned());
+            }
+            self.kept.recording()
+        }
+
+        fn discard(&self) {
+            self.kept.discard();
+        }
+    }
+
+    fn retried_from_the_notification_and_then_unreadable(
+        insertion: FakeInsertion,
+    ) -> (Outcome, Watched, FakeKeptRecording) {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let kept = FakeKeptRecording::holding(spoken(&[7]));
+        let watched = Watched::of_inserting(
+            insertion,
+            Parts {
+                kept: Box::new(ReadOnce {
+                    kept: kept.clone(),
+                    read: AtomicBool::new(false),
+                }),
+                ..parts(
+                    Box::new(microphone),
+                    Box::new(FakeFinalServer::answering(&[Ok("back")])),
+                )
+            },
+            Vec::new(),
+            NO_LIMIT,
+        );
+        let outcome = watched.session.retry(RetryBy::Notification);
+        (outcome, watched, kept)
+    }
+
     #[test]
-    fn a_retry_from_the_notification_whose_final_text_is_blank_copies_nothing_and_discards_the_recording()
+    fn a_kept_recording_unreadable_after_its_retry_counts_as_kept_when_the_copy_fails() {
+        let (outcome, watched, kept) =
+            retried_from_the_notification_and_then_unreadable(FakeInsertion::not_copying());
+
+        assert_eq!(outcome, not_copied(true));
+        assert_eq!(
+            watched.notices(),
+            [Notice::Retrying, notice_not_copied(true)]
+        );
+        assert_eq!(kept.current(), Some(spoken(&[7])));
+    }
+
+    #[test]
+    fn a_kept_recording_unreadable_after_its_retry_is_discarded_once_the_text_is_copied() {
+        let (outcome, watched, kept) =
+            retried_from_the_notification_and_then_unreadable(FakeInsertion::default());
+
+        assert_eq!(outcome, text("back"));
+        assert_eq!(watched.notices(), [Notice::Retrying, Notice::Copied]);
+        assert_eq!(kept.current(), None);
+    }
+
+    #[test]
+    fn a_retry_from_the_notification_whose_final_text_is_blank_copies_nothing_discards_the_recording_and_says_so()
      {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let kept = FakeKeptRecording::holding(spoken(&[7]));
@@ -2257,7 +2358,7 @@ mod tests {
         watched.session.retry(RetryBy::Notification);
 
         assert_eq!(watched.copied(), Vec::<String>::new());
-        assert_eq!(watched.notices(), [Notice::Retrying]);
+        assert_eq!(watched.notices(), [Notice::Retrying, Notice::Blank]);
         assert_eq!(kept.current(), None);
     }
 
@@ -2294,7 +2395,7 @@ mod tests {
     /// and keeps a newer recording while it waits.
     fn copying_while_a_newer_failure_is_kept(
         answered: Result<(), String>,
-    ) -> (Watched, FakeKeptRecording) {
+    ) -> (Outcome, Watched, FakeKeptRecording) {
         let (microphone, _events) = FakeMicrophone::new(vec![2]);
         let kept = FakeKeptRecording::holding(spoken(&[7]));
         let (copies, copying) = mpsc::channel();
@@ -2324,14 +2425,14 @@ mod tests {
 
         answer.send(answered).unwrap();
 
-        assert_eq!(retrying.join().unwrap(), text("retried"));
-        (watched, kept)
+        (retrying.join().unwrap(), watched, kept)
     }
 
     #[test]
     fn a_recording_kept_while_the_notifications_retry_copies_is_not_discarded_by_it() {
-        let (watched, kept) = copying_while_a_newer_failure_is_kept(Ok(()));
+        let (outcome, watched, kept) = copying_while_a_newer_failure_is_kept(Ok(()));
 
+        assert_eq!(outcome, text("retried"));
         assert_eq!(
             kept.current(),
             Some(spoken(&[2])),
@@ -2348,12 +2449,27 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_whose_recording_a_newer_failure_replaced_does_not_notify_it_kept() {
-        let (watched, kept) = copying_while_a_newer_failure_is_kept(Err("no seat".to_owned()));
+    fn a_retry_whose_recording_a_newer_failure_replaced_says_its_text_is_not_copied_nor_kept() {
+        let (outcome, watched, kept) =
+            copying_while_a_newer_failure_is_kept(Err("no seat".to_owned()));
 
         assert_eq!(
+            outcome,
+            Outcome::NotCopied {
+                reason: "no seat".to_owned(),
+                kept: false
+            }
+        );
+        assert_eq!(
             watched.notices(),
-            [Notice::Retrying, Notice::Failed(unreachable("down"))]
+            [
+                Notice::Retrying,
+                Notice::Failed(unreachable("down")),
+                Notice::NotCopied {
+                    reason: "no seat".to_owned(),
+                    kept: false
+                }
+            ]
         );
         assert_eq!(kept.current(), Some(spoken(&[2])));
     }
