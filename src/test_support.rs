@@ -12,9 +12,9 @@ use std::{fs, process};
 
 use crate::config::{ApiKey, FinalServerConfig};
 use crate::session::{
-    AudioSource, BoxError, Capture, Failure, FinalServer, Insertion, KeptRecording, Notifier,
-    Outcome, Parts, Recording, Refusal, Replacement, ServerFailure, Session, SpeechDetector,
-    Stopped,
+    AudioSource, BoxError, Capture, Failure, FinalServer, Insertion, KeptRecording, NotTranscribed,
+    Notifier, Outcome, Parts, Recording, Refusal, Replacement, ServerFailure, Session,
+    SpeechDetector, Stopped,
 };
 
 pub(crate) struct TempDir(PathBuf);
@@ -328,7 +328,7 @@ impl FakeFinalServer {
 }
 
 impl FinalServer for FakeFinalServer {
-    fn transcribe(&self, recording: &Recording) -> Result<String, ServerFailure> {
+    fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
         self.received.lock().unwrap().push(recording.clone());
         if let Some(release) = &self.release {
             release
@@ -338,7 +338,7 @@ impl FinalServer for FakeFinalServer {
                 .map_err(|error| ServerFailure::Unreachable(error.to_string()))?;
         }
         let answer = self.answers.lock().unwrap().pop().expect("an answer left");
-        answer.map_err(ServerFailure::Unreachable)
+        Ok(answer.map_err(ServerFailure::Unreachable)?)
     }
 }
 
@@ -371,12 +371,13 @@ impl FakeKeptRecording {
 }
 
 impl KeptRecording for FakeKeptRecording {
-    fn keep(&self, recording: &Recording) {
+    fn keep(&self, recording: &Recording) -> Result<(), String> {
         *self.kept.lock().unwrap() = Some(recording.clone());
+        Ok(())
     }
 
-    fn recording(&self) -> Option<Recording> {
-        self.kept.lock().unwrap().clone()
+    fn recording(&self) -> Result<Option<Recording>, String> {
+        Ok(self.kept.lock().unwrap().clone())
     }
 
     fn discard(&self) {

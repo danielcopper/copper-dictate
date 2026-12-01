@@ -31,7 +31,8 @@ struct Message {
 
 enum Command {
     Show(Message),
-    /// Closes the notification that offers the retry, as its recording is being retried.
+    /// Closes the notification that offers the retry, as its recording is being retried,
+    /// replaced or deleted.
     CloseRetry,
 }
 
@@ -54,6 +55,9 @@ impl Notifier for Notifications {
     }
 
     fn failed(&self, failure: &Failure) {
+        if matches!(failure, Failure::FinalServer { .. }) {
+            self.send(Command::CloseRetry);
+        }
         self.send(Command::Show(failed(&self.server, failure)));
     }
 
@@ -167,7 +171,7 @@ fn failed(server: &str, failure: &Failure) -> Message {
     let body = match failure {
         Failure::Recording(reason) => format!("The recording failed: {reason}"),
         Failure::NoAudio => "The microphone delivered no audio, so nothing was sent.".to_owned(),
-        Failure::FinalServer(failure) => {
+        Failure::FinalServer { failure, kept } => {
             let reason = match failure {
                 ServerFailure::Unreachable(reason) => format!("cannot be reached: {reason}"),
                 ServerFailure::Status { status, answer } => {
@@ -180,15 +184,20 @@ fn failed(server: &str, failure: &Failure) -> Message {
                     format!("answered without a transcription: {reason}")
                 }
             };
-            format!(
-                "The final server {server} {reason}. The recording is kept: Retry, or `copper-dictate retry`, sends it again."
-            )
+            let retry = match kept {
+                Ok(()) => {
+                    "The recording is kept: Retry, or `copper-dictate retry`, sends it again."
+                        .to_owned()
+                }
+                Err(why) => format!("The recording could not be kept for a retry: {why}."),
+            };
+            format!("The final server {server} {reason}. {retry}")
         }
     };
     message(
         "Dictation failed",
         &body,
-        matches!(failure, Failure::FinalServer(_)),
+        matches!(failure, Failure::FinalServer { kept: Ok(()), .. }),
     )
 }
 
@@ -232,21 +241,16 @@ impl Shown {
 fn run(mut desktop: impl Desktop, commands: &Receiver<Command>, shown: &Shown) {
     for command in commands {
         match command {
-            Command::Show(message) => {
-                if message.retry {
-                    close_retry(&mut desktop, shown);
+            Command::Show(message) => match desktop.show(&message) {
+                Ok(id) if message.retry => {
+                    shown.replace(Some(id));
                 }
-                match desktop.show(&message) {
-                    Ok(id) if message.retry => {
-                        shown.replace(Some(id));
-                    }
-                    Ok(_) => {}
-                    Err(error) => log::eprint(format_args!(
-                        "cannot show the desktop notification \"{}\": {error}",
-                        message.summary
-                    )),
-                }
-            }
+                Ok(_) => {}
+                Err(error) => log::eprint(format_args!(
+                    "cannot show the desktop notification \"{}\": {error}",
+                    message.summary
+                )),
+            },
             Command::CloseRetry => close_retry(&mut desktop, shown),
         }
     }
@@ -349,6 +353,13 @@ mod tests {
     use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
     use crate::test_support::wait_until;
 
+    fn kept(failure: ServerFailure) -> Failure {
+        Failure::FinalServer {
+            failure,
+            kept: Ok(()),
+        }
+    }
+
     fn endpoint() -> Uri {
         "http://whisper.lan:8000/v1/audio/transcriptions"
             .parse()
@@ -431,15 +442,13 @@ mod tests {
         }
 
         fn failed(&self, failure: ServerFailure) -> Message {
-            self.notifications.failed(&Failure::FinalServer(failure));
+            self.notifications.failed(&kept(failure));
             self.messages(1).pop().unwrap()
         }
 
         fn server_failed(&self) {
             self.notifications
-                .failed(&Failure::FinalServer(ServerFailure::Unreachable(
-                    "down".to_owned(),
-                )));
+                .failed(&kept(ServerFailure::Unreachable("down".to_owned())));
         }
 
         /// Waits until every command sent so far has been handled.
@@ -504,6 +513,41 @@ mod tests {
             assert!(message.retry, "{failure:?}");
             assert!(message.body.contains("whisper.lan:8000"), "{failure:?}");
         }
+    }
+
+    #[test]
+    fn a_failure_whose_recording_was_not_kept_says_why_and_offers_no_retry() {
+        let shows = Shows::new();
+
+        shows.notifications.failed(&Failure::FinalServer {
+            failure: ServerFailure::Unreachable("Connection refused".to_owned()),
+            kept: Err("/state/failed-recording.wav: No space left on device".to_owned()),
+        });
+
+        let message = shows.messages(1).pop().unwrap();
+        assert_eq!(
+            message.body,
+            "The final server whisper.lan:8000 cannot be reached: Connection refused. The recording \
+             could not be kept for a retry: /state/failed-recording.wav: No space left on device."
+        );
+        assert!(!message.retry);
+    }
+
+    #[test]
+    fn a_failure_whose_recording_was_not_kept_closes_the_notification_that_offered_the_retry() {
+        let shows = Shows::new();
+        shows.server_failed();
+
+        shows.notifications.failed(&Failure::FinalServer {
+            failure: ServerFailure::NoAnswer { seconds: 32 },
+            kept: Err("no room".to_owned()),
+        });
+
+        let calls = shows.calls(3);
+        assert_eq!(calls[1], Call::Close(101));
+        assert!(matches!(&calls[2], Call::Show(message) if !message.retry));
+        assert!(!shows.shown.offers_retry(101));
+        assert!(!shows.shown.offers_retry(102));
     }
 
     #[test]

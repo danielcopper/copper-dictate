@@ -2,7 +2,7 @@ pub(crate) mod client;
 pub(crate) mod protocol;
 
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -113,11 +113,14 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
 
 /// Retries the kept recording whenever a notification's action asks; the final text is
 /// inserted and printed nowhere.
-pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session) {
+pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session, out: &mut dyn Write) {
     for () in retries {
-        if session.retry() == Outcome::NothingToRetry {
-            log::eprint("the notification's retry found no recording kept");
-        }
+        let found = match session.retry() {
+            Outcome::NothingToRetry => "no recording kept".to_owned(),
+            Outcome::KeptUnreadable(reason) => format!("no recording it can send: {reason}"),
+            _ => continue,
+        };
+        let _ = log::write(out, format_args!("the notification's retry found {found}"));
     }
 }
 
@@ -136,6 +139,7 @@ fn reply(outcome: &Outcome) -> Reply {
             "the dictation was cancelled, so its final text is discarded".to_owned()
         }
         Outcome::NothingToRetry => "nothing to retry: no recording is kept".to_owned(),
+        Outcome::KeptUnreadable(reason) => reason.clone(),
     };
     Reply::Error { message }
 }
@@ -157,7 +161,7 @@ fn no_text_message(no_text: &NoText) -> String {
         NoText::Failed(Failure::NoAudio) => {
             "the microphone delivered no audio, so nothing was sent".to_owned()
         }
-        NoText::Failed(Failure::FinalServer(failure)) => {
+        NoText::Failed(Failure::FinalServer { failure, .. }) => {
             format!(
                 "the final server failed: {}",
                 server_failure_message(failure)
@@ -210,13 +214,14 @@ mod tests {
     use std::time::Duration;
 
     use super::{BindError, bind, serve, serve_connections, serve_retries};
+    use crate::audio::kept::KeptFile;
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
     use crate::servers::final_server::HttpFinalServer;
-    use crate::session::{Outcome, Recording, Refusal, Session};
+    use crate::session::{Outcome, Parts, Recording, Refusal, Session};
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeKeptRecording, FakeMicrophone,
-        TempDir, Watched, decode, final_server_config, test_session, wait_until,
+        TempDir, Watched, decode, final_server_config, parts, test_session, wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
@@ -861,7 +866,7 @@ mod tests {
         let (retries, requested) = std::sync::mpsc::channel();
         thread::spawn({
             let session = Arc::clone(&watched.session);
-            move || serve_retries(&requested, &session)
+            move || serve_retries(&requested, &session, &mut io::sink())
         });
 
         retries.send(()).unwrap();
@@ -871,6 +876,80 @@ mod tests {
         assert!(
             !watched.session.holds_a_transcript(),
             "nothing kept for a toggle"
+        );
+    }
+
+    fn keeping_in(file: &std::path::Path, content: &str) -> Watched {
+        std::fs::write(file, content).unwrap();
+        let (microphone, _events) = FakeMicrophone::new(Vec::new());
+        Watched::of(
+            Parts {
+                kept: Box::new(KeptFile::new(Some(file.to_owned()))),
+                ..parts(
+                    Box::new(microphone),
+                    Box::new(FakeFinalServer::answering(&[])),
+                )
+            },
+            Vec::new(),
+            NO_LIMIT,
+        )
+    }
+
+    #[test]
+    fn retry_with_a_kept_recording_it_cannot_read_fails_and_names_the_file() {
+        let dir = TempDir::new();
+        let file = dir.path().join("failed-recording.wav");
+        let daemon = Daemon::start(keeping_in(&file, "not audio").session);
+
+        assert_eq!(
+            daemon.retry(),
+            (
+                false,
+                String::new(),
+                format!(
+                    "copper-dictate: the kept recording {} is not a recording copper-dictate wrote\n",
+                    file.display()
+                )
+            )
+        );
+    }
+
+    fn logged_by_an_action_retry(session: &Session) -> String {
+        let (retries, requested) = std::sync::mpsc::channel();
+        retries.send(()).unwrap();
+        drop(retries);
+        let mut out = Vec::new();
+        serve_retries(&requested, session, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_with_nothing_kept_says_so_in_the_log() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &FakeKeptRecording::default(),
+        );
+
+        assert_eq!(
+            logged_by_an_action_retry(&watched.session),
+            "copper-dictate: the notification's retry found no recording kept\n"
+        );
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_with_an_unreadable_recording_says_why_in_the_log() {
+        let dir = TempDir::new();
+        let file = dir.path().join("failed-recording.wav");
+
+        assert_eq!(
+            logged_by_an_action_retry(&keeping_in(&file, "not audio").session),
+            format!(
+                "copper-dictate: the notification's retry found no recording it can send: the kept \
+                 recording {} is not a recording copper-dictate wrote\n",
+                file.display()
+            )
         );
     }
 }

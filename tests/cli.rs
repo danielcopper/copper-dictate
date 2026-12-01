@@ -263,20 +263,51 @@ fn install_desktop_fails_when_the_daemon_is_not_active_after_its_start_and_names
     );
 }
 
-/// Answers each connection at the sandbox's socket with the next answer, after reading its request.
-fn fake_daemon(sandbox: &Sandbox, answers: &'static [&'static str]) -> thread::JoinHandle<()> {
+/// Answers each connection at the sandbox's socket with the next answer, after reading its request;
+/// ends with the requests it read.
+fn fake_daemon(
+    sandbox: &Sandbox,
+    answers: &'static [&'static str],
+) -> thread::JoinHandle<Vec<String>> {
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     thread::spawn(move || {
+        let mut requests = Vec::new();
         for answer in answers {
             let (mut stream, _) = listener.accept().unwrap();
-            BufReader::new(&stream)
-                .read_line(&mut String::new())
-                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            requests.push(request);
             stream.write_all(answer.as_bytes()).unwrap();
         }
+        requests
     })
+}
+
+#[test]
+fn retry_prints_the_final_text_unless_run_with_no_print() {
+    let sandbox = Sandbox::new("retry-print");
+    let daemon = fake_daemon(
+        &sandbox,
+        &[
+            "{\"event\":\"text\",\"text\":\"retried\",\"glitches\":0}\n",
+            "{\"event\":\"text\",\"text\":\"retried\",\"glitches\":0}\n",
+        ],
+    );
+
+    let printed = sandbox.run(&["retry"]);
+    let quiet = sandbox.run(&["retry", "--no-print"]);
+
+    assert_eq!(
+        daemon.join().unwrap(),
+        ["{\"command\":\"retry\"}\n", "{\"command\":\"retry\"}\n"]
+    );
+    assert!(printed.status.success());
+    assert_eq!(printed.stdout, b"retried\n");
+    assert!(quiet.status.success());
+    assert_eq!(quiet.stdout, b"");
+    assert_eq!(quiet.stderr, b"");
 }
 
 #[test]

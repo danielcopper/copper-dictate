@@ -26,44 +26,44 @@ impl KeptFile {
 }
 
 impl KeptRecording for KeptFile {
-    fn keep(&self, recording: &Recording) {
-        let Some(path) = &self.path else {
-            log::eprint(
-                "cannot keep the recording for a retry: neither XDG_STATE_HOME nor HOME is set to an absolute path",
-            );
-            return;
+    fn keep(&self, recording: &Recording) -> Result<(), String> {
+        let kept = match &self.path {
+            None => Err("neither XDG_STATE_HOME nor HOME is set to an absolute path".to_owned()),
+            Some(path) => write(path, recording).map_err(|error| {
+                // An older recording left there would be what a retry sends.
+                remove(path);
+                format!("{}: {error}", path.display())
+            }),
         };
-        if let Err(error) = write(path, recording) {
+        if let Err(reason) = &kept {
             log::eprint(format_args!(
-                "cannot keep the recording for a retry in {}: {error}",
-                path.display()
+                "cannot keep the recording for a retry: {reason}"
             ));
-            // An older recording left there would be what a retry sends.
-            remove(path);
         }
+        kept
     }
 
-    fn recording(&self) -> Option<Recording> {
-        let path = self.path.as_ref()?;
+    fn recording(&self) -> Result<Option<Recording>, String> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
         let wav = match fs::read(path) {
             Ok(wav) => wav,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                log::eprint(format_args!(
+                return Err(format!(
                     "cannot read the kept recording {}: {error}",
                     path.display()
                 ));
-                return None;
             }
         };
-        let Some(samples) = wav::decode(&wav) else {
-            log::eprint(format_args!(
+        let samples = wav::decode(&wav).ok_or_else(|| {
+            format!(
                 "the kept recording {} is not a recording copper-dictate wrote",
                 path.display()
-            ));
-            return None;
-        };
-        Some(Recording { samples })
+            )
+        })?;
+        Ok(Some(Recording { samples }))
     }
 
     fn discard(&self) {
@@ -76,8 +76,11 @@ impl KeptRecording for KeptFile {
 fn write(path: &Path, recording: &Recording) -> io::Result<()> {
     let wav = wav::encode(&recording.samples).map_err(io::Error::other)?;
     let partial = path.with_extension("wav.part");
-    xdg::write_private(&partial, &wav)?;
-    fs::rename(&partial, path)
+    let written = xdg::write_private(&partial, &wav).and_then(|()| fs::rename(&partial, path));
+    if written.is_err() {
+        remove(&partial);
+    }
+    written
 }
 
 fn remove(path: &Path) {
@@ -137,10 +140,10 @@ mod tests {
         let dir = TempDir::new();
         let kept = in_dir(&dir);
 
-        kept.keep(&recording(&[1, 2, 3, 4]));
-        kept.keep(&recording(&[5, -6]));
+        kept.keep(&recording(&[1, 2, 3, 4])).unwrap();
+        kept.keep(&recording(&[5, -6])).unwrap();
 
-        assert_eq!(kept.recording(), Some(recording(&[5, -6])));
+        assert_eq!(kept.recording(), Ok(Some(recording(&[5, -6]))));
         let file = dir.path().join("state/copper-dictate/failed-recording.wav");
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&file), 0o600);
@@ -155,21 +158,21 @@ mod tests {
     #[test]
     fn a_kept_recording_reads_back_in_another_keeper_of_the_same_file() {
         let dir = TempDir::new();
-        in_dir(&dir).keep(&recording(&[7, 8]));
+        in_dir(&dir).keep(&recording(&[7, 8])).unwrap();
 
-        assert_eq!(in_dir(&dir).recording(), Some(recording(&[7, 8])));
+        assert_eq!(in_dir(&dir).recording(), Ok(Some(recording(&[7, 8]))));
     }
 
     #[test]
     fn a_discarded_recording_is_gone_and_discarding_none_is_no_error() {
         let dir = TempDir::new();
         let kept = in_dir(&dir);
-        kept.keep(&recording(&[1]));
+        kept.keep(&recording(&[1])).unwrap();
 
         kept.discard();
         kept.discard();
 
-        assert_eq!(kept.recording(), None);
+        assert_eq!(kept.recording(), Ok(None));
         assert!(
             !dir.path()
                 .join("state/copper-dictate/failed-recording.wav")
@@ -178,34 +181,78 @@ mod tests {
     }
 
     #[test]
-    fn without_a_file_or_a_state_directory_there_is_no_recording() {
+    fn without_a_file_there_is_no_recording_and_without_a_state_directory_none_is_kept() {
         let dir = TempDir::new();
 
-        assert_eq!(in_dir(&dir).recording(), None);
+        assert_eq!(in_dir(&dir).recording(), Ok(None));
         let nowhere = KeptFile::new(None);
-        nowhere.keep(&recording(&[1]));
-        assert_eq!(nowhere.recording(), None);
+        assert_eq!(
+            nowhere.keep(&recording(&[1])),
+            Err("neither XDG_STATE_HOME nor HOME is set to an absolute path".to_owned())
+        );
+        assert_eq!(nowhere.recording(), Ok(None));
     }
 
     #[test]
-    fn a_file_that_is_no_recording_gives_none() {
+    fn a_file_that_is_no_recording_cannot_be_read_and_the_error_names_it() {
         let dir = TempDir::new();
         let file = dir.path().join("failed-recording.wav");
         fs::write(&file, "not audio").unwrap();
 
-        assert_eq!(KeptFile::new(Some(file)).recording(), None);
+        assert_eq!(
+            KeptFile::new(Some(file.clone())).recording(),
+            Err(format!(
+                "the kept recording {} is not a recording copper-dictate wrote",
+                file.display()
+            ))
+        );
+        assert!(file.exists(), "left for the user to look at");
     }
 
     #[test]
-    fn a_recording_that_cannot_be_kept_leaves_no_older_one_behind() {
+    fn a_file_that_cannot_be_read_gives_its_path_and_the_reason() {
+        let dir = TempDir::new();
+        let file = dir.path().join("failed-recording.wav");
+        fs::create_dir(&file).unwrap();
+
+        let error = KeptFile::new(Some(file.clone())).recording().unwrap_err();
+
+        let prefix = format!("cannot read the kept recording {}: ", file.display());
+        assert!(
+            error.starts_with(&prefix) && error.len() > prefix.len(),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_kept_says_why_and_leaves_no_older_one_behind() {
         let dir = TempDir::new();
         let file = dir.path().join("failed-recording.wav");
         let kept = KeptFile::new(Some(file.clone()));
-        kept.keep(&recording(&[1]));
+        kept.keep(&recording(&[1])).unwrap();
         fs::create_dir(file.with_extension("wav.part")).unwrap();
 
-        kept.keep(&recording(&[2]));
+        let error = kept.keep(&recording(&[2])).unwrap_err();
 
-        assert_eq!(kept.recording(), None);
+        assert!(
+            error.starts_with(&format!("{}: ", file.display())),
+            "{error}"
+        );
+        assert_eq!(kept.recording(), Ok(None));
+    }
+
+    #[test]
+    fn a_write_that_fails_after_the_partial_file_leaves_no_audio_behind() {
+        let dir = TempDir::new();
+        let file = dir.path().join("failed-recording.wav");
+        fs::create_dir_all(file.join("in the way")).unwrap();
+
+        assert!(
+            KeptFile::new(Some(file.clone()))
+                .keep(&recording(&[3]))
+                .is_err()
+        );
+
+        assert!(!file.with_extension("wav.part").exists());
     }
 }

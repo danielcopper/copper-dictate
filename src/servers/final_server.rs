@@ -8,7 +8,7 @@ use ureq::{Agent, Body};
 
 use crate::audio::wav;
 use crate::config::FinalServerConfig;
-use crate::session::{FinalServer, Recording, ServerFailure};
+use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 ///
@@ -90,8 +90,9 @@ fn unreachable(error: &impl ToString) -> ServerFailure {
 }
 
 impl FinalServer for HttpFinalServer {
-    fn transcribe(&self, recording: &Recording) -> Result<String, ServerFailure> {
-        let wav = wav::encode(&recording.samples).map_err(|error| unreachable(&error))?;
+    fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
+        let wav = wav::encode(&recording.samples)
+            .map_err(|error| NotTranscribed::NotSent(error.to_string()))?;
         let (content_type, body) = multipart(
             &self.config.model,
             self.config.vocabulary_prompt.as_deref(),
@@ -111,7 +112,7 @@ impl FinalServer for HttpFinalServer {
         let request = request.config().timeout_recv_response(Some(bound)).build();
         let mut response = match request.send(&body[..]) {
             Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse)) => {
-                return Err(ServerFailure::NoAnswer { seconds });
+                return Err(ServerFailure::NoAnswer { seconds }.into());
             }
             result => result.map_err(|error| unreachable(&error))?,
         };
@@ -120,12 +121,12 @@ impl FinalServer for HttpFinalServer {
             return Err(ServerFailure::Status {
                 status: status.as_u16(),
                 answer: error_answer(response.body_mut()),
-            });
+            }
+            .into());
         }
-        let answer = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| unreachable(&error))?;
+        let answer = response.body_mut().read_to_string().map_err(|error| {
+            ServerFailure::NoText(format!("the answer cannot be read: {error}"))
+        })?;
         let transcription: Transcription = serde_json::from_str(&answer)
             .map_err(|error| ServerFailure::NoText(error.to_string()))?;
         Ok(transcription.text)
@@ -206,7 +207,7 @@ mod tests {
         HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds, boundary_absent_from, multipart,
     };
     use crate::config;
-    use crate::session::{FinalServer, Recording, ServerFailure};
+    use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
     use crate::test_support::{
         Decoded, FakeHttpServer, HttpAnswer, Part, Request, TempDir, decode, final_server_config,
         read_request,
@@ -222,15 +223,11 @@ mod tests {
         HttpFinalServer::with_timeouts(final_server_config(url, None), timeouts)
     }
 
-    fn status(status: u16, answer: &str) -> ServerFailure {
-        ServerFailure::Status {
+    fn status(status: u16, answer: &str) -> NotTranscribed {
+        NotTranscribed::Server(ServerFailure::Status {
             status,
             answer: answer.to_owned(),
-        }
-    }
-
-    fn timed_out(result: &Result<String, ServerFailure>) -> bool {
-        matches!(result, Err(ServerFailure::Unreachable(reason)) if reason.contains("timeout"))
+        })
     }
 
     fn short_silence() -> Recording {
@@ -244,7 +241,7 @@ mod tests {
         server: HttpFinalServer,
         recording: Recording,
         limit: Duration,
-    ) -> Result<String, ServerFailure> {
+    ) -> Result<String, NotTranscribed> {
         let (sender, result) = mpsc::channel();
         thread::spawn(move || {
             let _ = sender.send(server.transcribe(&recording));
@@ -366,7 +363,10 @@ mod tests {
             })
             .unwrap_err();
 
-        assert!(matches!(error, ServerFailure::NoText(_)), "{error:?}");
+        assert!(
+            matches!(error, NotTranscribed::Server(ServerFailure::NoText(_))),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -385,7 +385,10 @@ mod tests {
         });
 
         assert!(
-            matches!(result, Err(ServerFailure::Unreachable(_))),
+            matches!(
+                result,
+                Err(NotTranscribed::Server(ServerFailure::Unreachable(_)))
+            ),
             "{result:?}"
         );
     }
@@ -447,7 +450,7 @@ mod tests {
 
     /// Sends two seconds of audio to a server that never answers: the failure and how long
     /// the client waited, in shortened seconds.
-    fn waited_for_no_answer(server_config: &str) -> (ServerFailure, f64) {
+    fn waited_for_no_answer(server_config: &str) -> (NotTranscribed, f64) {
         let url = server_that_never_answers();
         let dir = TempDir::new();
         let config_path = write_config(&dir, &url, server_config);
@@ -477,7 +480,10 @@ mod tests {
     fn a_server_that_never_answers_fails_after_thirty_seconds_plus_the_recordings_length() {
         let (failure, waited) = waited_for_no_answer("");
 
-        assert_eq!(failure, ServerFailure::NoAnswer { seconds: 32 });
+        assert_eq!(
+            failure,
+            NotTranscribed::Server(ServerFailure::NoAnswer { seconds: 32 })
+        );
         assert!(
             (32.0..40.0).contains(&waited),
             "waited {waited} shortened seconds"
@@ -488,7 +494,10 @@ mod tests {
     fn a_server_that_never_answers_fails_after_the_configured_seconds_plus_the_recordings_length() {
         let (failure, waited) = waited_for_no_answer("answer_timeout_seconds = 5\n");
 
-        assert_eq!(failure, ServerFailure::NoAnswer { seconds: 7 });
+        assert_eq!(
+            failure,
+            NotTranscribed::Server(ServerFailure::NoAnswer { seconds: 7 })
+        );
         assert!(
             (7.0..15.0).contains(&waited),
             "waited {waited} shortened seconds"
@@ -529,11 +538,14 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        assert!(timed_out(&result), "{result:?}");
+        assert!(
+            matches!(&result, Err(NotTranscribed::Server(ServerFailure::Unreachable(reason))) if reason.contains("timeout")),
+            "{result:?}"
+        );
     }
 
     #[test]
-    fn an_answer_that_stops_halfway_times_out() {
+    fn an_answer_that_stops_halfway_times_out_as_an_answer_without_a_transcription() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         thread::spawn(move || {
@@ -555,7 +567,14 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        assert!(timed_out(&result), "{result:?}");
+        assert!(
+            matches!(
+                &result,
+                Err(NotTranscribed::Server(ServerFailure::NoText(reason)))
+                    if reason.starts_with("the answer cannot be read: ") && reason.contains("timeout")
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]

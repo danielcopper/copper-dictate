@@ -128,7 +128,7 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     );
     thread::spawn({
         let session = Arc::clone(&session);
-        move || daemon::serve_retries(&retries, &session)
+        move || daemon::serve_retries(&retries, &session, &mut io::stderr())
     });
     log::eprint(format_args!("listening at {}", socket.display()));
     daemon::serve(&listener, &session);
@@ -238,7 +238,7 @@ mod tests {
 
     fn final_server_failed(failure: &Notice) -> Option<&ServerFailure> {
         match failure {
-            Notice::Failed(Failure::FinalServer(failure)) => Some(failure),
+            Notice::Failed(Failure::FinalServer { failure, .. }) => Some(failure),
             Notice::Refused(_) | Notice::Failed(_) | Notice::Retrying => None,
         }
     }
@@ -250,9 +250,10 @@ mod tests {
 
         assert!(matches!(
             daemon.dictate(),
-            Outcome::Done(Err(NoText::Failed(Failure::FinalServer(
-                ServerFailure::Unreachable(_)
-            ))))
+            Outcome::Done(Err(NoText::Failed(Failure::FinalServer {
+                failure: ServerFailure::Unreachable(_),
+                kept: Ok(()),
+            })))
         ));
 
         assert_eq!(daemon.inserted(), Vec::<String>::new());
@@ -346,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn with_the_notifications_turned_off_a_failure_shows_none_and_retry_still_inserts_the_text() {
+    fn with_the_notifications_turned_off_retry_still_inserts_and_prints_the_final_text() {
         let fake = FakeHttpServer::start(vec![
             (503, "down".to_owned()),
             (200, r#"{"text":"retried"}"#.to_owned()),
