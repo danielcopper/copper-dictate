@@ -18,7 +18,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 > **Pre-1.0 (v0.x).** Only the final text works yet: a daemon records from the default microphone when you press Meta+H
 > (or run `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the
-> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. The live preview and the overlay are planned, not
+> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. When the transcription server fails, a desktop
+> notification says why and the recording is kept for a retry. The live preview and the overlay are planned, not
 > features.
 
 ---
@@ -39,11 +40,14 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   a last sentence the model repeats is kept once
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
+- **A retry instead of a lost dictation** — when the transcription server cannot be reached or answers with an error,
+  nothing is inserted, a desktop notification names the server and the reason, and the recording is kept until
+  `copper-dictate retry` or the notification's Retry action sends it again; other failures notify too
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
   configured endpoint (proxy variables are ignored, redirects are not followed), and the recording is dropped once its
-  text is back
+  text is back, or kept on disk for a retry when the server failed
 
 ## Planned
 
@@ -62,12 +66,16 @@ model = "primeline/whisper-large-v3-turbo-german"
 # api_key_file = "/home/me/.config/copper-dictate/final.key"
 # terms = ["Claude Code", "copper-dictate"] # names and technical terms, spelled as they must appear in the text
 # replacements = [{ from = "Cloud Code", to = "Claude Code" }] # recurring misrecognitions and what replaces them
+# answer_timeout_seconds = 30 # how long the server may take to answer, beyond the recording's length; 30 when left out
 
 [recording]
 max_seconds = 900 # a recording stops by itself after this long; 15 minutes when left out
 
 [insertion]
 restore_timeout_ms = 1000 # the previous clipboard comes back after this long when nothing pastes; 1000 when left out
+
+[notifications]
+enabled = true # a desktop notification for every failed dictation; true when left out
 ```
 
 The endpoint is the full URL, `http` or `https`. The API key never goes into this file. It is read from the file
@@ -105,12 +113,13 @@ copper-dictate daemon   # or by hand; it stops at once, naming the path and the 
 copper-dictate toggle   # start a recording (Meta+H)
 copper-dictate toggle   # stop it; inserts the final text at the cursor and prints it (Meta+H, which only inserts)
 copper-dictate cancel   # or discard the running dictation instead (Meta+Shift+H)
+copper-dictate retry    # send the kept recording of a dictation the final server failed again; inserts and prints its text
 ```
 
-`toggle` and `cancel` talk to the daemon over `$XDG_RUNTIME_DIR/copper-dictate/daemon.sock`. A recording that reaches
-`max_seconds` stops the microphone and waits: nothing is sent and nothing is inserted until the next `toggle`, which
-transcribes and inserts it like a normal stop, so the text lands where you are when you stop; a `cancel` discards it
-instead. The text, or the error, of a `toggle` that was interrupted before it arrived is printed by the next `toggle`
+`toggle`, `cancel` and `retry` talk to the daemon over `$XDG_RUNTIME_DIR/copper-dictate/daemon.sock`. A recording that
+reaches `max_seconds` stops the microphone and waits: nothing is sent and nothing is inserted until the next `toggle`,
+which transcribes and inserts it like a normal stop, so the text lands where you are when you stop; a `cancel` discards
+it instead. The text, or the error, of a `toggle` that was interrupted before it arrived is printed by the next `toggle`
 instead of starting a new recording; when that `toggle` runs with `--no-print`, as from a shortcut, the text is not
 printed. A microphone glitch the audio stack recovers from (an overrun, a device change) does not end the recording; the
 `toggle` that takes its text also warns on stderr how often the microphone glitched, with or without `--no-print`. A
@@ -118,10 +127,10 @@ refused real-time priority loses no audio and is only logged. Any other micropho
 request, the daemon finds the speech in the recording with `earshot`, a small voice-activity model that runs on your
 machine, and keeps 300 ms before the first and after the last speech; pauses between sentences stay. A recording in
 which it hears no speech is not sent, nothing is inserted, and `toggle` says that no speech was heard and exits
-non-zero. The final server gets twice the length of the trimmed audio to answer, at least ten minutes; a server that
-takes longer fails the dictation. The daemon opens the microphone at 16 kHz where the device offers that with a 16-bit,
-32-bit or float sample format, and resamples the device's default configuration otherwise; it logs the configuration it
-opened at the start of each recording.
+non-zero. The final server gets `answer_timeout_seconds` (30 by default) plus the length of the trimmed audio to answer;
+a server that takes longer fails the dictation. The daemon opens the microphone at 16 kHz where the device offers that
+with a 16-bit, 32-bit or float sample format, and resamples the device's default configuration otherwise; it logs the
+configuration it opened at the start of each recording.
 
 `cancel` discards the running dictation. During the recording the microphone stops and nothing is sent. During the
 transcription the request runs to its end, but its final text is neither inserted nor printed, and the `toggle` that
@@ -129,6 +138,28 @@ stopped the recording says the dictation was cancelled and exits non-zero. A new
 cancel. With no dictation to cancel, `cancel` says so and exits non-zero. A text kept for the next `toggle` is no
 dictation to cancel: `cancel` says there is nothing to cancel, and that `toggle` still prints it, unless it runs with
 `--no-print`.
+
+### Failures and retry
+
+When the final server cannot be reached, answers with an error, does not answer in time or answers without a text,
+nothing is inserted and the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/failed-recording.wav`
+(`~/.local/state/copper-dictate/` when the variable is unset), a file only your user can read. `copper-dictate retry`
+sends it to the final server again and, like the stopping `toggle`, inserts the final text at the cursor of the window
+that has the focus then and prints it unless run with `--no-print`; a successful retry deletes the file. One recording
+is kept at a time: the next failure of the final server replaces it, a later successful dictation leaves it alone, and
+it has no expiry, also across restarts of the daemon; delete the file to discard it. A retry that fails again keeps it,
+and so does a `cancel` during a retry, which discards only that attempt. A retry during a recording or a transcription
+is refused; without a kept recording, `retry` says there is nothing to retry and exits non-zero. No shortcut runs
+`retry`.
+
+Every failed dictation and every refused `toggle` or `retry` also shows a desktop notification: the final server failing
+(named by the host and port of the endpoint, with the reason, and the status of an HTTP error), the microphone failing,
+delivering no audio or not starting, and a `toggle` while a transcription runs. Only a failure of the final server
+offers a Retry action, which does what `copper-dictate retry` does without printing; that notification closes once its
+recording is retried or replaced. A recording without speech is no failure and shows none, and neither does a `retry`
+with nothing to retry; the Retry action then says so in the daemon's log. `enabled = false` in `[notifications]` turns
+the notifications off; `retry` works all the same. Without a session bus, the daemon says at start that it cannot show
+notifications and dictates on; a notification the desktop does not take is named on stderr.
 
 ### Shortcuts and autostart
 
@@ -147,11 +178,12 @@ session (`graphical-session.target`), stops with it, and restarts after a crash.
 `install-desktop` checks that the daemon runs; when it does not, for one with an incomplete configuration, the run fails
 and names `journalctl --user -u copper-dictate.service`, which shows the daemon's log. Once the unit runs the daemon, a
 change to `config.toml` takes effect after `systemctl --user restart copper-dictate`. Started this way, the daemon does
-not see your shell's environment, so give it the API key with `api_key_file`. Until notifications arrive, what `toggle`
-and `cancel` report when a shortcut runs them (their status messages, such as that a recording started or a dictation
-was cancelled, warnings and errors) goes only to the user journal, `journalctl --user`. No dictated text reaches the
-journal that way: `--no-print` keeps the final text off `toggle`'s output, so until copper-dictate keeps the recording
-for a retry, a final text that could not be inserted is nowhere.
+not see your shell's environment, so give it the API key with `api_key_file`. What `toggle` and `cancel` report when a
+shortcut runs them (their status messages, such as that a recording started or a dictation was cancelled, warnings and
+errors) goes to the user journal, `journalctl --user`; a failed dictation and a refused `toggle` also show a desktop
+notification. No dictated text reaches the journal that way: `--no-print` keeps the final text off `toggle`'s output. A
+final text that could not be inserted at the cursor is then nowhere; a dictation the final server failed is kept for
+`retry` instead.
 
 ### Insertion at the cursor
 
@@ -190,13 +222,15 @@ mise run gate    # most of CI's checks, run locally (the list: mise.toml)
 
 The client is one binary crate, its modules grouped by role. `src/session.rs` is the core, the platform-independent
 logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono) and the
-speech detection that finds where to cut the silence, `src/servers/` the clients of the servers (today the final
-server's, with its WAV encoding), `src/platform/` the platform parts (today the insertion on KDE Plasma: the clipboard
-through `ext-data-control`, the remote-desktop portal and its emulated keyboard, and which clipboard contents are kept
-and when they come back; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry
-and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle`
-and `cancel` in `src/daemon/protocol.rs` and the client of those two commands in `src/daemon/client.rs`. The
-configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top.
+speech detection that finds where to cut the silence, and the file that keeps the recording of a dictation the final
+server failed, `src/servers/` the clients of the servers (today the final server's, with its WAV encoding),
+`src/platform/` the platform parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the
+remote-desktop portal and its emulated keyboard, and which clipboard contents are kept and when they come back; the
+desktop notifications of failures and their Retry action; and the setup `install-desktop` runs on KDE Plasma, which
+writes the shortcuts' desktop entry and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the
+socket protocol it shares with `toggle`, `cancel` and `retry` in `src/daemon/protocol.rs` and the client of those three
+commands in `src/daemon/client.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines
+(`log.rs`) sit at the top.
 
 ## License
 

@@ -25,6 +25,10 @@ The accurate text of a whole recording, computed once by the final server when t
 at the cursor.\
 _Avoid_: final transcript, result
 
+**Retry**:\
+Sending the recording of a dictation whose final text failed to the final server again, and inserting the final text it
+returns. The recording is kept for it until a retry succeeds or the next failed dictation replaces it.
+
 ### Servers
 
 **Live server**:\

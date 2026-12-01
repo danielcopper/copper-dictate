@@ -28,22 +28,31 @@ You should receive a response within 7 days.
 
 copper-dictate runs as a daemon under your user and records from the default microphone only between two `toggle` calls.
 
-- **Audio** stays in memory for the current dictation only and is never written to disk. When the recording stops, it is
-  trimmed to its speech and sent once, as 16 kHz mono WAV, to the transcription endpoint in your configuration, and
-  dropped once the answer is back; a recording without speech is not sent. The request also carries the vocabulary
-  prompt built from `terms`, when the configuration lists any. A recording that reaches `max_seconds` stops the
-  microphone and waits in memory until the next `toggle` sends it or a `cancel` drops it.
+- **Audio** stays in memory for the current dictation and is written to disk only when the final server fails. When the
+  recording stops, it is trimmed to its speech and sent, as 16 kHz mono WAV, to the transcription endpoint in your
+  configuration, and dropped once its text is back; a recording without speech is not sent. When the request fails (the
+  server cannot be reached, answers with an error, does not answer in time or without a text), the audio sent is kept as
+  `$XDG_STATE_HOME/copper-dictate/failed-recording.wav` (`~/.local/state/copper-dictate/` when the variable is unset), a
+  file and directory only your user can open, so that `retry` can send it again, also after a restart. It lies there
+  until a retry succeeds or the next failure of the final server replaces it; it has no expiry, and deleting the file
+  discards it. The request also carries the vocabulary prompt built from `terms`, when the configuration lists any. A
+  recording that reaches `max_seconds` stops the microphone and waits in memory until the next `toggle` sends it or a
+  `cancel` drops it.
 - **Network connections** go to that endpoint only: proxy variables are ignored, redirects are not followed, and there
   is no telemetry. With an `http://` endpoint, the audio, the vocabulary prompt and the key travel unencrypted.
 - **The API key** is read from the file `api_key_file` names or from `COPPER_DICTATE_FINAL_API_KEY`, never from
   `config.toml`, and is sent only as the `Authorization` header of that request.
-- **The socket** between `toggle`, `cancel` and the daemon lies in `$XDG_RUNTIME_DIR/copper-dictate/`, a directory only
-  your user can open. The final text, or the error that ended the dictation, goes to the `toggle` that asked for it; the
-  daemon keeps it only until a `toggle` takes it.
+- **The socket** between `toggle`, `cancel`, `retry` and the daemon lies in `$XDG_RUNTIME_DIR/copper-dictate/`, a
+  directory only your user can open. The final text, or the error that ended the dictation, goes to the `toggle` or
+  `retry` that asked for it; the daemon keeps it only until a `toggle` takes it.
 - **The user journal** gets what the shortcuts' `toggle` and `cancel` report: status messages (a recording started, a
   dictation cancelled), warnings and errors. No dictated text reaches it through them, since the shortcuts run
-  `toggle --no-print`; until copper-dictate keeps the recording for a retry, a final text that could not be inserted is
-  then nowhere. A `toggle` you run yourself prints the final text on stdout.
+  `toggle --no-print`; a final text that could not be inserted is then nowhere, while a dictation the final server
+  failed is kept for `retry` as above. A `toggle` or `retry` you run yourself prints the final text on stdout.
+- **Desktop notifications** go over the session bus to the desktop's notification service
+  (`org.freedesktop.Notifications`), which may keep them in its history: why a dictation failed or a `toggle` was
+  refused, with the final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer. They
+  carry no dictated text. `enabled = false` in `[notifications]` turns them off.
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after
