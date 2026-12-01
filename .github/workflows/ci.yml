@@ -64,7 +64,7 @@ jobs:
 
       - *alsa
 
-      # The label's tests shape text in the font fontconfig picks, as the overlay does.
+      # The label's test shapes text in the font fontconfig picks, as the overlay does.
       - name: Install fontconfig and a font
         run: sudo apt-get install --yes --no-install-recommends fontconfig fonts-dejavu-core
 

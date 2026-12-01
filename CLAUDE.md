@@ -48,7 +48,7 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
 
 - **Setup** `mise run setup` (the toolchain from `rust-toolchain.toml`, the cargo tools and deno from `mise.toml`, and
   `core.hooksPath .githooks`; building also needs the ALSA development files and pkg-config: `libasound2-dev` and
-  `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font: `fontconfig` and `fonts-dejavu-core`) ·
+  `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font, which README.md's Development names) ·
   **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests in `tests/`, the audio
   the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage**
   `mise run coverage` → `lcov.info`.
