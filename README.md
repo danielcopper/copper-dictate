@@ -18,9 +18,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 > **Pre-1.0 (v0.x).** Only the final text works yet: a daemon records from the default microphone when you press Meta+H
 > (or run `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the
-> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. When the transcription server fails, a desktop
-> notification says why and the recording is kept for a retry. The live preview and the overlay are planned, not
-> features.
+> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. Meanwhile an overlay at the bottom of the screen
+> shows that the microphone records, the time left near the recording limit and that the final text follows. When the
+> transcription server fails, a desktop notification says why and the recording is kept for a retry. The live preview is
+> planned, not a feature.
 
 ---
 
@@ -44,6 +45,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   nothing is inserted, a desktop notification names the server and the reason, and the recording is kept until
   `copper-dictate retry` or the notification's Retry action sends it again (the Retry action puts the text on the
   clipboard, since clicking it takes the focus); other failures notify too
+- **An overlay on KDE Plasma (Wayland)** — while you dictate, a small pill at the bottom of the screen shows a sound
+  wave of your voice, counts down the last minute before the recording limit, says when the limit stopped the microphone
+  and when the final text is on the way; it takes neither focus nor clicks, and a missing overlay never stops a
+  dictation
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -52,8 +57,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 ## Planned
 
-- **Live preview** — the text appears while you speak, from a self-hosted realtime WebSocket server
-- **An overlay** — KDE Plasma first, behind an interface
+- **Live preview** — the text appears in the overlay while you speak, from a self-hosted realtime WebSocket server
+- **Overlays for other desktops** — behind the same protocol as the KDE Plasma one
 
 ## Usage
 
@@ -232,6 +237,21 @@ dictation opens a new one with the saved token. Plasma shows no "End" for this s
 ends when the daemon stops. After the portal ended the session itself (when it restarts, for one) or the permission was
 denied, also at the daemon's start, the daemon deletes the token, so the next dictation shows the dialog again, after a
 restart of the daemon as well.
+
+### Overlay
+
+While a dictation runs on KDE Plasma (Wayland), a small pill shows at the bottom centre of the active screen, 24 px
+above the panel. White bars follow the microphone's loudness; one minute before `max_seconds` (halfway for a limit under
+two minutes) they turn orange and the time left counts down beside them; at the limit a flat orange line and "Limit
+reached" say that the microphone stopped; blue bars that swell from the middle say that the final text follows. The pill
+sinks out once the text is inserted, the dictation is cancelled or it fails. It takes neither the keyboard focus nor a
+click, so typing and clicks reach the window beneath. A retry shows no overlay.
+
+The overlay is a process of its own, `copper-dictate overlay`, that the daemon starts with itself and feeds the events
+[docs/overlay-protocol.md](docs/overlay-protocol.md) describes on its standard input; it ends with the daemon. When it
+cannot start or ends, the daemon says so on stderr, the dictation goes on without it, and the next dictation starts it
+again. Its text is in Plasma's UI font, which it finds with `fc-match` (fontconfig); without a font it shows the wave
+alone. Without a Wayland session there is no overlay.
 
 ## Development
 
