@@ -1,9 +1,9 @@
 # Overlay protocol
 
-The overlay is a process of its own: the daemon starts `copper-dictate overlay` when it starts itself and writes the
-overlay's events to that process's standard input. A dictation that starts while the overlay process is gone (it could
-not start, or it ended) starts it again. Nothing else feeds the overlay: there is no socket, and the end of its standard
-input tells the overlay that the daemon is gone, so it ends too (#14, D1, D4 and D5).
+The overlay is a process of its own: the daemon, in a Wayland session, starts `copper-dictate overlay` when it starts
+itself and writes the overlay's events to that process's standard input. A dictation that starts while the overlay
+process is gone (it could not start, or it ended) starts it again. Nothing else feeds the overlay: there is no socket,
+and the end of its standard input tells the overlay that the daemon is gone, so it ends too (#14, D1, D4 and D5).
 
 ## Framing
 
@@ -19,7 +19,7 @@ table lists them. An overlay skips a line it cannot read and goes on with the ne
 | `level`        | `dbfs`: number          | About 30 times a second while the microphone records (`recording`, `limit_near`).                |
 | `limit_near`   | `seconds`: whole number | The recording limit is near; `seconds` is the time left, rounded up.                             |
 | `at_limit`     | none                    | The microphone stopped at the recording limit; the dictation waits for a `toggle` or a `cancel`. |
-| `transcribing` | none                    | The recording went to the final server; the final text is on the way.                            |
+| `transcribing` | none                    | A `toggle` stopped the recording; its final text is on the way, unless it holds no speech.       |
 | `done`         | none                    | The dictation ended: its final text is inserted, or it held no speech.                           |
 | `cancelled`    | none                    | A `cancel` discarded the dictation.                                                              |
 | `failed`       | none                    | The dictation failed: the recording, or the final server.                                        |

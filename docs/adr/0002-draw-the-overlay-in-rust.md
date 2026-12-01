@@ -34,8 +34,8 @@ font fontconfig picks for Plasma's UI font.
 - **QML hosted by a Rust binary through cxx-qt.** Not adopted: it needs Qt's development files to build, which the
   development machine (SteamOS) lacks, so the gate could not build it there, and it adds a C++ toolchain to CI and the
   release.
-- **QML run by `qml6` alone.** Not adopted: QML has no Unix-socket client, only WebSockets over TCP, so it could not
-  read the daemon's events without a server in between.
+- **QML run by `qml6` alone.** Not adopted: QML has no way to read a stream, neither standard input nor a Unix socket,
+  only WebSockets over TCP, so it could not read the daemon's events without a server in between.
 
 ## Consequences
 
