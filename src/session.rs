@@ -2222,12 +2222,12 @@ mod tests {
     }
 
     /// Hands out how each insertion ends, for the test to say when it pastes.
-    struct HeldInsertion(Mutex<Sender<Sender<bool>>>);
+    struct HeldInsertion(Sender<Sender<bool>>);
 
     impl Insertion for HeldInsertion {
         fn insert(&self, _text: String) -> Inserted {
             let (pasted, inserted) = Inserted::channel();
-            self.0.lock().unwrap().send(pasted).unwrap();
+            self.0.send(pasted).unwrap();
             inserted
         }
     }
@@ -2240,7 +2240,7 @@ mod tests {
         let session = Session::new(
             Parts {
                 kept: Box::new(kept.clone()),
-                insertion: Box::new(HeldInsertion(Mutex::new(insertions))),
+                insertion: Box::new(HeldInsertion(insertions)),
                 ..parts(
                     Box::new(microphone),
                     Box::new(FakeFinalServer::answering(&[Ok("retried"), Err("down")])),
@@ -2318,7 +2318,7 @@ mod tests {
             Session::new(
                 Parts {
                     kept: Box::new(kept.clone()),
-                    insertion: Box::new(HeldInsertion(Mutex::new(insertions))),
+                    insertion: Box::new(HeldInsertion(insertions)),
                     notifier,
                     ..parts(
                         Box::new(microphone),
