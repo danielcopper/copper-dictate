@@ -61,10 +61,10 @@ trait Desktop: Send + 'static {
     fn close(&mut self, id: u32) -> zbus::Result<()>;
 }
 
-/// The desktop notification of every failed dictation and every refused toggle or retry; a
-/// failure of the final server whose recording is kept, a retry whose final text was not
-/// pasted and a recording kept at the daemon's start offer a retry, which the receiver of
-/// [`start`] gets.
+/// The desktop notification of every failed dictation and every refused toggle or retry, and of
+/// the clipboard a retry from the notification put its final text on; a failure of the final
+/// server whose recording is kept, a retry whose final text could not be copied and a recording
+/// kept at the daemon's start offer a retry, which the receiver of [`start`] gets.
 struct Notifications {
     server: String,
     commands: Sender<Command>,
@@ -90,9 +90,13 @@ impl Notifier for Notifications {
         self.send(Command::Show(unreadable(reason)));
     }
 
-    fn not_inserted(&self) {
+    fn copied(&self) {
+        self.send(Command::Show(copied()));
+    }
+
+    fn not_copied(&self, reason: &str) {
         self.send(Command::CloseRetry);
-        self.send(Command::Show(not_inserted()));
+        self.send(Command::Show(not_copied(reason)));
     }
 
     fn kept(&self) {
@@ -125,7 +129,9 @@ impl Notifier for NoNotifications {
 
     fn unreadable(&self, _reason: &str) {}
 
-    fn not_inserted(&self) {}
+    fn copied(&self) {}
+
+    fn not_copied(&self, _reason: &str) {}
 
     fn kept(&self) {}
 }
@@ -246,10 +252,20 @@ fn unreadable(reason: &str) -> Message {
     )
 }
 
-fn not_inserted() -> Message {
+fn copied() -> Message {
     message(
-        "Retry not inserted",
-        &format!("The final text may not have reached the cursor. {RETRY_OFFER}"),
+        "Final text copied",
+        "The retried final text is on the clipboard: paste it with Ctrl+V.",
+        false,
+    )
+}
+
+fn not_copied(reason: &str) -> Message {
+    message(
+        "Final text not copied",
+        &format!(
+            "The retried final text could not be put on the clipboard: {reason}. {RETRY_OFFER}"
+        ),
         true,
     )
 }
@@ -640,19 +656,45 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_whose_text_was_not_inserted_says_the_recording_is_kept_and_offers_the_retry_again() {
+    fn a_retried_text_on_the_clipboard_is_notified_with_ctrl_v_and_without_the_retry() {
         let shows = Shows::new();
         shows.server_failed();
         shows.notifications.retrying();
 
-        shows.notifications.not_inserted();
+        shows.notifications.copied();
 
-        let message = shows.messages(2).pop().unwrap();
-        assert_eq!(message.summary, "Retry not inserted");
+        let calls = shows.calls(3);
+        assert_eq!(calls[1], Call::Close(101));
+        let Call::Show(message) = &calls[2] else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(message.summary, "Final text copied");
         assert_eq!(
             message.body,
-            "The final text may not have reached the cursor. The recording is kept: Retry, or \
-             `copper-dictate retry`, sends it again."
+            "The retried final text is on the clipboard: paste it with Ctrl+V."
+        );
+        assert!(!message.retry);
+        assert!(!shows.shown.offers_retry(102));
+    }
+
+    #[test]
+    fn a_retried_text_not_copied_gives_the_reason_says_the_recording_is_kept_and_offers_the_retry()
+    {
+        let shows = Shows::new();
+        shows.server_failed();
+        shows.notifications.retrying();
+
+        shows
+            .notifications
+            .not_copied("the compositor ended the clipboard device");
+
+        let message = shows.messages(2).pop().unwrap();
+        assert_eq!(message.summary, "Final text not copied");
+        assert_eq!(
+            message.body,
+            "The retried final text could not be put on the clipboard: the compositor ended the \
+             clipboard device. The recording is kept: Retry, or `copper-dictate retry`, sends it \
+             again."
         );
         assert!(message.retry);
         wait_until(|| shows.shown.offers_retry(102));
@@ -662,11 +704,11 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_not_inserted_closes_a_notification_that_still_offers_the_retry() {
+    fn a_retried_text_not_copied_closes_a_notification_that_still_offers_the_retry() {
         let shows = Shows::new();
         shows.server_failed();
 
-        shows.notifications.not_inserted();
+        shows.notifications.not_copied("no seat");
 
         let calls = shows.calls(3);
         assert_eq!(calls[1], Call::Close(101));
@@ -781,8 +823,9 @@ mod tests {
         shows.notifications.failed(&Failure::NoAudio);
         shows.notifications.refused(&Refusal::Busy(Busy::Recording));
         shows.notifications.kept();
+        shows.notifications.copied();
 
-        let messages = shows.messages(4);
+        let messages = shows.messages(5);
 
         let written = desktop_entry_path(Path::new("/data"));
         assert_eq!(
@@ -802,7 +845,7 @@ mod tests {
     fn a_notification_that_offers_the_retry_does_not_expire_and_is_resident() {
         let shows = Shows::new();
         shows.server_failed();
-        shows.notifications.not_inserted();
+        shows.notifications.not_copied("no seat");
         shows.notifications.kept();
 
         let messages = shows.messages(3);
@@ -831,8 +874,9 @@ mod tests {
             kept: Err("no room".to_owned()),
         });
         shows.notifications.unreadable("permission denied");
+        shows.notifications.copied();
 
-        let messages = shows.messages(4);
+        let messages = shows.messages(5);
 
         for message in &messages {
             assert!(!message.retry, "{message:?}");

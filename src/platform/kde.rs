@@ -15,7 +15,7 @@ use crate::platform::contents::{self, Previous, RestoreClock, Snapshot};
 use crate::platform::data_control::{Clipboard, ClipboardError, Incoming, SELECTIONS, Selection};
 use crate::platform::keyboard::{Keyboard, KeyboardError};
 use crate::platform::remote_desktop::{self, PortalError, RemoteDesktop, Started};
-use crate::session::{Inserted, Insertion};
+use crate::session::{Copying, Insertion};
 use crate::xdg;
 
 #[derive(Debug, Error)]
@@ -44,51 +44,61 @@ impl PasteError {
 #[derive(Debug, Error)]
 enum Trouble {
     #[error(
-        "cannot insert this final text at the cursor: {0}; it reaches only {output}, {kept}, and \
-         the next dictation tries again",
-        output = platform::PRINTING_OUTPUT,
-        kept = platform::RETRY_KEEPS
+        "cannot insert this final text at the cursor: {0}; it reaches only {output}, and the next \
+         dictation tries again",
+        output = platform::PRINTING_OUTPUT
     )]
     NotPasted(PasteError),
     #[error(
         "the paste key was sent, but then {0}; if the final text is not at the cursor, only \
-         {output} has it, and {kept}",
-        output = platform::PRINTING_OUTPUT,
-        kept = platform::RETRY_KEEPS
+         {output} has it",
+        output = platform::PRINTING_OUTPUT
     )]
     AfterTheKey(PasteError),
     #[error("the {0}'s previous contents do not come back after the insertion: {1}")]
     NotRestored(Selection, ClipboardError),
 }
 
-impl Trouble {
-    /// Whether the final text may not be at the cursor.
-    fn may_be_missing(&self) -> bool {
-        matches!(self, Self::NotPasted(_) | Self::AfterTheKey(_))
-    }
-}
+const STOPPED: &str = "the insertion at the cursor has stopped; the user journal says why";
 
-/// A final text, and where the insertion says whether it was pasted.
-type Pasting = (String, Sender<bool>);
+enum Job {
+    Paste(String),
+    /// Leaves the text on the clipboard, and answers whether it is there.
+    Copy(String, Sender<Result<(), String>>),
+}
 
 /// Inserts by pasting: the final text goes to the clipboard and the primary selection, the
-/// paste key is sent, and the previous contents come back.
+/// paste key is sent, and the previous contents come back. A copy goes to the clipboard alone
+/// and stays there.
+#[derive(Clone)]
 pub(crate) struct Paste {
-    texts: Sender<Pasting>,
-    wake: Mutex<PipeWriter>,
+    jobs: Sender<Job>,
+    wake: Arc<Mutex<PipeWriter>>,
 }
 
-impl Insertion for Paste {
-    fn insert(&self, text: String) -> Inserted {
-        let (pasted, inserted) = Inserted::channel();
-        if self.texts.send((text, pasted)).is_ok() {
+impl Paste {
+    fn send(&self, job: Job) {
+        if self.jobs.send(job).is_ok() {
             let _ = self
                 .wake
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .write(&[1]);
         }
-        inserted
+    }
+}
+
+impl Insertion for Paste {
+    fn insert(&self, text: String) {
+        self.send(Job::Paste(text));
+    }
+}
+
+impl Copying for Paste {
+    fn copy(&self, text: String) -> Result<(), String> {
+        let (copied, answer) = mpsc::channel();
+        self.send(Job::Copy(text, copied));
+        answer.recv().unwrap_or_else(|_| Err(STOPPED.to_owned()))
     }
 }
 
@@ -101,7 +111,7 @@ pub(crate) fn start(config: &InsertionConfig, token_file: Option<PathBuf>) -> io
         woken,
         wake: wake.try_clone()?,
     };
-    let (texts, received) = mpsc::channel();
+    let (jobs, received) = mpsc::channel();
     thread::Builder::new()
         .name("insertion".to_owned())
         .spawn(move || {
@@ -109,15 +119,15 @@ pub(crate) fn start(config: &InsertionConfig, token_file: Option<PathBuf>) -> io
             run(worker, &received);
         })?;
     Ok(Paste {
-        texts,
-        wake: Mutex::new(wake),
+        jobs,
+        wake: Arc::new(Mutex::new(wake)),
     })
 }
 
 /// Opens the clipboard and the remote control session at the start, where the portal asks
 /// or notifies; a final text that ends meanwhile is not inserted, as the focus may have moved
-/// on by then.
-fn run<D: Desktop>(mut worker: Worker<D>, texts: &Receiver<Pasting>) {
+/// on by then, while a copy asked for meanwhile is made.
+fn run<D: Desktop>(mut worker: Worker<D>, jobs: &Receiver<Job>) {
     if let Err(error) = worker.open() {
         if !error.asks_again() {
             platform::cannot_insert(error);
@@ -128,7 +138,13 @@ fn run<D: Desktop>(mut worker: Worker<D>, texts: &Receiver<Pasting>) {
             "the insertion at the cursor did not start: {error}; the next dictation asks again"
         ));
     }
-    let missed = texts.try_iter().count();
+    let mut missed = 0;
+    for job in jobs.try_iter() {
+        match job {
+            Job::Paste(_) => missed += 1,
+            Job::Copy(text, copied) => worker.copy(&text, &copied),
+        }
+    }
     if missed > 0 {
         log::eprint(format_args!(
             "final texts not inserted because they ended before the insertion was ready: {missed}"
@@ -145,11 +161,14 @@ fn run<D: Desktop>(mut worker: Worker<D>, texts: &Receiver<Pasting>) {
                 "the insertion at the cursor stopped: {error}; the next dictation starts it again"
             )),
         }
-        for (text, pasted) in texts.try_iter() {
-            let troubles = worker.insert(&text);
-            let _ = pasted.send(!troubles.iter().any(Trouble::may_be_missing));
-            for trouble in troubles {
-                log::eprint(format_args!("{trouble}"));
+        for job in jobs.try_iter() {
+            match job {
+                Job::Paste(text) => {
+                    for trouble in worker.insert(&text) {
+                        log::eprint(format_args!("{trouble}"));
+                    }
+                }
+                Job::Copy(text, copied) => worker.copy(&text, &copied),
             }
         }
     }
@@ -217,11 +236,7 @@ impl<D: Desktop> Worker<D> {
     }
 
     fn open(&mut self) -> Result<(&mut D, &mut D::Clipboard, &mut D::Keyboard), PasteError> {
-        let clipboard = match self.clipboard.take() {
-            Some(clipboard) => clipboard,
-            None => self.desktop.connect_clipboard()?,
-        };
-        let clipboard = self.clipboard.insert(clipboard);
+        let clipboard = connected(&mut self.desktop, &mut self.clipboard)?;
         let keyboard = if let Some(keyboard) = self.keyboard.take() {
             keyboard
         } else {
@@ -254,6 +269,19 @@ impl<D: Desktop> Worker<D> {
         troubles
     }
 
+    /// Offers the text on the clipboard, where this connection serves it until another client
+    /// sets the clipboard.
+    fn copy(&mut self, text: &str, copied: &Sender<Result<(), String>>) {
+        let offered = connected(&mut self.desktop, &mut self.clipboard).and_then(|clipboard| {
+            clipboard.offer(Selection::Clipboard, Arc::new(contents::final_text(text)))?;
+            clipboard.sync()
+        });
+        if offered.is_err() {
+            self.clipboard = None;
+        }
+        let _ = copied.send(offered.map_err(|error| error.to_string()));
+    }
+
     fn idle(&mut self) -> Result<(), PasteError> {
         let waited = self
             .desktop
@@ -274,6 +302,17 @@ impl<D: Desktop> Worker<D> {
             PasteError::Keyboard(_) | PasteError::Portal(_) | PasteError::Wait(_) => {}
         }
     }
+}
+
+fn connected<'a, D: Desktop>(
+    desktop: &mut D,
+    clipboard: &'a mut Option<D::Clipboard>,
+) -> Result<&'a mut D::Clipboard, ClipboardError> {
+    let connection = match clipboard.take() {
+        Some(connection) => connection,
+        None => desktop.connect_clipboard()?,
+    };
+    Ok(clipboard.insert(connection))
 }
 
 /// The token that restores the remote control permission, kept in a file as well, so that
@@ -584,16 +623,20 @@ mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::Arc;
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{Answer, Desktop, PasteError, PasteKey, Pasting, Selections, Trouble, Worker, run};
+    use super::{
+        Answer, Desktop, Job, Paste, PasteError, PasteKey, STOPPED, Selections, Trouble, Worker,
+        run,
+    };
     use crate::platform::contents::{Lost, Previous, Snapshot};
     use crate::platform::data_control::{ClipboardError, Selection};
     use crate::platform::keyboard::KeyboardError;
     use crate::platform::remote_desktop::{self, PortalError, Started};
-    use crate::session::Inserted;
+    use crate::session::Copying;
     use crate::test_support::TempDir;
     use crate::xdg;
 
@@ -656,8 +699,8 @@ mod tests {
         /// Set from a session's start until its keyboard connects.
         portal_waits: bool,
         pending_answer: Option<(Sender<Answered>, Answered)>,
-        /// Under `run`: the final text each wait between dictations brings, until none is left.
-        dictations: Option<(Sender<Pasting>, Vec<Pasting>)>,
+        /// Under `run`: the job each wait between dictations brings, until none is left.
+        dictations: Option<(Sender<Job>, Vec<Job>)>,
     }
 
     impl Script {
@@ -735,30 +778,35 @@ mod tests {
         assert!(troubles.is_empty(), "{troubles:?}");
     }
 
-    /// Runs the insertion's loop over these dictations, with `early` queued before it starts;
-    /// whether each text, the early ones first, was pasted.
+    /// Runs the insertion's loop over these dictations, with `early` queued before it starts.
     fn run_dictations(
         script: &Shared,
         token_file: Option<PathBuf>,
         early: &[&str],
         dictations: Vec<&'static str>,
-    ) -> Vec<bool> {
-        let (texts, received) = mpsc::channel();
-        let mut inserted = Vec::new();
-        let mut pasting = |text: &str| {
-            let (pasted, receipt) = Inserted::channel();
-            inserted.push(receipt);
-            (text.to_owned(), pasted)
-        };
-        for text in early {
-            texts.send(pasting(text)).unwrap();
+    ) {
+        let paste = |text: &str| Job::Paste(text.to_owned());
+        run_jobs(
+            script,
+            token_file,
+            early.iter().copied().map(paste).collect(),
+            dictations.into_iter().map(paste).collect(),
+        );
+    }
+
+    fn run_jobs(script: &Shared, token_file: Option<PathBuf>, early: Vec<Job>, jobs: Vec<Job>) {
+        let (sender, received) = mpsc::channel();
+        for job in early {
+            sender.send(job).unwrap();
         }
-        let dictations = dictations.into_iter().map(&mut pasting).collect();
-        script.borrow_mut().dictations = Some((texts, dictations));
+        script.borrow_mut().dictations = Some((sender, jobs));
         run(worker(script, token_file), &received);
-        drop(received);
         script.borrow_mut().dictations = None;
-        inserted.into_iter().map(Inserted::pasted).collect()
+    }
+
+    fn copy_job(text: &str) -> (Job, Receiver<Result<(), String>>) {
+        let (copied, answer) = mpsc::channel();
+        (Job::Copy(text.to_owned(), copied), answer)
     }
 
     struct FakeDesktop(Shared);
@@ -1115,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_may_not_be_at_the_cursor_names_the_printing_run_and_the_kept_recording() {
+    fn a_text_that_may_not_be_at_the_cursor_is_said_to_reach_only_a_toggle_that_prints_it() {
         let failed = || PasteError::from(KeyboardError::Paused);
 
         for trouble in [Trouble::NotPasted(failed()), Trouble::AfterTheKey(failed())] {
@@ -1124,22 +1172,7 @@ mod tests {
                 message.contains("only the output of a toggle or retry run without --no-print"),
                 "{message}"
             );
-            assert!(
-                message.contains("a retry from the notification keeps its recording"),
-                "{message}"
-            );
         }
-    }
-
-    #[test]
-    fn only_a_trouble_that_may_keep_the_text_from_the_cursor_counts_as_not_pasted() {
-        let failed = || PasteError::from(KeyboardError::Paused);
-
-        assert!(Trouble::NotPasted(failed()).may_be_missing());
-        assert!(Trouble::AfterTheKey(failed()).may_be_missing());
-        assert!(
-            !Trouble::NotRestored(Selection::Clipboard, ClipboardError::Finished).may_be_missing()
-        );
     }
 
     #[test]
@@ -1412,22 +1445,92 @@ mod tests {
     }
 
     #[test]
-    fn each_dictation_says_whether_its_text_was_pasted() {
-        let script = script([Previous::Empty, Previous::Empty]);
-        failing(&script, "press Shift+Insert", Failure::Paused);
+    fn a_copy_offers_the_final_text_on_the_clipboard_alone_and_leaves_it_there() {
+        let script = script([text("copied"), text("selected")]);
+        let (copied, answer) = mpsc::channel();
 
+        worker(&script, None).copy("Grüße", &copied);
+
+        assert_eq!(answer.try_recv(), Ok(Ok(())));
         assert_eq!(
-            run_dictations(&script, None, &[], vec!["lost", "pasted"]),
-            [false, true]
+            happened(&script),
+            [
+                "connect the clipboard",
+                "offer the clipboard: Grüße",
+                "sync"
+            ]
         );
     }
 
     #[test]
-    fn a_text_whose_paste_key_was_sent_before_a_failure_counts_as_not_pasted() {
-        let script = script([Previous::Empty, Previous::Empty]);
-        failing(&script, "wait", Failure::Clipboard);
+    fn a_copied_text_is_on_the_clipboard_again_after_the_next_paste() {
+        let script = script([text("copied"), text("selected")]);
+        let mut worker = worker(&script, None);
+        let (copied, _answer) = mpsc::channel();
+        worker.copy("retried", &copied);
 
-        assert_eq!(run_dictations(&script, None, &[], vec!["pasted"]), [false]);
+        inserted(&mut worker, "next");
+
+        let happened = happened(&script);
+        assert_eq!(
+            happened[happened.len() - 2..],
+            [
+                "offer the clipboard: retried",
+                "offer the primary selection: selected",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_copy_that_fails_gives_the_reason_and_the_next_copy_connects_again() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        failing(&script, "offer the clipboard: lost", Failure::Clipboard);
+        let mut worker = worker(&script, None);
+        let (copied, answer) = mpsc::channel();
+
+        worker.copy("lost", &copied);
+        worker.copy("copied", &copied);
+
+        assert_eq!(
+            answer.try_iter().collect::<Vec<_>>(),
+            [
+                Err("the compositor ended the clipboard device".to_owned()),
+                Ok(())
+            ]
+        );
+        assert_eq!(
+            opened(&script),
+            ["connect the clipboard", "connect the clipboard"]
+        );
+    }
+
+    #[test]
+    fn a_copy_asked_for_while_the_insertion_starts_or_between_dictations_is_made() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        let (early, early_answer) = copy_job("early");
+        let (later, later_answer) = copy_job("later");
+
+        run_jobs(&script, None, vec![early], vec![later]);
+
+        assert_eq!(early_answer.try_recv(), Ok(Ok(())));
+        assert_eq!(later_answer.try_recv(), Ok(Ok(())));
+        let happened = happened(&script);
+        for copied in ["offer the clipboard: early", "offer the clipboard: later"] {
+            assert!(happened.contains(&copied.to_owned()), "{happened:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_after_the_insertion_stopped_says_so() {
+        let (jobs, received) = mpsc::channel();
+        drop(received);
+        let (_woken, wake) = io::pipe().unwrap();
+        let paste = Paste {
+            jobs,
+            wake: Arc::new(Mutex::new(wake)),
+        };
+
+        assert_eq!(paste.copy("lost".to_owned()), Err(STOPPED.to_owned()));
     }
 
     #[test]
@@ -1456,9 +1559,8 @@ mod tests {
     fn a_final_text_that_ends_before_the_insertion_is_ready_is_not_inserted() {
         let script = script([Previous::Empty, Previous::Empty]);
 
-        let pasted = run_dictations(&script, None, &["early"], vec!["pasted"]);
+        run_dictations(&script, None, &["early"], vec!["pasted"]);
 
-        assert_eq!(pasted, [false, true]);
         let happened = happened(&script);
         assert!(
             !happened.contains(&"offer the clipboard: early".to_owned()),
@@ -1475,9 +1577,8 @@ mod tests {
         let script = script([Previous::Empty, Previous::Empty]);
         failing(&script, "open a session without a token", Failure::NoPortal);
 
-        let pasted = run_dictations(&script, None, &[], vec!["lost"]);
+        run_dictations(&script, None, &[], vec!["lost"]);
 
-        assert_eq!(pasted, [false]);
         assert_eq!(happened(&script), OPENED);
     }
 

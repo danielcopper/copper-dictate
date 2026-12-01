@@ -877,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_the_notification_asks_for_inserts_the_final_text() {
+    fn a_retry_the_notification_asks_for_copies_the_final_text() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let watched = Watched::keeping(
             Box::new(microphone),
@@ -892,8 +892,9 @@ mod tests {
 
         retries.send(()).unwrap();
 
-        wait_until(|| !watched.inserted().is_empty());
-        assert_eq!(watched.inserted(), ["from the action"]);
+        wait_until(|| !watched.copied().is_empty());
+        assert_eq!(watched.copied(), ["from the action"]);
+        assert_eq!(watched.inserted(), Vec::<String>::new());
         assert!(
             !watched.session.holds_a_transcript(),
             "nothing kept for a toggle"
@@ -1019,19 +1020,19 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_the_notification_asks_for_whose_text_cannot_be_inserted_keeps_the_recording() {
+    fn a_retry_the_notification_asks_for_whose_text_cannot_be_copied_keeps_the_recording() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let kept = FakeKeptRecording::holding(Recording { samples: vec![7] });
         let watched = Watched::keeping_inserting(
-            FakeInsertion::failing(),
+            FakeInsertion::not_copying(),
             Box::new(microphone),
-            Box::new(FakeFinalServer::answering(&[Ok("not pasted")])),
+            Box::new(FakeFinalServer::answering(&[Ok("not copied")])),
             &kept,
         );
 
         logged_by_an_action_retry(&watched.session);
 
-        assert_eq!(watched.inserted(), ["not pasted"]);
+        assert_eq!(watched.inserted(), Vec::<String>::new());
         assert_eq!(kept.current(), Some(Recording { samples: vec![7] }));
     }
 }

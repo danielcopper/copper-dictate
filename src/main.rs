@@ -24,7 +24,9 @@ use crate::config::Config;
 use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
 use crate::servers::final_server::HttpFinalServer;
-use crate::session::{AudioSource, BoxError, Insertion, KeptRecording, Notifier, Parts, Session};
+use crate::session::{
+    AudioSource, BoxError, Copying, Insertion, KeptRecording, Notifier, Parts, Session,
+};
 use crate::xdg::Env;
 
 #[derive(Debug, Parser)]
@@ -116,13 +118,14 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     let config = config::load(&config::path(env)?, env)?;
     let socket = protocol::socket_path(env)?;
     let listener = daemon::bind(&socket)?;
-    let insertion = platform::insertion(env, &config.insertion);
+    let (insertion, copying) = platform::insertion(env, &config.insertion);
     let (notifier, retries) =
         platform::notifications(&config.notifications, &config.final_server.endpoint);
     let session = session(
         config,
         Box::new(Microphone),
         insertion,
+        copying,
         Box::new(KeptFile::new(kept::path(env))),
         notifier,
     );
@@ -139,6 +142,7 @@ fn session(
     config: Config,
     audio: Box<dyn AudioSource>,
     insertion: Box<dyn Insertion>,
+    copying: Box<dyn Copying>,
     kept: Box<dyn KeptRecording>,
     notifier: Box<dyn Notifier>,
 ) -> Arc<Session> {
@@ -148,6 +152,7 @@ fn session(
             speech_detector: Box::new(EarshotDetector),
             final_server: Box::new(HttpFinalServer::new(config.final_server)),
             insertion,
+            copying,
             kept,
             notifier,
         },
@@ -194,6 +199,7 @@ mod tests {
             config,
             Box::new(microphone),
             Box::new(FakeInsertion::default()),
+            Box::new(FakeInsertion::default()),
             Box::new(FakeKeptRecording::default()),
             Box::new(FakeNotifier::default()),
         )
@@ -201,11 +207,12 @@ mod tests {
 
     fn daemon_session(url: &str, state: &TempDir) -> (Watched, Receiver<&'static str>) {
         let (microphone, events) = FakeMicrophone::new(speech_clip());
-        let watched = Watched::build(|insertion, notifier| {
+        let watched = Watched::build(|insertion, copying, notifier| {
             session(
                 config(url, Duration::from_secs(3600)),
                 Box::new(microphone),
                 insertion,
+                copying,
                 Box::new(KeptFile::new(Some(kept_file(state)))),
                 notifier,
             )
@@ -248,7 +255,8 @@ mod tests {
             | Notice::Failed(_)
             | Notice::Retrying
             | Notice::Unreadable(_)
-            | Notice::NotInserted
+            | Notice::Copied
+            | Notice::NotCopied(_)
             | Notice::Kept => None,
         }
     }
@@ -379,6 +387,7 @@ mod tests {
         let session = session(
             config,
             Box::new(microphone),
+            Box::new(insertion.clone()),
             Box::new(insertion),
             Box::new(KeptFile::new(Some(kept_file(&state)))),
             notifications,

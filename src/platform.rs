@@ -16,7 +16,7 @@ use rustix::event::{PollFd, Timespec, poll};
 
 use crate::config::InsertionConfig;
 use crate::log;
-use crate::session::{Inserted, Insertion};
+use crate::session::{Copying, Insertion};
 use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
@@ -24,39 +24,48 @@ pub(crate) use kde_setup::{SystemPrograms, install_desktop};
 pub(crate) use notifications::start as notifications;
 
 pub(crate) const PRINTING_OUTPUT: &str = "the output of a toggle or retry run without --no-print";
-pub(crate) const RETRY_KEEPS: &str = "a retry from the notification keeps its recording";
 
 /// Where the desktop offers no way to insert: the final text reaches only the output of a
-/// `toggle` or `retry` run without `--no-print`, and a retry from the notification keeps its
-/// recording.
-pub(crate) struct NoInsertion;
+/// `toggle` or `retry` run without `--no-print`, and no copy reaches the clipboard, for the
+/// reason it holds.
+struct NoInsertion(String);
 
 impl Insertion for NoInsertion {
-    fn insert(&self, _text: String) -> Inserted {
-        Inserted::never()
+    fn insert(&self, _text: String) {}
+}
+
+impl Copying for NoInsertion {
+    fn copy(&self, _text: String) -> Result<(), String> {
+        Err(self.0.clone())
     }
 }
 
-/// The insertion this desktop allows; where there is none, it says why once and inserts nowhere.
-/// Only the check for a Wayland session and the token's path go through `env`: the connections
-/// to the compositor and the session bus read the process's environment themselves.
-pub(crate) fn insertion(env: Env<'_>, config: &InsertionConfig) -> Box<dyn Insertion> {
-    if env("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty()) {
-        cannot_insert("no Wayland session (WAYLAND_DISPLAY is not set)");
-        return Box::new(NoInsertion);
-    }
-    match kde::start(config, remote_desktop::token_path(env)) {
-        Ok(paste) => Box::new(paste),
-        Err(error) => {
-            cannot_insert(format_args!("the insertion does not start: {error}"));
-            Box::new(NoInsertion)
+/// The insertion and the copy to the clipboard this desktop allows; where there are none, it
+/// says why once. Only the check for a Wayland session and the token's path go through `env`:
+/// the connections to the compositor and the session bus read the process's environment
+/// themselves.
+pub(crate) fn insertion(
+    env: Env<'_>,
+    config: &InsertionConfig,
+) -> (Box<dyn Insertion>, Box<dyn Copying>) {
+    let reason = if env("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty()) {
+        "no Wayland session (WAYLAND_DISPLAY is not set)".to_owned()
+    } else {
+        match kde::start(config, remote_desktop::token_path(env)) {
+            Ok(paste) => return (Box::new(paste.clone()), Box::new(paste)),
+            Err(error) => format!("the insertion does not start: {error}"),
         }
-    }
+    };
+    cannot_insert(&reason);
+    (
+        Box::new(NoInsertion(reason.clone())),
+        Box::new(NoInsertion(reason)),
+    )
 }
 
 fn cannot_insert(reason: impl Display) {
     log::eprint(format_args!(
-        "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_OUTPUT}, and {RETRY_KEEPS}"
+        "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_OUTPUT}"
     ));
 }
 
