@@ -2,10 +2,11 @@ pub(crate) mod client;
 pub(crate) mod protocol;
 
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
 
@@ -13,7 +14,9 @@ use thiserror::Error;
 
 use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_message};
 use crate::log;
-use crate::session::{Cancelled, Outcome, Session};
+use crate::session::{
+    Busy, Cancelled, Failure, NoText, Outcome, Refusal, RetryBy, ServerFailure, Session, Transcript,
+};
 use crate::xdg;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -75,9 +78,10 @@ fn serve_connections(
 }
 
 fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
-    let outcome = match read_message::<Request>(&mut BufReader::new(connection)) {
+    let (request, outcome) = match read_message::<Request>(&mut BufReader::new(connection)) {
         Ok(None) => return Ok(()),
-        Ok(Some(Request::Toggle)) => session.toggle(),
+        Ok(Some(Request::Toggle)) => (Request::Toggle, session.toggle()),
+        Ok(Some(Request::Retry)) => (Request::Retry, session.retry(RetryBy::Command)),
         Ok(Some(Request::Cancel)) => {
             return write_message(connection, &cancel_reply(session.cancel()));
         }
@@ -91,35 +95,124 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
             );
         }
     };
-    let reply = match &outcome {
-        Outcome::Started => Reply::Recording,
-        Outcome::Done(Ok(final_text)) => Reply::Text {
-            text: final_text.text.clone(),
-            glitches: final_text.glitches,
-        },
-        Outcome::Refused(message) | Outcome::Done(Err(message)) => Reply::Error {
-            message: message.clone(),
-        },
-        Outcome::Cancelled => Reply::Error {
-            message: "the dictation was cancelled, so its final text is discarded".to_owned(),
-        },
-    };
-    let Err(error) = write_message(connection, &reply) else {
+    let Err(error) = write_message(connection, &reply(&outcome)) else {
         return Ok(());
     };
     let Outcome::Done(transcript) = outcome else {
         return Err(error);
     };
-    if session.keep(transcript) {
-        log::eprint(
-            "the toggle went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print",
-        );
-    } else {
-        log::eprint(
-            "the toggle went away before its final text or failure arrived, and a new dictation has begun; it is lost",
-        );
-    }
+    log::eprint(went_away(&request, transcript, session));
     Ok(())
+}
+
+/// Holds the transcript of a toggle whose client went away for the next toggle; what the log
+/// says about it.
+fn went_away(request: &Request, transcript: Transcript, session: &Session) -> String {
+    if *request == Request::Retry {
+        return match transcript {
+            Ok(_) => {
+                "the retry went away before its final text arrived, so the text is not printed"
+                    .to_owned()
+            }
+            Err(no_text) => format!(
+                "the retry went away before its failure arrived: {}",
+                no_text_message(&no_text)
+            ),
+        };
+    }
+    if session.keep(transcript) {
+        "the toggle went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print".to_owned()
+    } else {
+        "the toggle went away before its final text or failure arrived, and a new dictation has begun; it is lost".to_owned()
+    }
+}
+
+pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session, out: &mut dyn Write) {
+    for () in retries {
+        if let Some(logged) = logged_after_an_action_retry(session.retry(RetryBy::Notification)) {
+            let _ = log::write(out, format_args!("the notification's retry {logged}"));
+        }
+    }
+}
+
+fn logged_after_an_action_retry(outcome: Outcome) -> Option<String> {
+    Some(match outcome {
+        Outcome::NothingToRetry => "found no recording kept".to_owned(),
+        Outcome::KeptUnreadable(reason) => format!("found no recording it can send: {reason}"),
+        Outcome::NotCopied { reason, kept } => format!(
+            "could not put its final text on the clipboard: {reason}; {}",
+            if kept {
+                "its recording is kept"
+            } else {
+                "its recording is no longer kept, so the text is lost"
+            }
+        ),
+        _ => return None,
+    })
+}
+
+fn reply(outcome: &Outcome) -> Reply {
+    let message = match outcome {
+        Outcome::Started => return Reply::Recording,
+        Outcome::Done(Ok(final_text)) => {
+            return Reply::Text {
+                text: final_text.text.clone(),
+                glitches: final_text.glitches,
+            };
+        }
+        Outcome::Done(Err(no_text)) => no_text_message(no_text),
+        Outcome::Refused(refusal) => refusal_message(refusal),
+        Outcome::Cancelled => {
+            "the dictation was cancelled, so its final text is discarded".to_owned()
+        }
+        Outcome::NothingToRetry => "nothing to retry: no recording is kept".to_owned(),
+        Outcome::KeptUnreadable(reason) => reason.clone(),
+        Outcome::NotCopied { reason, .. } => {
+            format!("the final text could not be put on the clipboard: {reason}")
+        }
+    };
+    Reply::Error { message }
+}
+
+fn refusal_message(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Busy(Busy::Transcribing) => "a transcription is already in progress".to_owned(),
+        Refusal::Busy(Busy::Recording) => {
+            "a recording is in progress; stop or cancel it first".to_owned()
+        }
+        Refusal::CannotStart(reason) => format!("cannot start the recording: {reason}"),
+    }
+}
+
+fn no_text_message(no_text: &NoText) -> String {
+    match no_text {
+        NoText::NoSpeech => "no speech was heard, so nothing was sent".to_owned(),
+        NoText::Failed(Failure::Recording(reason)) => format!("the recording failed: {reason}"),
+        NoText::Failed(Failure::NoAudio) => {
+            "the microphone delivered no audio, so nothing was sent".to_owned()
+        }
+        NoText::Failed(Failure::FinalServer { failure, .. }) => {
+            format!(
+                "the final server failed: {}",
+                server_failure_message(failure)
+            )
+        }
+    }
+}
+
+fn server_failure_message(failure: &ServerFailure) -> String {
+    match failure {
+        ServerFailure::Unreachable(reason) => reason.clone(),
+        ServerFailure::Status { status, answer } => {
+            format!("the final server answered {status}: {answer}")
+        }
+        ServerFailure::NoAnswer { seconds } => {
+            format!("the final server did not answer within {seconds} seconds")
+        }
+        ServerFailure::NoText(reason) => {
+            format!("the final server's answer holds no transcription: {reason}")
+        }
+    }
 }
 
 fn cancel_reply(cancelled: Option<Cancelled>) -> Reply {
@@ -150,14 +243,21 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{BindError, bind, serve, serve_connections};
+    use super::{
+        BindError, bind, logged_after_an_action_retry, serve, serve_connections, serve_retries,
+        went_away,
+    };
+    use crate::audio::kept::KeptFile;
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
     use crate::servers::final_server::HttpFinalServer;
-    use crate::session::{Outcome, Session};
+    use crate::session::{
+        Failure, FinalText, NoText, Outcome, Parts, Recording, Refusal, ServerFailure, Session,
+    };
     use crate::test_support::{
-        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeMicrophone, TempDir, decode,
-        final_server_config, test_session, wait_until,
+        BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeInsertion, FakeKeptRecording,
+        FakeMicrophone, TempDir, Watched, decode, final_server_config, parts, test_session,
+        wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
@@ -184,6 +284,11 @@ mod tests {
             self.send(&Request::Cancel)
         }
 
+        /// Runs `copper-dictate retry` against this daemon: (succeeded, stdout, stderr).
+        fn retry(&self) -> (bool, String, String) {
+            self.send(&Request::Retry)
+        }
+
         fn send(&self, request: &Request) -> (bool, String, String) {
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -206,8 +311,12 @@ mod tests {
     }
 
     fn toggle_and_go_away(session: &Arc<Session>) {
+        go_away_after(b"{\"command\":\"toggle\"}\n", session);
+    }
+
+    fn go_away_after(request: &[u8], session: &Arc<Session>) {
         let (client, accepted) = UnixStream::pair().unwrap();
-        (&client).write_all(b"{\"command\":\"toggle\"}\n").unwrap();
+        (&client).write_all(request).unwrap();
         drop(client);
         let _ = super::handle(&accepted, session);
     }
@@ -552,7 +661,7 @@ mod tests {
 
         assert_eq!(
             session.toggle(),
-            Outcome::Refused("cannot start the recording: no input device".to_owned()),
+            Outcome::Refused(Refusal::CannotStart("no input device".to_owned())),
             "the next toggle tries to start a recording again"
         );
     }
@@ -724,5 +833,257 @@ mod tests {
             )
         );
         assert!(received.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_prints_and_inserts_the_final_text_of_the_kept_recording() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let final_server = FakeFinalServer::answering(&[Err("timed out"), Ok("back again")]);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping(Box::new(microphone), Box::new(final_server), &kept);
+        let daemon = Daemon::start(Arc::clone(&watched.session));
+        daemon.toggle();
+        assert!(!daemon.toggle().0);
+
+        assert_eq!(
+            daemon.retry(),
+            (true, "back again\n".to_owned(), String::new())
+        );
+
+        assert_eq!(watched.inserted(), ["back again"]);
+        assert_eq!(kept.current(), None);
+    }
+
+    #[test]
+    fn retry_without_a_kept_recording_fails_and_says_there_is_nothing_to_retry() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &FakeKeptRecording::default(),
+        );
+        let daemon = Daemon::start(watched.session);
+
+        assert_eq!(
+            daemon.retry(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: nothing to retry: no recording is kept\n".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn retry_during_a_recording_fails_and_says_a_recording_is_in_progress() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &FakeKeptRecording::holding(Recording { samples: vec![1] }),
+        );
+        let daemon = Daemon::start(watched.session);
+        daemon.toggle();
+
+        assert_eq!(
+            daemon.retry(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: a recording is in progress; stop or cancel it first\n".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_copies_the_final_text() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("from the action")])),
+            &FakeKeptRecording::holding(Recording { samples: vec![1] }),
+        );
+        let (retries, requested) = std::sync::mpsc::channel();
+        thread::spawn({
+            let session = Arc::clone(&watched.session);
+            move || serve_retries(&requested, &session, &mut io::sink())
+        });
+
+        retries.send(()).unwrap();
+
+        wait_until(|| !watched.copied().is_empty());
+        assert_eq!(watched.copied(), ["from the action"]);
+        assert_eq!(watched.inserted(), Vec::<String>::new());
+        assert!(
+            !watched.session.holds_a_transcript(),
+            "nothing kept for a toggle"
+        );
+    }
+
+    fn keeping_in(file: &std::path::Path, content: &str) -> Watched {
+        std::fs::write(file, content).unwrap();
+        let (microphone, _events) = FakeMicrophone::new(Vec::new());
+        Watched::of(
+            Parts {
+                kept: Box::new(KeptFile::new(Some(file.to_owned()))),
+                ..parts(
+                    Box::new(microphone),
+                    Box::new(FakeFinalServer::answering(&[])),
+                )
+            },
+            Vec::new(),
+            NO_LIMIT,
+        )
+    }
+
+    #[test]
+    fn retry_with_a_kept_recording_it_cannot_read_fails_and_names_the_file() {
+        let dir = TempDir::new();
+        let file = dir.path().join("failed-recording.wav");
+        let daemon = Daemon::start(keeping_in(&file, "not audio").session);
+
+        assert_eq!(
+            daemon.retry(),
+            (
+                false,
+                String::new(),
+                format!(
+                    "copper-dictate: the kept recording {} is not a recording copper-dictate wrote\n",
+                    file.display()
+                )
+            )
+        );
+    }
+
+    fn logged_by_an_action_retry(session: &Session) -> String {
+        let (retries, requested) = std::sync::mpsc::channel();
+        retries.send(()).unwrap();
+        drop(retries);
+        let mut out = Vec::new();
+        serve_retries(&requested, session, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_with_nothing_kept_says_so_in_the_log() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &FakeKeptRecording::default(),
+        );
+
+        assert_eq!(
+            logged_by_an_action_retry(&watched.session),
+            "copper-dictate: the notification's retry found no recording kept\n"
+        );
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_whose_text_cannot_be_copied_says_why_in_the_log() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping_inserting(
+            FakeInsertion::not_copying(),
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("back")])),
+            &FakeKeptRecording::holding(Recording { samples: vec![1] }),
+        );
+
+        assert_eq!(
+            logged_by_an_action_retry(&watched.session),
+            "copper-dictate: the notification's retry could not put its final text on the \
+             clipboard: the clipboard is gone; its recording is kept\n"
+        );
+    }
+
+    #[test]
+    fn a_text_not_copied_whose_recording_is_no_longer_kept_is_logged_as_lost() {
+        assert_eq!(
+            logged_after_an_action_retry(Outcome::NotCopied {
+                reason: "no seat".to_owned(),
+                kept: false
+            }),
+            Some(
+                "could not put its final text on the clipboard: no seat; its recording is no \
+                 longer kept, so the text is lost"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_with_an_unreadable_recording_says_why_in_the_log() {
+        let dir = TempDir::new();
+        let file = dir.path().join("failed-recording.wav");
+
+        assert_eq!(
+            logged_by_an_action_retry(&keeping_in(&file, "not audio").session),
+            format!(
+                "copper-dictate: the notification's retry found no recording it can send: the kept \
+                 recording {} is not a recording copper-dictate wrote\n",
+                file.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_retry_whose_client_went_away_leaves_nothing_for_the_next_toggle() {
+        let (microphone, events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("retried")])),
+            &FakeKeptRecording::holding(Recording { samples: vec![7] }),
+        );
+
+        go_away_after(b"{\"command\":\"retry\"}\n", &watched.session);
+
+        assert_eq!(watched.inserted(), ["retried"]);
+        assert!(!watched.session.holds_a_transcript());
+        assert_eq!(watched.session.toggle(), Outcome::Started);
+        assert_eq!(events.try_recv(), Ok("start"));
+    }
+
+    #[test]
+    fn the_log_says_a_retry_went_away_with_its_failure_and_holds_nothing() {
+        let session = test_session(
+            Box::new(FakeMicrophone::new(vec![1]).0),
+            Box::new(FakeFinalServer::answering(&[])),
+            NO_LIMIT,
+        );
+        let text = Ok(FinalText {
+            text: "retried".to_owned(),
+            glitches: 0,
+        });
+        let failure = Err(NoText::Failed(Failure::FinalServer {
+            failure: ServerFailure::Unreachable("still down".to_owned()),
+            kept: Ok(()),
+        }));
+
+        assert_eq!(
+            went_away(&Request::Retry, text, &session),
+            "the retry went away before its final text arrived, so the text is not printed"
+        );
+        assert_eq!(
+            went_away(&Request::Retry, failure, &session),
+            "the retry went away before its failure arrived: the final server failed: still down"
+        );
+        assert!(!session.holds_a_transcript());
+    }
+
+    #[test]
+    fn a_retry_the_notification_asks_for_whose_text_cannot_be_copied_keeps_the_recording() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let kept = FakeKeptRecording::holding(Recording { samples: vec![7] });
+        let watched = Watched::keeping_inserting(
+            FakeInsertion::not_copying(),
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("not copied")])),
+            &kept,
+        );
+
+        logged_by_an_action_retry(&watched.session);
+
+        assert_eq!(watched.inserted(), Vec::<String>::new());
+        assert_eq!(kept.current(), Some(Recording { samples: vec![7] }));
     }
 }

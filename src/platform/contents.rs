@@ -153,13 +153,21 @@ fn kept_types(offered: &[String]) -> Vec<String> {
     kept
 }
 
+pub(crate) fn copied_text(text: &str) -> Snapshot {
+    Snapshot {
+        contents: TEXT_TYPES
+            .iter()
+            .map(|mime| ((*mime).to_owned(), text.as_bytes().to_vec()))
+            .collect(),
+    }
+}
+
 pub(crate) fn final_text(text: &str) -> Snapshot {
-    let mut contents: Vec<(String, Vec<u8>)> = TEXT_TYPES
-        .iter()
-        .map(|mime| ((*mime).to_owned(), text.as_bytes().to_vec()))
-        .collect();
-    contents.push((PASSWORD_MANAGER_HINT.to_owned(), SECRET.to_vec()));
-    Snapshot { contents }
+    let mut snapshot = copied_text(text);
+    snapshot
+        .contents
+        .push((PASSWORD_MANAGER_HINT.to_owned(), SECRET.to_vec()));
+    snapshot
 }
 
 /// When the previous contents come back after the paste key was sent: [`GRACE`] after the
@@ -197,7 +205,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        GRACE, KEPT_LIMIT, Lost, Previous, RestoreClock, Snapshot, final_text, keep, kept_types,
+        GRACE, KEPT_LIMIT, Lost, Previous, RestoreClock, Snapshot, copied_text, final_text, keep,
+        kept_types,
     };
 
     fn types(names: &[&str]) -> Vec<String> {
@@ -394,6 +403,22 @@ mod tests {
                     ("text/plain".to_owned(), text.clone()),
                     ("UTF8_STRING".to_owned(), text),
                     ("x-kde-passwordManagerHint".to_owned(), b"secret".to_vec()),
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn a_copied_text_is_offered_as_text_without_the_mark_for_klipper() {
+        let text = "Grüße".as_bytes().to_vec();
+
+        assert_eq!(
+            copied_text("Grüße"),
+            Snapshot {
+                contents: vec![
+                    ("text/plain;charset=utf-8".to_owned(), text.clone()),
+                    ("text/plain".to_owned(), text.clone()),
+                    ("UTF8_STRING".to_owned(), text),
                 ]
             }
         );

@@ -9,13 +9,19 @@ and sends it to an OpenAI-compatible transcription server with a vocabulary prom
 configuration, or discards a recording without speech; the daemon applies the replacement list in the configuration to
 the text, keeps a repeated last sentence of it once, pastes the text at the cursor on KDE Plasma (Wayland), and a
 `toggle` run without `--no-print` also prints it; `copper-dictate cancel` discards the dictation, and at the recording
-limit the microphone stops and the dictation waits for one of the two. `copper-dictate install-desktop` binds `toggle`
-and `cancel` to global shortcuts on KDE Plasma and starts the daemon with the desktop session through a systemd user
-unit. `toggle`, `cancel` and the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration
-is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API key comes from `api_key_file` or
-`COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in `src/session.rs` is platform-independent,
-with the audio source, the speech detection, the final server and the insertion behind traits. Planned: the live text
-from a realtime WebSocket server, and the overlay as a platform part behind an interface, KDE first.
+limit the microphone stops and the dictation waits for one of the two. When the final server fails, nothing is inserted,
+the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `copper-dictate retry` sends it again; every
+failed dictation and refused `toggle` shows a desktop notification (`org.freedesktop.Notifications`), the one of a
+failed final server with a Retry action when its recording is kept; the Retry action puts the final text on the
+clipboard instead of pasting it, as the click takes the focus, and says so, or offers the Retry action again when it
+cannot; a daemon that starts with a kept recording shows one with the Retry action for it.
+`copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon
+with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket
+in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API
+key comes from `api_key_file` or `COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in
+`src/session.rs` is platform-independent, with the audio source, the speech detection, the final server, the insertion,
+the copy to the clipboard, the kept recording and the notifications behind traits. Planned: the live text from a
+realtime WebSocket server, and the overlay as a platform part behind an interface, KDE first.
 
 ## Where decisions live
 
@@ -40,16 +46,17 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   `pkg-config` on Debian and Ubuntu) · **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the
   binary's tests in `tests/`, the audio the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as
   errors) · **Coverage** `mise run coverage` → `lcov.info`.
-- **Layout** by role, in one binary crate: `src/session.rs` is the core; `src/audio/` the audio source and the speech
-  detection; `src/servers/` the server clients (today the final server's; the live server's comes here too);
-  `src/daemon.rs` the daemon, with `daemon/protocol.rs` (the socket path and the one-JSON-message-per-line framing, for
-  every client of the socket) and `daemon/client.rs` (the client of `toggle` and `cancel`); `config.rs`, `xdg.rs` and
-  `log.rs` (every log line, which adds the `copper-dictate:` prefix) at the top; `src/platform/` the platform parts
-  (today the insertion on KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`,
-  `keyboard.rs` and `remote_desktop.rs` beside it, and the setup of `install-desktop` on KDE Plasma, which
-  `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in
-  `autostart.rs`). A directory's module is the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library
-  (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules.
+- **Layout** by role, in one binary crate: `src/session.rs` is the core; `src/audio/` the audio source, the speech
+  detection and the kept recording of a failed dictation; `src/servers/` the server clients (today the final server's;
+  the live server's comes here too); `src/daemon.rs` the daemon, with `daemon/protocol.rs` (the socket path and the
+  one-JSON-message-per-line framing, for every client of the socket) and `daemon/client.rs` (the client of `toggle`,
+  `cancel` and `retry`); `config.rs`, `xdg.rs` and `log.rs` (every log line, which adds the `copper-dictate:` prefix) at
+  the top; `src/platform/` the platform parts (today the insertion on KDE Plasma, which `platform/kde.rs` puts together
+  from `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in
+  `notifications.rs`; and the setup of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together from
+  the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module is
+  the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or
+  a test under `tests/` needs the modules.
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or

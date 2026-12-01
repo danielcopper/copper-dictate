@@ -24,12 +24,13 @@ pub(crate) fn listens(socket: &Path) -> bool {
     UnixStream::connect(socket).is_ok()
 }
 
-/// What `toggle` and `cancel` send the daemon.
+/// What `toggle`, `cancel` and `retry` send the daemon.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Request {
     Toggle,
     Cancel,
+    Retry,
 }
 
 /// The daemon's answer to a request.
@@ -230,6 +231,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Request::Cancel).unwrap(),
             r#"{"command":"cancel"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Retry).unwrap(),
+            r#"{"command":"retry"}"#
         );
         assert_eq!(
             serde_json::to_string(&Reply::Recording).unwrap(),

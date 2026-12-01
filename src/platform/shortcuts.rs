@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 /// KDE's global shortcut service names the shortcuts' component after this file.
 const DESKTOP_ENTRY: &str = "copper-dictate.desktop";
+pub(crate) const DESKTOP_ENTRY_NAME: &str = DESKTOP_ENTRY
+    .split_at(DESKTOP_ENTRY.len() - ".desktop".len())
+    .0;
 
 pub(crate) const TOGGLE_SHORTCUT: &str = "Meta+H";
 pub(crate) const CANCEL_SHORTCUT: &str = "Meta+Shift+H";

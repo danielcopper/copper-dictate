@@ -108,6 +108,18 @@ fn toggle_without_a_running_daemon_fails_and_says_so() {
 }
 
 #[test]
+fn retry_without_a_running_daemon_fails_and_says_so() {
+    let sandbox = Sandbox::new("retry");
+
+    let output = sandbox.run(&["retry"]);
+
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("the daemon is not running"), "{stderr}");
+}
+
+#[test]
 fn cancel_without_a_running_daemon_fails_and_says_so() {
     let sandbox = Sandbox::new("cancel");
 
@@ -251,20 +263,51 @@ fn install_desktop_fails_when_the_daemon_is_not_active_after_its_start_and_names
     );
 }
 
-/// Answers each connection at the sandbox's socket with the next answer, after reading its request.
-fn fake_daemon(sandbox: &Sandbox, answers: &'static [&'static str]) -> thread::JoinHandle<()> {
+/// Answers each connection at the sandbox's socket with the next answer, after reading its request;
+/// ends with the requests it read.
+fn fake_daemon(
+    sandbox: &Sandbox,
+    answers: &'static [&'static str],
+) -> thread::JoinHandle<Vec<String>> {
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     thread::spawn(move || {
+        let mut requests = Vec::new();
         for answer in answers {
             let (mut stream, _) = listener.accept().unwrap();
-            BufReader::new(&stream)
-                .read_line(&mut String::new())
-                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            requests.push(request);
             stream.write_all(answer.as_bytes()).unwrap();
         }
+        requests
     })
+}
+
+#[test]
+fn retry_prints_the_final_text_unless_run_with_no_print() {
+    let sandbox = Sandbox::new("retry-print");
+    let daemon = fake_daemon(
+        &sandbox,
+        &[
+            "{\"event\":\"text\",\"text\":\"retried\",\"glitches\":0}\n",
+            "{\"event\":\"text\",\"text\":\"retried\",\"glitches\":0}\n",
+        ],
+    );
+
+    let printed = sandbox.run(&["retry"]);
+    let quiet = sandbox.run(&["retry", "--no-print"]);
+
+    assert_eq!(
+        daemon.join().unwrap(),
+        ["{\"command\":\"retry\"}\n", "{\"command\":\"retry\"}\n"]
+    );
+    assert!(printed.status.success());
+    assert_eq!(printed.stdout, b"retried\n");
+    assert!(quiet.status.success());
+    assert_eq!(quiet.stdout, b"");
+    assert_eq!(quiet.stderr, b"");
 }
 
 #[test]
@@ -501,12 +544,28 @@ fn cancel_with_no_dictation_fails_and_says_there_is_nothing_to_cancel() {
 }
 
 #[test]
+fn without_a_session_bus_the_daemon_starts_and_says_it_cannot_show_notifications() {
+    let sandbox = Sandbox::new("no-bus");
+    sandbox.write_config("");
+
+    let lines = lines_until_listening(sandbox.command(&["daemon"]));
+
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[1].starts_with(
+            "copper-dictate: cannot show desktop notifications: the session bus cannot be reached: "
+        ),
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_insert() {
     let sandbox = Sandbox::new("no-wayland");
-    sandbox.write_config("");
+    sandbox.write_config("[notifications]\nenabled = false\n");
     let socket = sandbox.path().join("runtime/copper-dictate/daemon.sock");
     let expected = [
-        "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only the output of a toggle run without --no-print\n".to_owned(),
+        "copper-dictate: cannot insert at the cursor: no Wayland session (WAYLAND_DISPLAY is not set); the final text reaches only the output of a toggle or retry run without --no-print\n".to_owned(),
         format!("copper-dictate: listening at {}\n", socket.display()),
     ];
 
@@ -517,4 +576,31 @@ fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_inser
     let mut empty_display = sandbox.command(&["daemon"]);
     empty_display.env("WAYLAND_DISPLAY", "");
     assert_eq!(lines_until_listening(empty_display), expected);
+}
+
+#[test]
+fn a_kept_recording_the_daemon_cannot_read_at_start_is_named_in_one_log_line_with_the_reason() {
+    let sandbox = Sandbox::new("unreadable-kept");
+    sandbox.write_config("[notifications]\nenabled = false\n");
+    let kept = sandbox
+        .path()
+        .join(".local/state/copper-dictate/failed-recording.wav");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::write(&kept, b"no recording").unwrap();
+
+    let lines = lines_until_listening(sandbox.command(&["daemon"]));
+
+    let expected = format!(
+        "copper-dictate: no retry offered at start: the kept recording {} is not a recording copper-dictate wrote\n",
+        kept.display()
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("kept recording"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(lines.contains(&expected), "{lines:?}");
 }
