@@ -19,6 +19,8 @@ const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 const APP_NAME: &str = "copper-dictate";
 /// Other applications' notifications may send their actions to this daemon too.
 const RETRY: &str = "copper-dictate-retry";
+const RETRY_OFFER: &str =
+    "The recording is kept: Retry, or `copper-dictate retry`, sends it again.";
 /// Notification servers show an answer of any length; the final server's is cut to this.
 const ANSWER_LIMIT: usize = 200;
 
@@ -43,8 +45,8 @@ trait Desktop: Send + 'static {
 }
 
 /// The desktop notification of every failed dictation and every refused toggle or retry; a
-/// failure of the final server whose recording is kept offers a retry, which the receiver of
-/// [`start`] gets.
+/// failure of the final server whose recording is kept, and a retry whose final text was not
+/// pasted, offer a retry, which the receiver of [`start`] gets.
 struct Notifications {
     server: String,
     commands: Sender<Command>,
@@ -68,6 +70,11 @@ impl Notifier for Notifications {
 
     fn unreadable(&self, reason: &str) {
         self.send(Command::Show(unreadable(reason)));
+    }
+
+    fn not_inserted(&self) {
+        self.send(Command::CloseRetry);
+        self.send(Command::Show(not_inserted()));
     }
 }
 
@@ -95,6 +102,8 @@ impl Notifier for NoNotifications {
     fn retrying(&self) {}
 
     fn unreadable(&self, _reason: &str) {}
+
+    fn not_inserted(&self) {}
 }
 
 /// The notifications, and the retries their action asks for; without a session bus the
@@ -192,10 +201,7 @@ fn failed(server: &str, failure: &Failure) -> Message {
                 }
             };
             let retry = match kept {
-                Ok(()) => {
-                    "The recording is kept: Retry, or `copper-dictate retry`, sends it again."
-                        .to_owned()
-                }
+                Ok(()) => RETRY_OFFER.to_owned(),
                 Err(why) => format!("The recording could not be kept for a retry: {why}."),
             };
             format!("The final server {server} {reason}. {retry}")
@@ -213,6 +219,14 @@ fn unreadable(reason: &str) -> Message {
         "Retry failed",
         &format!("Nothing was sent: {reason}."),
         false,
+    )
+}
+
+fn not_inserted() -> Message {
+    message(
+        "Retry not inserted",
+        &format!("The final text could not be inserted at the cursor. {RETRY_OFFER}"),
+        true,
     )
 }
 
@@ -604,6 +618,41 @@ mod tests {
              copper-dictate wrote."
         );
         assert!(!message.retry);
+    }
+
+    #[test]
+    fn a_retry_whose_text_was_not_inserted_says_the_recording_is_kept_and_offers_the_retry_again() {
+        let shows = Shows::new();
+        shows.server_failed();
+        shows.notifications.retrying();
+
+        shows.notifications.not_inserted();
+
+        let message = shows.messages(2).pop().unwrap();
+        assert_eq!(message.summary, "Retry not inserted");
+        assert_eq!(
+            message.body,
+            "The final text could not be inserted at the cursor. The recording is kept: Retry, or \
+             `copper-dictate retry`, sends it again."
+        );
+        assert!(message.retry);
+        wait_until(|| shows.shown.offers_retry(102));
+        assert_eq!(retries_after(&shows.shown, 102, RETRY).try_recv(), Ok(()));
+        shows.notifications.retrying();
+        assert_eq!(shows.calls(4)[3], Call::Close(102));
+    }
+
+    #[test]
+    fn a_retry_not_inserted_closes_a_notification_that_still_offers_the_retry() {
+        let shows = Shows::new();
+        shows.server_failed();
+
+        shows.notifications.not_inserted();
+
+        let calls = shows.calls(3);
+        assert_eq!(calls[1], Call::Close(101));
+        assert!(matches!(&calls[2], Call::Show(message) if message.retry));
+        wait_until(|| shows.shown.offers_retry(102));
     }
 
     #[test]

@@ -240,9 +240,11 @@ mod tests {
     fn final_server_failed(failure: &Notice) -> Option<&ServerFailure> {
         match failure {
             Notice::Failed(Failure::FinalServer { failure, .. }) => Some(failure),
-            Notice::Refused(_) | Notice::Failed(_) | Notice::Retrying | Notice::Unreadable(_) => {
-                None
-            }
+            Notice::Refused(_)
+            | Notice::Failed(_)
+            | Notice::Retrying
+            | Notice::Unreadable(_)
+            | Notice::NotInserted => None,
         }
     }
 
