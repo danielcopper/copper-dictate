@@ -14,6 +14,7 @@ use crate::xdg::{self, Env};
 const API_KEY_VARIABLE: &str = "COPPER_DICTATE_FINAL_API_KEY";
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
+const DEFAULT_ANSWER_TIMEOUT_SECONDS: u64 = 30;
 /// Whisper keeps only the last 223 tokens of a prompt and drops the rest without a word.
 const PROMPT_TOKEN_LIMIT: usize = 223;
 
@@ -37,6 +38,8 @@ pub(crate) struct FinalServerConfig {
     pub(crate) model: String,
     pub(crate) api_key: Option<ApiKey>,
     pub(crate) vocabulary_prompt: Option<String>,
+    /// How long the final server may take to answer beyond the recording's length.
+    pub(crate) answer_timeout: Duration,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -122,6 +125,12 @@ struct FinalSection {
     terms: Vec<String>,
     #[serde(default)]
     replacements: Vec<ReplacementEntry>,
+    #[serde(default = "default_answer_timeout_seconds")]
+    answer_timeout_seconds: u64,
+}
+
+fn default_answer_timeout_seconds() -> u64 {
+    DEFAULT_ANSWER_TIMEOUT_SECONDS
 }
 
 #[derive(Deserialize)]
@@ -182,6 +191,11 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             "max_seconds in [recording] must be at least 1".to_owned(),
         ));
     }
+    if file.final_server.answer_timeout_seconds == 0 {
+        return Err(invalid(
+            "answer_timeout_seconds in [final] must be at least 1".to_owned(),
+        ));
+    }
     if file.insertion.restore_timeout_ms == 0 {
         return Err(invalid(
             "restore_timeout_ms in [insertion] must be at least 1".to_owned(),
@@ -237,6 +251,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             model: file.final_server.model,
             api_key,
             vocabulary_prompt,
+            answer_timeout: Duration::from_secs(file.final_server.answer_timeout_seconds),
         },
         replacements,
         max_recording: Duration::from_secs(file.recording.max_seconds),
@@ -399,6 +414,7 @@ mod tests {
                     model: "whisper-large-v3".to_owned(),
                     api_key: None,
                     vocabulary_prompt: None,
+                    answer_timeout: Duration::from_secs(30),
                 },
                 replacements: Vec::new(),
                 max_recording: Duration::from_mins(15),
@@ -406,6 +422,29 @@ mod tests {
                     restore_timeout: Duration::from_secs(1),
                 },
             }
+        );
+    }
+
+    #[test]
+    fn the_answer_timeout_is_configurable() {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &format!("{MINIMAL}answer_timeout_seconds = 90\n"));
+
+        let config = load(&config_path, &env(&[])).unwrap();
+
+        assert_eq!(config.final_server.answer_timeout, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn a_zero_answer_timeout_is_refused() {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &format!("{MINIMAL}answer_timeout_seconds = 0\n"));
+
+        let message = invalid_message(load(&config_path, &env(&[])), &config_path);
+
+        assert_eq!(
+            message,
+            "answer_timeout_seconds in [final] must be at least 1"
         );
     }
 

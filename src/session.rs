@@ -43,7 +43,22 @@ pub(crate) trait SpeechDetector: Send + Sync {
 pub(crate) const SPEECH_MARGIN: usize = Recording::SAMPLE_RATE as usize * 300 / 1000;
 
 pub(crate) trait FinalServer: Send + Sync {
-    fn transcribe(&self, recording: &Recording) -> Result<String, BoxError>;
+    fn transcribe(&self, recording: &Recording) -> Result<String, ServerFailure>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServerFailure {
+    /// No answer came back: the connection failed or broke off, with the reason.
+    Unreachable(String),
+    Status {
+        status: u16,
+        answer: String,
+    },
+    NoAnswer {
+        seconds: u64,
+    },
+    /// An answer without a transcription in it, with what is wrong with it.
+    NoText(String),
 }
 
 /// Puts a final text at the cursor, which reaches it without control characters and never
@@ -52,13 +67,37 @@ pub(crate) trait Insertion: Send + Sync {
     fn insert(&self, text: String);
 }
 
+/// How a dictation ended, with how often the microphone glitched during its recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FinalText {
-    pub(crate) text: String,
+pub(crate) struct Transcript {
+    pub(crate) final_text: Result<String, NoText>,
     pub(crate) glitches: u32,
 }
 
-pub(crate) type Transcript = Result<FinalText, String>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoText {
+    /// The recording held no speech, so nothing was sent; no failure.
+    NoSpeech,
+    Failed(Failure),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Recording(String),
+    NoAudio,
+    FinalServer(ServerFailure),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Busy(Busy),
+    CannotStart(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Busy {
+    Transcribing,
+}
 
 /// The final text as it is inserted, so that it cannot press Enter or send an escape sequence;
 /// `None` when nothing but whitespace is left.
@@ -209,7 +248,7 @@ fn comparable(sentence: &str) -> String {
 pub(crate) enum Outcome {
     Started,
     /// The toggle changed nothing: no recording started, or a transcription still runs.
-    Refused(String),
+    Refused(Refusal),
     Done(Transcript),
     /// A cancel discarded the dictation while its final text was on the way.
     Cancelled,
@@ -231,7 +270,7 @@ enum State {
     /// The microphone stopped at the limit; the next toggle transcribes the recording.
     AtLimit {
         id: u64,
-        stopped: Result<Stopped, String>,
+        stopped: Result<Stopped, Failure>,
     },
     Transcribing {
         id: u64,
@@ -305,7 +344,7 @@ impl Session {
             }
             busy @ State::Transcribing { .. } => {
                 shared.state = busy;
-                Outcome::Refused("a transcription is already in progress".to_owned())
+                Outcome::Refused(Refusal::Busy(Busy::Transcribing))
             }
             State::Finished(transcript) => Outcome::Done(transcript),
         }
@@ -363,7 +402,7 @@ impl Session {
                 thread::spawn(move || session.stop_at_limit(id));
                 Outcome::Started
             }
-            Err(error) => Outcome::Refused(format!("cannot start the recording: {error}")),
+            Err(error) => Outcome::Refused(Refusal::CannotStart(error.to_string())),
         }
     }
 
@@ -391,15 +430,21 @@ impl Session {
 
     /// Sends the recording and inserts its final text, unless a cancel discarded the
     /// dictation meanwhile.
-    fn transcribe(&self, id: u64, stopped: Result<Stopped, String>) -> Outcome {
-        let transcript = stopped.and_then(|stopped| self.final_text(stopped));
+    fn transcribe(&self, id: u64, stopped: Result<Stopped, Failure>) -> Outcome {
+        let transcript = match stopped {
+            Ok(stopped) => self.final_text(stopped),
+            Err(failure) => Transcript {
+                final_text: Err(NoText::Failed(failure)),
+                glitches: 0,
+            },
+        };
         let mut shared = self.lock();
         if !matches!(shared.state, State::Transcribing { id: current } if current == id) {
             return Outcome::Cancelled;
         }
         shared.state = State::Idle;
-        if let Ok(final_text) = &transcript
-            && let Some(inserted) = insertable(&final_text.text)
+        if let Ok(text) = &transcript.final_text
+            && let Some(inserted) = insertable(text)
         {
             self.insertion.insert(inserted);
         }
@@ -411,32 +456,36 @@ impl Session {
             recording,
             glitches,
         } = stopped;
-        if recording.samples.is_empty() {
-            return Err("the microphone delivered no audio, so nothing was sent".to_owned());
-        }
-        let recording = self.trimmed(recording)?;
-        let text = self
-            .final_server
-            .transcribe(&recording)
-            .map_err(|error| format!("the final server failed: {error}"))?;
-        Ok(FinalText {
-            text: without_repeated_last_sentence(replaced(&text, &self.replacements)),
+        let final_text = self
+            .sent(recording)
+            .map(|text| without_repeated_last_sentence(replaced(&text, &self.replacements)));
+        Transcript {
+            final_text,
             glitches,
-        })
+        }
     }
 
-    fn trimmed(&self, mut recording: Recording) -> Result<Recording, String> {
+    fn sent(&self, recording: Recording) -> Result<String, NoText> {
+        if recording.samples.is_empty() {
+            return Err(NoText::Failed(Failure::NoAudio));
+        }
+        let recording = self.trimmed(recording).ok_or(NoText::NoSpeech)?;
+        self.final_server
+            .transcribe(&recording)
+            .map_err(|failure| NoText::Failed(Failure::FinalServer(failure)))
+    }
+
+    fn trimmed(&self, mut recording: Recording) -> Option<Recording> {
         let length = recording.samples.len();
         let speech = self
             .speech_detector
             .speech(&recording)
-            .filter(|speech| !speech.is_empty() && speech.start < length)
-            .ok_or("no speech was heard, so nothing was sent")?;
+            .filter(|speech| !speech.is_empty() && speech.start < length)?;
         let end = speech.end.saturating_add(SPEECH_MARGIN).min(length);
         let start = speech.start.saturating_sub(SPEECH_MARGIN);
         recording.samples.truncate(end);
         recording.samples.drain(..start);
-        Ok(recording)
+        Some(recording)
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -444,10 +493,10 @@ impl Session {
     }
 }
 
-fn stop(capture: Box<dyn Capture>) -> Result<Stopped, String> {
+fn stop(capture: Box<dyn Capture>) -> Result<Stopped, Failure> {
     capture
         .stop()
-        .map_err(|error| format!("the recording failed: {error}"))
+        .map_err(|error| Failure::Recording(error.to_string()))
 }
 
 #[cfg(test)]
@@ -457,8 +506,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AudioSource, Cancelled, FinalText, Outcome, Recording, Replacement, SPEECH_MARGIN, Session,
-        SpeechDetector, insertable, replaced, without_repeated_last_sentence,
+        AudioSource, Busy, Cancelled, Failure, NoText, Outcome, Recording, Refusal, Replacement,
+        SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Transcript, insertable, replaced,
+        without_repeated_last_sentence,
     };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, FakeSpeechDetector,
@@ -469,19 +519,27 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     const SECOND: usize = Recording::SAMPLE_RATE as usize;
 
-    fn final_text(text: &str) -> FinalText {
-        FinalText {
-            text: text.to_owned(),
+    fn ended(final_text: Result<String, NoText>) -> Outcome {
+        Outcome::Done(Transcript {
+            final_text,
             glitches: 0,
-        }
+        })
     }
 
     fn text(text: &str) -> Outcome {
-        Outcome::Done(Ok(final_text(text)))
+        ended(Ok(text.to_owned()))
     }
 
-    fn failed(message: &str) -> Outcome {
-        Outcome::Done(Err(message.to_owned()))
+    fn failed(failure: Failure) -> Outcome {
+        ended(Err(NoText::Failed(failure)))
+    }
+
+    fn no_speech() -> Outcome {
+        ended(Err(NoText::NoSpeech))
+    }
+
+    fn recording_failed(reason: &str) -> Outcome {
+        failed(Failure::Recording(reason.to_owned()))
     }
 
     #[test]
@@ -587,10 +645,7 @@ mod tests {
         session.toggle();
         wait_until(|| session.waits_at_the_limit());
 
-        assert_eq!(
-            session.toggle(),
-            failed("the recording failed: the device is gone")
-        );
+        assert_eq!(session.toggle(), recording_failed("the device is gone"));
     }
 
     #[test]
@@ -783,7 +838,7 @@ mod tests {
 
         assert_eq!(
             session.toggle(),
-            Outcome::Refused("a transcription is already in progress".to_owned())
+            Outcome::Refused(Refusal::Busy(Busy::Transcribing))
         );
         release.send(()).unwrap();
         assert_eq!(stopping.join().unwrap(), text("first"));
@@ -798,7 +853,9 @@ mod tests {
         session.toggle();
         assert_eq!(
             session.toggle(),
-            failed("the final server failed: connection refused")
+            failed(Failure::FinalServer(ServerFailure::Unreachable(
+                "connection refused".to_owned()
+            )))
         );
         assert_eq!(session.toggle(), Outcome::Started);
         assert_eq!(session.toggle(), text("again"));
@@ -814,7 +871,7 @@ mod tests {
 
         assert_eq!(
             session.toggle(),
-            Outcome::Refused("cannot start the recording: no input device".to_owned())
+            Outcome::Refused(Refusal::CannotStart("no input device".to_owned()))
         );
     }
 
@@ -850,10 +907,7 @@ mod tests {
 
         session.toggle();
 
-        assert_eq!(
-            session.toggle(),
-            failed("the microphone delivered no audio, so nothing was sent")
-        );
+        assert_eq!(session.toggle(), failed(Failure::NoAudio));
         assert!(received.lock().unwrap().is_empty());
     }
 
@@ -867,10 +921,7 @@ mod tests {
 
         session.toggle();
 
-        assert_eq!(
-            session.toggle(),
-            failed("the recording failed: the device is gone")
-        );
+        assert_eq!(session.toggle(), recording_failed("the device is gone"));
     }
 
     #[test]
@@ -883,10 +934,10 @@ mod tests {
 
         assert_eq!(
             session.toggle(),
-            Outcome::Done(Ok(FinalText {
-                text: "glitchy".to_owned(),
+            Outcome::Done(Transcript {
+                final_text: Ok("glitchy".to_owned()),
                 glitches: 5,
-            }))
+            })
         );
     }
 
@@ -975,7 +1026,13 @@ mod tests {
                 test_session_inserting(audio, Box::new(final_server), insertion, NO_LIMIT);
 
             session.toggle();
-            assert!(matches!(session.toggle(), Outcome::Done(Err(_))));
+            assert!(matches!(
+                session.toggle(),
+                Outcome::Done(Transcript {
+                    final_text: Err(_),
+                    ..
+                })
+            ));
 
             assert!(inserted.lock().unwrap().is_empty());
         }
@@ -1058,7 +1115,10 @@ mod tests {
         let session = test_session(Box::new(microphone), Box::new(final_server), NO_LIMIT);
         session.toggle();
 
-        assert!(!session.keep(Ok(final_text("late"))));
+        assert!(!session.keep(Transcript {
+            final_text: Ok("late".to_owned()),
+            glitches: 0,
+        }));
 
         assert_eq!(session.toggle(), text("next"));
     }
@@ -1146,10 +1206,7 @@ mod tests {
 
         session.toggle();
 
-        assert_eq!(
-            session.toggle(),
-            failed("no speech was heard, so nothing was sent")
-        );
+        assert_eq!(session.toggle(), no_speech());
         assert!(received.lock().unwrap().is_empty());
         assert!(inserted.lock().unwrap().is_empty());
         assert_eq!(session.toggle(), Outcome::Started, "a new dictation starts");
@@ -1190,11 +1247,7 @@ mod tests {
 
             session.toggle();
 
-            assert_eq!(
-                session.toggle(),
-                failed("no speech was heard, so nothing was sent"),
-                "{span:?}"
-            );
+            assert_eq!(session.toggle(), no_speech(), "{span:?}");
             assert!(received.lock().unwrap().is_empty(), "{span:?}");
         }
     }

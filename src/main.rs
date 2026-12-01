@@ -137,7 +137,7 @@ mod tests {
 
     use super::{Cli, session};
     use crate::config::{Config, InsertionConfig};
-    use crate::session::{FinalText, Outcome, Replacement, SPEECH_MARGIN};
+    use crate::session::{NoText, Outcome, Replacement, SPEECH_MARGIN, Transcript};
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeMicrophone, decode,
         final_server_config, quiet_noise, source_files, speech_clip, wait_until,
@@ -199,7 +199,13 @@ mod tests {
         );
 
         session.toggle();
-        assert!(matches!(session.toggle(), Outcome::Done(Ok(_))));
+        assert!(matches!(
+            session.toggle(),
+            Outcome::Done(Transcript {
+                final_text: Ok(_),
+                ..
+            })
+        ));
 
         let request = fake.requests.recv_timeout(Duration::from_secs(10)).unwrap();
         let sent = decode(&request.multipart().pop().unwrap().data).samples;
@@ -234,10 +240,10 @@ mod tests {
 
         assert_eq!(
             session.toggle(),
-            Outcome::Done(Ok(FinalText {
-                text: "Ich nutze Claude Code.".to_owned(),
+            Outcome::Done(Transcript {
+                final_text: Ok("Ich nutze Claude Code.".to_owned()),
                 glitches: 0,
-            }))
+            })
         );
     }
 
@@ -255,7 +261,10 @@ mod tests {
 
         assert_eq!(
             session.toggle(),
-            Outcome::Done(Err("no speech was heard, so nothing was sent".to_owned()))
+            Outcome::Done(Transcript {
+                final_text: Err(NoText::NoSpeech),
+                glitches: 0,
+            })
         );
     }
 

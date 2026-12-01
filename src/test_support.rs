@@ -12,8 +12,8 @@ use std::{fs, process};
 
 use crate::config::{ApiKey, FinalServerConfig};
 use crate::session::{
-    AudioSource, BoxError, Capture, FinalServer, Insertion, Recording, Session, SpeechDetector,
-    Stopped,
+    AudioSource, BoxError, Capture, FinalServer, Insertion, Recording, ServerFailure, Session,
+    SpeechDetector, Stopped,
 };
 
 pub(crate) struct TempDir(PathBuf);
@@ -294,6 +294,7 @@ pub(crate) fn final_server_config(url: &str, api_key: Option<&str>) -> FinalServ
         model: "whisper-large-v3".to_owned(),
         api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
         vocabulary_prompt: None,
+        answer_timeout: Duration::from_secs(30),
     }
 }
 
@@ -326,13 +327,17 @@ impl FakeFinalServer {
 }
 
 impl FinalServer for FakeFinalServer {
-    fn transcribe(&self, recording: &Recording) -> Result<String, BoxError> {
+    fn transcribe(&self, recording: &Recording) -> Result<String, ServerFailure> {
         self.received.lock().unwrap().push(recording.clone());
         if let Some(release) = &self.release {
-            release.lock().unwrap().recv()?;
+            release
+                .lock()
+                .unwrap()
+                .recv()
+                .map_err(|error| ServerFailure::Unreachable(error.to_string()))?;
         }
         let answer = self.answers.lock().unwrap().pop().expect("an answer left");
-        answer.map_err(Into::into)
+        answer.map_err(ServerFailure::Unreachable)
     }
 }
 

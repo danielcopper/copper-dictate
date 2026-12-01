@@ -3,13 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use thiserror::Error;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
 use crate::config::FinalServerConfig;
 use crate::servers::wav;
-use crate::session::{BoxError, FinalServer, Recording};
+use crate::session::{FinalServer, Recording, ServerFailure};
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 ///
@@ -19,17 +18,7 @@ use crate::session::{BoxError, FinalServer, Recording};
 pub(crate) struct HttpFinalServer {
     agent: Agent,
     config: FinalServerConfig,
-    answer_minute: Duration,
-}
-
-#[derive(Debug, Error)]
-enum FinalServerError {
-    #[error("the final server answered {status}: {body}")]
-    Status { status: u16, body: String },
-    #[error("the final server's answer holds no transcription: {0}")]
-    Answer(#[from] serde_json::Error),
-    #[error("the final server did not answer within {minutes} minutes")]
-    NoAnswer { minutes: u32 },
+    answer_second: Duration,
 }
 
 struct Timeouts {
@@ -37,20 +26,18 @@ struct Timeouts {
     write: Duration,
     body: Duration,
     /// The unit of the answer bound; tests shorten it.
-    answer_minute: Duration,
+    answer_second: Duration,
 }
 
 // These end a connection that does not open, a server that stops reading the audio and
 // an answer body that takes longer than a minute; the wait for the answer, which a slow
-// server spends transcribing, grows with the recording instead (`answer_minutes`).
+// server spends transcribing, grows with the recording instead (`answer_seconds`).
 const TIMEOUTS: Timeouts = Timeouts {
     connect: Duration::from_secs(10),
     write: Duration::from_secs(60),
     body: Duration::from_secs(60),
-    answer_minute: Duration::from_mins(1),
+    answer_second: Duration::from_secs(1),
 };
-
-const LEAST_ANSWER_MINUTES: u32 = 10;
 
 const ERROR_ANSWER_LIMIT: usize = 1000;
 
@@ -85,23 +72,26 @@ impl HttpFinalServer {
         Self {
             agent,
             config,
-            answer_minute: timeouts.answer_minute,
+            answer_second: timeouts.answer_second,
         }
     }
 }
 
-fn answer_minutes(samples: usize) -> u32 {
-    let seconds = u64::try_from(samples)
+/// The configured wait plus the recording's length, rounded up to whole seconds.
+fn answer_seconds(answer_timeout: Duration, samples: usize) -> u64 {
+    let recording = u64::try_from(samples)
         .unwrap_or(u64::MAX)
         .div_ceil(u64::from(Recording::SAMPLE_RATE));
-    u32::try_from(seconds.saturating_mul(2).div_ceil(60))
-        .unwrap_or(u32::MAX)
-        .max(LEAST_ANSWER_MINUTES)
+    answer_timeout.as_secs().saturating_add(recording)
+}
+
+fn unreachable(error: &impl ToString) -> ServerFailure {
+    ServerFailure::Unreachable(error.to_string())
 }
 
 impl FinalServer for HttpFinalServer {
-    fn transcribe(&self, recording: &Recording) -> Result<String, BoxError> {
-        let wav = wav::encode(&recording.samples)?;
+    fn transcribe(&self, recording: &Recording) -> Result<String, ServerFailure> {
+        let wav = wav::encode(&recording.samples).map_err(|error| unreachable(&error))?;
         let (content_type, body) = multipart(
             &self.config.model,
             self.config.vocabulary_prompt.as_deref(),
@@ -114,28 +104,30 @@ impl FinalServer for HttpFinalServer {
         if let Some(key) = &self.config.api_key {
             request = request.header("Authorization", key.bearer());
         }
-        let minutes = answer_minutes(recording.samples.len());
-        let request = request
-            .config()
-            .timeout_recv_response(Some(self.answer_minute.saturating_mul(minutes)))
-            .build();
+        let seconds = answer_seconds(self.config.answer_timeout, recording.samples.len());
+        let bound = self
+            .answer_second
+            .saturating_mul(u32::try_from(seconds).unwrap_or(u32::MAX));
+        let request = request.config().timeout_recv_response(Some(bound)).build();
         let mut response = match request.send(&body[..]) {
             Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse)) => {
-                return Err(FinalServerError::NoAnswer { minutes }.into());
+                return Err(ServerFailure::NoAnswer { seconds });
             }
-            result => result?,
+            result => result.map_err(|error| unreachable(&error))?,
         };
         let status = response.status();
         if !status.is_success() {
-            return Err(FinalServerError::Status {
+            return Err(ServerFailure::Status {
                 status: status.as_u16(),
-                body: error_answer(response.body_mut()),
-            }
-            .into());
+                answer: error_answer(response.body_mut()),
+            });
         }
-        let answer = response.body_mut().read_to_string()?;
-        let transcription: Transcription =
-            serde_json::from_str(&answer).map_err(FinalServerError::from)?;
+        let answer = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| unreachable(&error))?;
+        let transcription: Transcription = serde_json::from_str(&answer)
+            .map_err(|error| ServerFailure::NoText(error.to_string()))?;
         Ok(transcription.text)
     }
 }
@@ -211,10 +203,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        HttpFinalServer, TIMEOUTS, Timeouts, answer_minutes, boundary_absent_from, multipart,
+        HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds, boundary_absent_from, multipart,
     };
     use crate::config;
-    use crate::session::{BoxError, FinalServer, Recording};
+    use crate::session::{FinalServer, Recording, ServerFailure};
     use crate::test_support::{
         Decoded, FakeHttpServer, HttpAnswer, Part, Request, TempDir, decode, final_server_config,
         read_request,
@@ -230,6 +222,17 @@ mod tests {
         HttpFinalServer::with_timeouts(final_server_config(url, None), timeouts)
     }
 
+    fn status(status: u16, answer: &str) -> ServerFailure {
+        ServerFailure::Status {
+            status,
+            answer: answer.to_owned(),
+        }
+    }
+
+    fn timed_out(result: &Result<String, ServerFailure>) -> bool {
+        matches!(result, Err(ServerFailure::Unreachable(reason)) if reason.contains("timeout"))
+    }
+
     fn short_silence() -> Recording {
         Recording {
             samples: vec![0; 160],
@@ -241,14 +244,10 @@ mod tests {
         server: HttpFinalServer,
         recording: Recording,
         limit: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<String, ServerFailure> {
         let (sender, result) = mpsc::channel();
         thread::spawn(move || {
-            let _ = sender.send(
-                server
-                    .transcribe(&recording)
-                    .map_err(|error: BoxError| error.to_string()),
-            );
+            let _ = sender.send(server.transcribe(&recording));
         });
         result
             .recv_timeout(limit)
@@ -356,10 +355,7 @@ mod tests {
             })
             .unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            r#"the final server answered 401: {"error":"bad key"}"#
-        );
+        assert_eq!(error, status(401, r#"{"error":"bad key"}"#));
     }
 
     #[test]
@@ -372,12 +368,7 @@ mod tests {
             })
             .unwrap_err();
 
-        assert!(
-            error
-                .to_string()
-                .starts_with("the final server's answer holds no transcription"),
-            "{error}"
-        );
+        assert!(matches!(error, ServerFailure::NoText(_)), "{error:?}");
     }
 
     #[test]
@@ -395,7 +386,10 @@ mod tests {
             samples: vec![0; 160],
         });
 
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(ServerFailure::Unreachable(_))),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -417,7 +411,7 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        assert_eq!(result.unwrap_err(), "the final server answered 302: moved");
+        assert_eq!(result.unwrap_err(), status(302, "moved"));
         assert_eq!(
             elsewhere.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock,
@@ -437,10 +431,7 @@ mod tests {
             .transcribe(&short_silence())
             .unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            "the final server answered 502: \u{fffd}\u{fffd}x"
-        );
+        assert_eq!(error, status(502, "\u{fffd}\u{fffd}x"));
     }
 
     #[test]
@@ -451,68 +442,71 @@ mod tests {
             .transcribe(&short_silence())
             .unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            format!("the final server answered 500: {}…", "x".repeat(1000))
-        );
+        assert_eq!(error, status(500, &format!("{}…", "x".repeat(1000))));
     }
 
-    #[test]
-    fn a_server_that_never_answers_times_out_and_names_the_bound() {
-        let (url, _read) = server_that_never_answers();
-        let timeouts = Timeouts {
-            answer_minute: Duration::from_millis(30),
-            ..TIMEOUTS
-        };
+    const SHORTENED_SECOND: Duration = Duration::from_millis(20);
 
-        let result = transcribe_within(
-            with_timeouts(&url, &timeouts),
-            short_silence(),
-            Duration::from_secs(10),
-        );
-
-        assert_eq!(
-            result.unwrap_err(),
-            "the final server did not answer within 10 minutes"
-        );
-    }
-
-    #[test]
-    fn a_long_recording_gives_the_server_longer_to_answer() {
+    /// Sends two seconds of audio to a server that never answers: the failure and how long
+    /// the client waited, in shortened seconds.
+    fn waited_for_no_answer(server_config: &str) -> (ServerFailure, f64) {
         let (url, read) = server_that_never_answers();
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &url, server_config);
+        let config = config::load(&config_path, &|_: &str| None).unwrap();
         let timeouts = Timeouts {
-            answer_minute: Duration::from_millis(100),
+            answer_second: SHORTENED_SECOND,
             ..TIMEOUTS
         };
 
         let result = transcribe_within(
-            with_timeouts(&url, &timeouts),
+            HttpFinalServer::with_timeouts(config.final_server, &timeouts),
             Recording {
-                samples: vec![0; 10 * 60 * 16_000],
+                samples: vec![0; 2 * 16_000],
             },
-            Duration::from_secs(30),
+            Duration::from_secs(10),
         );
         let waited = read.recv().unwrap().elapsed();
 
-        assert_eq!(
+        (
             result.unwrap_err(),
-            "the final server did not answer within 20 minutes"
-        );
+            waited.as_secs_f64() / SHORTENED_SECOND.as_secs_f64(),
+        )
+    }
+
+    #[test]
+    fn a_server_that_never_answers_fails_after_thirty_seconds_plus_the_recordings_length() {
+        let (failure, waited) = waited_for_no_answer("");
+
+        assert_eq!(failure, ServerFailure::NoAnswer { seconds: 32 });
         assert!(
-            waited > Duration::from_millis(1500),
-            "waited {waited:?}: twenty shortened minutes, not ten"
+            (32.0..40.0).contains(&waited),
+            "waited {waited} shortened seconds"
         );
     }
 
     #[test]
-    fn the_answer_bound_is_twice_the_recording_and_at_least_ten_minutes() {
-        let minute = 60 * 16_000;
+    fn a_server_that_never_answers_fails_after_the_configured_seconds_plus_the_recordings_length() {
+        let (failure, waited) = waited_for_no_answer("answer_timeout_seconds = 5\n");
 
-        assert_eq!(answer_minutes(0), 10);
-        assert_eq!(answer_minutes(5 * minute), 10);
-        assert_eq!(answer_minutes(6 * minute), 12);
-        assert_eq!(answer_minutes(6 * minute + 1), 13, "rounded up");
-        assert_eq!(answer_minutes(15 * minute), 30);
+        assert_eq!(failure, ServerFailure::NoAnswer { seconds: 7 });
+        assert!(
+            (7.0..15.0).contains(&waited),
+            "waited {waited} shortened seconds"
+        );
+    }
+
+    #[test]
+    fn the_answer_bound_is_the_configured_seconds_plus_the_recording_rounded_up() {
+        let thirty = Duration::from_secs(30);
+        let second = 16_000;
+
+        assert_eq!(answer_seconds(thirty, 0), 30);
+        assert_eq!(answer_seconds(thirty, 1), 31, "rounded up");
+        assert_eq!(answer_seconds(thirty, second), 31);
+        assert_eq!(answer_seconds(thirty, second + 1), 32);
+        assert_eq!(answer_seconds(thirty, 15 * 60 * second), 930);
+        assert_eq!(answer_seconds(Duration::from_secs(5), 10 * second), 15);
     }
 
     #[test]
@@ -536,8 +530,7 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        let error = result.unwrap_err();
-        assert!(error.contains("timeout"), "{error}");
+        assert!(timed_out(&result), "{result:?}");
     }
 
     #[test]
@@ -563,8 +556,7 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        let error = result.unwrap_err();
-        assert!(error.contains("timeout"), "{error}");
+        assert!(timed_out(&result), "{result:?}");
     }
 
     #[test]

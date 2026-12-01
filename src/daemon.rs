@@ -13,7 +13,9 @@ use thiserror::Error;
 
 use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_message};
 use crate::log;
-use crate::session::{Cancelled, Outcome, Session};
+use crate::session::{
+    Busy, Cancelled, Failure, NoText, Outcome, Refusal, ServerFailure, Session, Transcript,
+};
 use crate::xdg;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -91,20 +93,7 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
             );
         }
     };
-    let reply = match &outcome {
-        Outcome::Started => Reply::Recording,
-        Outcome::Done(Ok(final_text)) => Reply::Text {
-            text: final_text.text.clone(),
-            glitches: final_text.glitches,
-        },
-        Outcome::Refused(message) | Outcome::Done(Err(message)) => Reply::Error {
-            message: message.clone(),
-        },
-        Outcome::Cancelled => Reply::Error {
-            message: "the dictation was cancelled, so its final text is discarded".to_owned(),
-        },
-    };
-    let Err(error) = write_message(connection, &reply) else {
+    let Err(error) = write_message(connection, &reply(&outcome)) else {
         return Ok(());
     };
     let Outcome::Done(transcript) = outcome else {
@@ -120,6 +109,68 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+fn reply(outcome: &Outcome) -> Reply {
+    let message = match outcome {
+        Outcome::Started => return Reply::Recording,
+        Outcome::Done(Transcript {
+            final_text: Ok(text),
+            glitches,
+        }) => {
+            return Reply::Text {
+                text: text.clone(),
+                glitches: *glitches,
+            };
+        }
+        Outcome::Done(Transcript {
+            final_text: Err(no_text),
+            ..
+        }) => no_text_message(no_text),
+        Outcome::Refused(refusal) => refusal_message(refusal),
+        Outcome::Cancelled => {
+            "the dictation was cancelled, so its final text is discarded".to_owned()
+        }
+    };
+    Reply::Error { message }
+}
+
+fn refusal_message(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Busy(Busy::Transcribing) => "a transcription is already in progress".to_owned(),
+        Refusal::CannotStart(reason) => format!("cannot start the recording: {reason}"),
+    }
+}
+
+fn no_text_message(no_text: &NoText) -> String {
+    match no_text {
+        NoText::NoSpeech => "no speech was heard, so nothing was sent".to_owned(),
+        NoText::Failed(Failure::Recording(reason)) => format!("the recording failed: {reason}"),
+        NoText::Failed(Failure::NoAudio) => {
+            "the microphone delivered no audio, so nothing was sent".to_owned()
+        }
+        NoText::Failed(Failure::FinalServer(failure)) => {
+            format!(
+                "the final server failed: {}",
+                server_failure_message(failure)
+            )
+        }
+    }
+}
+
+fn server_failure_message(failure: &ServerFailure) -> String {
+    match failure {
+        ServerFailure::Unreachable(reason) => reason.clone(),
+        ServerFailure::Status { status, answer } => {
+            format!("the final server answered {status}: {answer}")
+        }
+        ServerFailure::NoAnswer { seconds } => {
+            format!("the final server did not answer within {seconds} seconds")
+        }
+        ServerFailure::NoText(reason) => {
+            format!("the final server's answer holds no transcription: {reason}")
+        }
+    }
 }
 
 fn cancel_reply(cancelled: Option<Cancelled>) -> Reply {
@@ -154,7 +205,7 @@ mod tests {
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
     use crate::servers::final_server::HttpFinalServer;
-    use crate::session::{Outcome, Session};
+    use crate::session::{Outcome, Refusal, Session};
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeMicrophone, TempDir, decode,
         final_server_config, test_session, wait_until,
@@ -552,7 +603,7 @@ mod tests {
 
         assert_eq!(
             session.toggle(),
-            Outcome::Refused("cannot start the recording: no input device".to_owned()),
+            Outcome::Refused(Refusal::CannotStart("no input device".to_owned())),
             "the next toggle tries to start a recording again"
         );
     }
