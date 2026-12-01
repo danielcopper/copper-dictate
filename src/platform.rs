@@ -90,7 +90,22 @@ mod tests {
 
     use rustix::event::{PollFd, PollFlags};
 
-    use super::poll_until;
+    use super::{insertion, poll_until};
+    use crate::config::InsertionConfig;
+
+    #[test]
+    fn without_a_wayland_session_a_copy_fails_with_the_reason() {
+        let config = InsertionConfig {
+            restore_timeout: Duration::from_secs(1),
+        };
+
+        let (_insertion, copying) = insertion(&|_| None, &config);
+
+        assert_eq!(
+            copying.copy("text".to_owned()),
+            Err("no Wayland session (WAYLAND_DISPLAY is not set)".to_owned())
+        );
+    }
 
     #[test]
     fn a_wait_ends_at_its_deadline_when_nothing_is_ready() {
