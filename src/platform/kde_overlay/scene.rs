@@ -367,11 +367,7 @@ impl Scene {
             || !self.lift.settled(now)
             || self.heights.iter().any(|height| !height.settled(now))
             || self.colours.iter().any(|colour| !colour.settled(now))
-            || match self.mode {
-                Mode::Voice => false,
-                Mode::Flat => self.shares.iter().any(|share| *share > 0.0),
-                Mode::Pulse { .. } => true,
-            };
+            || self.ticks();
         if moving {
             return Some(now);
         }
@@ -417,7 +413,19 @@ impl Scene {
         }
     }
 
+    /// Whether a tick changes the wave; a tick runs only then.
+    fn ticks(&self) -> bool {
+        match self.mode {
+            Mode::Voice => false,
+            Mode::Flat => self.shares.iter().any(|share| *share > 0.0),
+            Mode::Pulse { .. } => true,
+        }
+    }
+
     fn tick(&mut self, at: Instant) {
+        if !self.ticks() {
+            return;
+        }
         match self.mode {
             Mode::Voice => {}
             Mode::Flat => self.push(0.0, at),
@@ -828,6 +836,40 @@ mod tests {
             watched.look(frame);
         }
         assert_eq!(watched.next_change(3000), None);
+    }
+
+    #[test]
+    fn an_overlay_that_waits_for_the_next_event_looks_the_same_until_it_comes() {
+        let mut watched = Watched::new();
+        let mut events = [
+            (0, OverlayEvent::Recording),
+            (10, OverlayEvent::Level { dbfs: -10.0 }),
+            (1000, OverlayEvent::AtLimit),
+            (4000, OverlayEvent::Transcribing),
+            (6000, OverlayEvent::Done),
+        ]
+        .into_iter()
+        .peekable();
+        let mut still_look = None;
+        let mut still_frames = 0;
+
+        for frame in (0..9000).step_by(16) {
+            while let Some((at, event)) = events.next_if(|(at, _)| *at <= frame) {
+                watched.at(at, event);
+                still_look = None;
+            }
+            let look = watched.look(frame);
+            if let Some(still) = still_look.take() {
+                assert_eq!(look, still, "{frame}");
+            }
+            let now = watched.start + ms(frame);
+            if !watched.scene.gone(now) && watched.scene.next_change(now).is_none() {
+                still_frames += 1;
+                still_look = Some(look);
+            }
+        }
+
+        assert!(still_frames > 50, "{still_frames}");
     }
 
     #[test]
