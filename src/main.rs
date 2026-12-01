@@ -154,7 +154,9 @@ fn session(
         config.replacements,
         config.max_recording,
     );
-    session.offer_kept_recording();
+    if let Err(reason) = session.offer_kept_recording() {
+        log::eprint(format_args!("no retry offered at start: {reason}"));
+    }
     session
 }
 

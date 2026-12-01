@@ -577,3 +577,30 @@ fn without_a_wayland_session_the_daemon_starts_and_says_once_why_it_cannot_inser
     empty_display.env("WAYLAND_DISPLAY", "");
     assert_eq!(lines_until_listening(empty_display), expected);
 }
+
+#[test]
+fn a_kept_recording_the_daemon_cannot_read_at_start_is_named_in_one_log_line_with_the_reason() {
+    let sandbox = Sandbox::new("unreadable-kept");
+    sandbox.write_config("[notifications]\nenabled = false\n");
+    let kept = sandbox
+        .path()
+        .join(".local/state/copper-dictate/failed-recording.wav");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::write(&kept, b"no recording").unwrap();
+
+    let lines = lines_until_listening(sandbox.command(&["daemon"]));
+
+    let expected = format!(
+        "copper-dictate: no retry offered at start: the kept recording {} is not a recording copper-dictate wrote\n",
+        kept.display()
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("kept recording"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(lines.contains(&expected), "{lines:?}");
+}

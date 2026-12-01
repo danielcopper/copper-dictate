@@ -427,12 +427,13 @@ impl Session {
         }
     }
 
-    /// Offers the retry of a recording kept before the session began; one it cannot read is left
-    /// for a retry to report.
-    pub(crate) fn offer_kept_recording(&self) {
-        if matches!(self.parts.kept.recording(), Ok(Some(_))) {
+    /// Offers the retry of a recording kept before the session began; for one it cannot read, it
+    /// notifies nothing and returns the reason.
+    pub(crate) fn offer_kept_recording(&self) -> Result<(), String> {
+        if self.parts.kept.recording()?.is_some() {
             self.parts.notifier.kept();
         }
+        Ok(())
     }
 
     /// Sends the kept recording to the final server again and inserts its final text; a
@@ -2366,28 +2367,37 @@ mod tests {
             &kept,
         );
 
-        watched.session.offer_kept_recording();
+        assert_eq!(watched.session.offer_kept_recording(), Ok(()));
 
         assert_eq!(watched.notices(), [Notice::Kept]);
     }
 
     #[test]
-    fn a_session_that_begins_without_a_recording_it_can_read_offers_no_retry() {
+    fn a_session_that_begins_without_a_kept_recording_offers_no_retry() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let kept = FakeKeptRecording::default();
-        let empty = Watched::keeping(
+        let watched = Watched::keeping(
             Box::new(microphone),
             Box::new(FakeFinalServer::answering(&[])),
             &kept,
         );
+
+        assert_eq!(watched.session.offer_kept_recording(), Ok(()));
+
+        assert_eq!(watched.notices(), []);
+    }
+
+    #[test]
+    fn a_session_that_begins_with_a_kept_recording_it_cannot_read_gives_the_reason() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
-        let (unreadable, _received) = keeping_nothing(microphone, FakeFinalServer::answering(&[]));
+        let (watched, _received) = keeping_nothing(microphone, FakeFinalServer::answering(&[]));
 
-        empty.session.offer_kept_recording();
-        unreadable.session.offer_kept_recording();
+        assert_eq!(
+            watched.session.offer_kept_recording(),
+            Err("cannot read the kept recording: permission denied".to_owned())
+        );
 
-        assert_eq!(empty.notices(), []);
-        assert_eq!(unreadable.notices(), []);
+        assert_eq!(watched.notices(), []);
     }
 
     #[test]
