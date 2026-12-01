@@ -5,8 +5,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-
 pub(crate) type BoxError = Box<dyn Error + Send + Sync>;
 
 /// The audio of one dictation, mono at [`Recording::SAMPLE_RATE`].
@@ -167,9 +165,8 @@ pub(crate) trait Notifier: Send + Sync {
     fn kept(&self);
 }
 
-/// What the overlay shows of a dictation, as the overlay protocol carries it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
+/// What the overlay shows of a dictation.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum OverlayEvent {
     Recording,
     Level { dbfs: f64 },
@@ -186,11 +183,8 @@ pub(crate) trait Overlay: Send + Sync {
     fn show(&self, event: OverlayEvent);
 }
 
-/// How often the overlay gets the microphone's loudness.
-const LEVEL_INTERVAL: Duration = Duration::from_millis(33);
+pub(crate) const LEVEL_INTERVAL: Duration = Duration::from_millis(33);
 
-/// How long before the recording limit the overlay counts down: a minute, or half of a limit
-/// under two minutes.
 pub(crate) fn countdown(limit: Duration) -> Duration {
     if limit >= Duration::from_secs(120) {
         Duration::from_secs(60)
@@ -199,7 +193,7 @@ pub(crate) fn countdown(limit: Duration) -> Duration {
     }
 }
 
-fn whole_seconds(duration: Duration) -> u64 {
+pub(crate) fn whole_seconds(duration: Duration) -> u64 {
     duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
@@ -387,8 +381,7 @@ enum State {
     },
     Transcribing {
         id: u64,
-        /// Whether the overlay shows it: a dictation's transcription, not a retry's.
-        overlaid: bool,
+        transcription: Transcription,
     },
     Finished(Transcript),
 }
@@ -416,12 +409,12 @@ impl Shared {
 
 /// What a transcription belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Run {
+enum Transcription {
     Dictation,
     Retry(RetryBy),
 }
 
-impl Run {
+impl Transcription {
     fn inserts(self) -> bool {
         matches!(self, Self::Dictation | Self::Retry(RetryBy::Command))
     }
@@ -526,7 +519,7 @@ impl Session {
         shared.next_id += 1;
         shared.state = State::Transcribing {
             id,
-            overlaid: false,
+            transcription: Transcription::Retry(by),
         };
         drop(shared);
         self.parts.notifier.retrying();
@@ -535,7 +528,7 @@ impl Session {
             .final_server
             .transcribe(&recording)
             .map(|text| self.filtered(&text));
-        let outcome = self.finish(id, Run::Retry(by), || match answer {
+        let outcome = self.finish(id, || match answer {
             Ok(text) => {
                 if by == RetryBy::Command {
                     self.parts.kept.discard();
@@ -594,7 +587,10 @@ impl Session {
                 (Cancelled::Recording, true)
             }
             State::AtLimit { .. } => (Cancelled::Recording, true),
-            State::Transcribing { overlaid, .. } => (Cancelled::FinalText, overlaid),
+            State::Transcribing { transcription, .. } => (
+                Cancelled::FinalText,
+                transcription == Transcription::Dictation,
+            ),
             other @ (State::Idle | State::Finished(_)) => {
                 shared.state = other;
                 return None;
@@ -661,12 +657,13 @@ impl Session {
     }
 
     fn begin_transcribing(&self, shared: &mut Shared, id: u64) {
-        shared.state = State::Transcribing { id, overlaid: true };
+        shared.state = State::Transcribing {
+            id,
+            transcription: Transcription::Dictation,
+        };
         self.parts.overlay.show(OverlayEvent::Transcribing);
     }
 
-    /// While the recording `id` runs, sends the overlay the microphone's loudness, and the time
-    /// left once the countdown begins; stops the microphone at the limit.
     fn watch_recording(&self, id: u64) {
         let limit = Instant::now() + self.max_recording;
         let countdown_from = limit
@@ -722,7 +719,7 @@ impl Session {
             Ok(stopped) => self.final_text(stopped),
             Err(failure) => Err(Unanswered::NoText(NoText::Failed(failure))),
         };
-        self.finish(id, Run::Dictation, || match answer {
+        self.finish(id, || match answer {
             Ok(final_text) => Ok(final_text),
             Err(Unanswered::NoText(no_text)) => Err(no_text),
             Err(Unanswered::Failed(failure, recording)) => {
@@ -735,21 +732,26 @@ impl Session {
     }
 
     /// Ends the transcription `id` with the transcript `settle` returns under the lock, and
-    /// inserts its final text when the run inserts, unless a cancel discarded it meanwhile.
-    fn finish(&self, id: u64, run: Run, settle: impl FnOnce() -> Transcript) -> Outcome {
+    /// inserts its final text when the transcription inserts, unless a cancel discarded it
+    /// meanwhile.
+    fn finish(&self, id: u64, settle: impl FnOnce() -> Transcript) -> Outcome {
         let mut shared = self.lock();
-        if !matches!(shared.state, State::Transcribing { id: current, .. } if current == id) {
-            return Outcome::Cancelled;
-        }
+        let transcription = match shared.state {
+            State::Transcribing {
+                id: current,
+                transcription,
+            } if current == id => transcription,
+            _ => return Outcome::Cancelled,
+        };
         shared.state = State::Idle;
         let transcript = settle();
-        if run.inserts()
+        if transcription.inserts()
             && let Ok(final_text) = &transcript
             && let Some(text) = insertable(&final_text.text)
         {
             self.parts.insertion.insert(text);
         }
-        if run == Run::Dictation {
+        if transcription == Transcription::Dictation {
             self.parts.overlay.show(match transcript {
                 Ok(_) | Err(NoText::NoSpeech) => OverlayEvent::Done,
                 Err(NoText::Failed(_)) => OverlayEvent::Failed,
@@ -830,7 +832,7 @@ mod tests {
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         AudioSource, Busy, Cancelled, Copying, Failure, FinalServer, FinalText, KeptRecording,
@@ -2792,6 +2794,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_at_the_limit_ends_the_overlay_with_cancelled() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let (session, overlay) = overlaid(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            Duration::from_millis(50),
+        );
+        session.toggle();
+        wait_until(|| session.waits_at_the_limit());
+
+        session.cancel();
+
+        assert_eq!(
+            states(&overlay),
+            [
+                OverlayEvent::Recording,
+                OverlayEvent::LimitNear { seconds: 1 },
+                OverlayEvent::AtLimit,
+                OverlayEvent::Cancelled
+            ]
+        );
+    }
+
+    #[test]
     fn the_countdown_begins_halfway_through_a_limit_under_two_minutes() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let limit = Duration::from_millis(600);
@@ -2840,21 +2866,39 @@ mod tests {
             NO_LIMIT,
         );
 
+        let levels = || -> Vec<(Instant, OverlayEvent)> {
+            overlay
+                .shown
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, event)| matches!(event, OverlayEvent::Level { .. }))
+                .copied()
+                .collect()
+        };
+
         session.toggle();
-        wait_until(|| overlay.events().len() >= 4);
+        wait_until(|| levels().len() >= 6);
         session.cancel();
 
-        let levels: Vec<OverlayEvent> = overlay
-            .events()
-            .into_iter()
-            .filter(|event| matches!(event, OverlayEvent::Level { .. }))
-            .collect();
-        assert!(levels.len() >= 3, "{levels:?}");
+        let levels = levels();
         assert!(
             levels
                 .iter()
-                .all(|level| *level == OverlayEvent::Level { dbfs: -6.0 }),
+                .all(|(_, level)| *level == OverlayEvent::Level { dbfs: -6.0 }),
             "{levels:?}"
+        );
+        let gaps: Vec<Duration> = levels[..6]
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect();
+        assert!(
+            gaps.iter().all(|gap| *gap >= Duration::from_millis(25)),
+            "{gaps:?}"
+        );
+        assert!(
+            gaps.iter().sum::<Duration>() <= Duration::from_millis(500),
+            "{gaps:?}"
         );
     }
 

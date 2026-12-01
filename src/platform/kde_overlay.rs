@@ -27,15 +27,15 @@ use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, EventQueue, QueueHandle};
 
 use self::paint::{Canvas, Mask, Painter, ROOM_BESIDE, SURFACE_HEIGHT};
-use self::scene::{GAP, PADDING, PADDING_BESIDE_TEXT, Run, Scene, WAVE_WIDTH};
+use self::scene::{GAP, PADDING, PADDING_BESIDE_TEXT, Scene, Span, WAVE_WIDTH};
 use self::text::Fonts;
-use crate::daemon::protocol::{ReadError, read_message};
+use crate::daemon::protocol::{OverlayMessage, ReadError, read_message};
 use crate::log;
 use crate::platform;
 use crate::session::OverlayEvent;
 use crate::xdg::Env;
 
-/// A line of the daemon's longer than this is no event; it is dropped.
+/// An unended line buffered beyond this many bytes is dropped.
 const LONGEST_LINE: usize = 64 * 1024;
 /// The room the label's overshoot may take beyond its widest text.
 const OVERSHOOT_ROOM: f64 = 1.1;
@@ -61,7 +61,7 @@ pub(crate) fn run(env: Env<'_>) -> bool {
 fn serve(fonts: Option<Fonts>) -> Result<(), String> {
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("no Wayland compositor answers: {error}"))?;
-    let (globals, mut queue): (_, EventQueue<Overlay>) =
+    let (globals, mut queue): (_, EventQueue<OverlayWindow>) =
         registry_queue_init(&connection).map_err(wayland)?;
     let handle = queue.handle();
     let compositor = CompositorState::bind(&globals, &handle)
@@ -71,7 +71,7 @@ fn serve(fonts: Option<Fonts>) -> Result<(), String> {
     let shm = Shm::bind(&globals, &handle)
         .map_err(|error| format!("the compositor offers no wl_shm: {error}"))?;
     let pool = SlotPool::new(64 * 1024, &shm).map_err(wayland)?;
-    let mut overlay = Overlay {
+    let mut overlay = OverlayWindow {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &handle),
         compositor,
@@ -83,6 +83,7 @@ fn serve(fonts: Option<Fonts>) -> Result<(), String> {
         fonts,
         width: 0,
         surface: None,
+        wake: None,
         failure: None,
     };
     overlay.width = overlay.surface_width();
@@ -103,7 +104,7 @@ fn serve(fonts: Option<Fonts>) -> Result<(), String> {
             PollFd::new(&compositor_fd, PollFlags::IN),
             PollFd::new(&stdin, PollFlags::IN),
         ];
-        platform::poll_until(&mut waiting, None).map_err(wayland)?;
+        platform::poll_until(&mut waiting, overlay.wake).map_err(wayland)?;
         let compositor_spoke = !waiting[0].revents().is_empty();
         let daemon_spoke = !waiting[1].revents().is_empty();
         if compositor_spoke {
@@ -131,6 +132,9 @@ fn serve(fonts: Option<Fonts>) -> Result<(), String> {
                 }
             }
         }
+        if overlay.wake.is_some_and(|at| Instant::now() >= at) {
+            overlay.draw(&handle);
+        }
     }
 }
 
@@ -150,8 +154,8 @@ impl Lines {
         let mut events = Vec::new();
         while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
-            match read_message::<OverlayEvent>(&mut line.as_slice()) {
-                Ok(Some(event)) => events.push(Ok(event)),
+            match read_message::<OverlayMessage>(&mut line.as_slice()) {
+                Ok(Some(message)) => events.push(Ok(event(message))),
                 Ok(None) => {}
                 Err(error) => events.push(Err(error)),
             }
@@ -163,15 +167,29 @@ impl Lines {
     }
 }
 
+fn event(message: OverlayMessage) -> OverlayEvent {
+    match message {
+        OverlayMessage::Recording => OverlayEvent::Recording,
+        OverlayMessage::Level { dbfs } => OverlayEvent::Level { dbfs },
+        OverlayMessage::LimitNear { seconds } => OverlayEvent::LimitNear { seconds },
+        OverlayMessage::AtLimit => OverlayEvent::AtLimit,
+        OverlayMessage::Transcribing => OverlayEvent::Transcribing,
+        OverlayMessage::Done => OverlayEvent::Done,
+        OverlayMessage::Cancelled => OverlayEvent::Cancelled,
+        OverlayMessage::Failed => OverlayEvent::Failed,
+    }
+}
+
 struct Surface {
     layer: LayerSurface,
     scale: u32,
     configured: bool,
+    frame_pending: bool,
     /// The label's text as last drawn, at the scale it was drawn at.
-    mask: Option<(Vec<Run>, u32, Mask)>,
+    mask: Option<(Vec<Span>, u32, Mask)>,
 }
 
-struct Overlay {
+struct OverlayWindow {
     registry: RegistryState,
     outputs: OutputState,
     compositor: CompositorState,
@@ -184,15 +202,17 @@ struct Overlay {
     /// The surface's width in logical pixels, room for the widest pill and its shadow.
     width: u32,
     surface: Option<Surface>,
+    /// When to draw again while no frame is pending and nothing moves.
+    wake: Option<Instant>,
     failure: Option<String>,
 }
 
-impl Overlay {
+impl OverlayWindow {
     fn surface_width(&mut self) -> u32 {
         let widest = self.fonts.as_mut().map_or(0.0, |fonts| {
             scene::widest_labels(Instant::now())
                 .iter()
-                .map(|runs| fonts.width(runs))
+                .map(|spans| fonts.width(spans))
                 .fold(0.0, f64::max)
         });
         let pill = PADDING + WAVE_WIDTH + GAP + widest + PADDING_BESIDE_TEXT;
@@ -201,12 +221,13 @@ impl Overlay {
 
     fn apply(&mut self, event: OverlayEvent, handle: &QueueHandle<Self>) {
         let fonts = &mut self.fonts;
-        self.scene.apply(event, Instant::now(), &mut |runs| {
-            fonts.as_mut().map_or(0.0, |fonts| fonts.width(runs))
+        self.scene.apply(event, Instant::now(), &mut |spans| {
+            fonts.as_mut().map_or(0.0, |fonts| fonts.width(spans))
         });
         if self.scene.shown() && self.surface.is_none() {
             self.surface = self.create_surface(handle);
         }
+        self.draw(handle);
     }
 
     /// A surface on the screen the compositor picks, the active one; it takes no input.
@@ -237,12 +258,14 @@ impl Overlay {
             layer,
             scale: 1,
             configured: false,
+            frame_pending: false,
             mask: None,
         })
     }
 
     fn draw(&mut self, handle: &QueueHandle<Self>) {
         let now = Instant::now();
+        self.wake = None;
         if !self.scene.shown() && self.scene.gone(now) {
             self.surface = None;
             return;
@@ -250,15 +273,15 @@ impl Overlay {
         let Some(surface) = &mut self.surface else {
             return;
         };
-        if !surface.configured {
+        if !surface.configured || surface.frame_pending {
             return;
         }
         let fonts = &mut self.fonts;
-        let look = self.scene.look(now, &mut |runs| {
-            fonts.as_mut().map_or(0.0, |fonts| fonts.width(runs))
+        let look = self.scene.look(now, &mut |spans| {
+            fonts.as_mut().map_or(0.0, |fonts| fonts.width(spans))
         });
         let scale = surface.scale;
-        let label = look.label.as_ref().map(|label| label.runs.clone());
+        let label = look.label.as_ref().map(|label| label.spans.clone());
         let redraw_text = match (&surface.mask, &label) {
             (Some((drawn, drawn_scale, _)), Some(wanted)) => {
                 drawn != wanted || *drawn_scale != scale
@@ -303,7 +326,13 @@ impl Overlay {
         );
         let wl_surface = surface.layer.wl_surface();
         wl_surface.damage_buffer(0, 0, buffer_width, buffer_height);
-        wl_surface.frame(handle, FrameCallbackData(wl_surface.clone()));
+        let next_change = self.scene.next_change(now);
+        if next_change.is_some_and(|at| at <= now) {
+            wl_surface.frame(handle, FrameCallbackData(wl_surface.clone()));
+            surface.frame_pending = true;
+        } else {
+            self.wake = next_change;
+        }
         if let Err(error) = buffer.attach_to(wl_surface) {
             self.failure = Some(format!("cannot show the overlay's buffer: {error}"));
             return;
@@ -321,11 +350,24 @@ fn logical(size: f64) -> u32 {
     size.ceil().max(1.0) as u32
 }
 
-impl CompositorHandler for Overlay {
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "callers pass whole numbers from 0 up to a canvas or mask size"
+)]
+fn whole(value: f64) -> usize {
+    value.max(0.0) as usize
+}
+
+fn count(value: usize) -> f64 {
+    u32::try_from(value).map_or(0.0, f64::from)
+}
+
+impl CompositorHandler for OverlayWindow {
     fn scale_factor_changed(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        handle: &QueueHandle<Self>,
         changed: &wl_surface::WlSurface,
         factor: i32,
     ) {
@@ -335,6 +377,7 @@ impl CompositorHandler for Overlay {
         {
             surface.scale = scale;
             changed.set_buffer_scale(factor.max(1));
+            self.draw(handle);
         }
     }
 
@@ -354,6 +397,9 @@ impl CompositorHandler for Overlay {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        if let Some(surface) = &mut self.surface {
+            surface.frame_pending = false;
+        }
         self.draw(handle);
     }
 
@@ -376,7 +422,7 @@ impl CompositorHandler for Overlay {
     }
 }
 
-impl OutputHandler for Overlay {
+impl OutputHandler for OverlayWindow {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.outputs
     }
@@ -388,7 +434,7 @@ impl OutputHandler for Overlay {
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
-impl LayerShellHandler for Overlay {
+impl LayerShellHandler for OverlayWindow {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         if self
             .surface
@@ -418,13 +464,13 @@ impl LayerShellHandler for Overlay {
     }
 }
 
-impl ShmHandler for Overlay {
+impl ShmHandler for OverlayWindow {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
     }
 }
 
-impl ProvidesRegistryState for Overlay {
+impl ProvidesRegistryState for OverlayWindow {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
@@ -432,8 +478,8 @@ impl ProvidesRegistryState for Overlay {
     registry_handlers![OutputState];
 }
 
-delegate_registry!(Overlay);
-delegate_dispatch2!(Overlay);
+delegate_registry!(OverlayWindow);
+delegate_dispatch2!(OverlayWindow);
 
 #[cfg(test)]
 mod tests {

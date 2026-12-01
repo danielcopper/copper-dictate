@@ -52,13 +52,13 @@ pub(crate) fn insertion(
     env: Env<'_>,
     config: &InsertionConfig,
 ) -> (Box<dyn Insertion>, Box<dyn Copying>) {
-    let reason = if env("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty()) {
-        "no Wayland session (WAYLAND_DISPLAY is not set)".to_owned()
-    } else {
+    let reason = if wayland_session(env) {
         match kde::start(config, remote_desktop::token_path(env)) {
             Ok(paste) => return (Box::new(paste.clone()), Box::new(paste)),
             Err(error) => format!("the insertion does not start: {error}"),
         }
+    } else {
+        "no Wayland session (WAYLAND_DISPLAY is not set)".to_owned()
     };
     cannot_insert(&reason);
     (
@@ -67,7 +67,6 @@ pub(crate) fn insertion(
     )
 }
 
-/// Where the desktop has no overlay: shows nothing.
 struct NoOverlay;
 
 impl Overlay for NoOverlay {
@@ -77,7 +76,7 @@ impl Overlay for NoOverlay {
 /// The overlay process this desktop runs, `binary` with the `overlay` subcommand; without a
 /// Wayland session, which the insertion already names, there is none.
 pub(crate) fn overlay(env: Env<'_>, binary: io::Result<std::path::PathBuf>) -> Box<dyn Overlay> {
-    if env("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty()) {
+    if !wayland_session(env) {
         return Box::new(NoOverlay);
     }
     match binary {
@@ -93,6 +92,10 @@ pub(crate) fn overlay(env: Env<'_>, binary: io::Result<std::path::PathBuf>) -> B
             Box::new(NoOverlay)
         }
     }
+}
+
+fn wayland_session(env: Env<'_>) -> bool {
+    env("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
 }
 
 fn cannot_insert(reason: impl Display) {
@@ -172,14 +175,21 @@ mod tests {
 
     #[test]
     fn without_a_wayland_session_no_overlay_starts() {
-        let dir = TempDir::new();
-        let binary = starter(&dir);
+        for display in [None, Some(OsString::new())] {
+            let dir = TempDir::new();
+            let binary = starter(&dir);
+            let env = |name: &str| {
+                (name == "WAYLAND_DISPLAY")
+                    .then(|| display.clone())
+                    .flatten()
+            };
 
-        let overlay = overlay(&|_| None, Ok(binary));
-        overlay.show(OverlayEvent::Recording);
+            let overlay = overlay(&env, Ok(binary));
+            overlay.show(OverlayEvent::Recording);
 
-        thread::sleep(Duration::from_millis(200));
-        assert!(!dir.path().join("started").exists());
+            thread::sleep(Duration::from_millis(200));
+            assert!(!dir.path().join("started").exists(), "{display:?}");
+        }
     }
 
     #[test]

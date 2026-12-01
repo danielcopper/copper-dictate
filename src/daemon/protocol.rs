@@ -51,6 +51,20 @@ pub(crate) enum Reply {
     },
 }
 
+/// What the daemon writes the overlay on its standard input.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(crate) enum OverlayMessage {
+    Recording,
+    Level { dbfs: f64 },
+    LimitNear { seconds: u64 },
+    AtLimit,
+    Transcribing,
+    Done,
+    Cancelled,
+    Failed,
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum ReadError {
     #[error(transparent)]
@@ -165,6 +179,15 @@ mod tests {
         assert!(naming.is_empty(), "{naming:?}");
     }
 
+    fn modules_naming(name: &str) -> Vec<(String, String)> {
+        let naming: Vec<(String, String)> = production_code()
+            .into_iter()
+            .filter(|(module, code)| module != "daemon/protocol.rs" && code.contains(name))
+            .collect();
+        assert!(!naming.is_empty(), "no module names {name}");
+        naming
+    }
+
     fn socket_clients() -> Vec<(String, String)> {
         let clients: Vec<(String, String)> = production_code()
             .into_iter()
@@ -200,7 +223,18 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_clients_make_none_of_the_framing_calls() {
+    fn both_ends_of_the_overlay_call_read_message_or_write_message() {
+        let missing: Vec<String> = modules_naming("OverlayMessage")
+            .into_iter()
+            .filter(|(_, code)| !code.contains("read_message") && !code.contains("write_message"))
+            .map(|(name, _)| name)
+            .collect();
+
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn the_socket_clients_and_the_overlay_make_none_of_the_framing_calls() {
         let framing = [
             "read_line",
             "read_until",
@@ -208,8 +242,9 @@ mod tests {
             "serde_json::to_",
             "serde_json::from_",
         ];
-        let clients = socket_clients();
-        let framing_elsewhere: Vec<(&str, &str)> = clients
+        let mut speakers = modules_naming("daemon::protocol");
+        speakers.extend(modules_naming("OverlayEvent"));
+        let framing_elsewhere: Vec<(&str, &str)> = speakers
             .iter()
             .flat_map(|(name, code)| {
                 framing

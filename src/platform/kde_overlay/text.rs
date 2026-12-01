@@ -8,7 +8,8 @@ use swash::zeno::{Format, Vector};
 use swash::{FontRef, GlyphId};
 
 use super::paint::Mask;
-use super::scene::{HEIGHT, Run};
+use super::scene::{HEIGHT, Span};
+use super::{count, whole};
 use crate::xdg::{self, Env};
 
 /// Plasma's UI font when kdeglobals names none.
@@ -72,25 +73,25 @@ impl Fonts {
         })
     }
 
-    /// The runs' width in logical pixels.
-    pub(super) fn width(&mut self, runs: &[Run]) -> f64 {
-        self.shape(runs, 1).1
+    /// The spans' width in logical pixels.
+    pub(super) fn width(&mut self, spans: &[Span]) -> f64 {
+        self.shape(spans, 1).1
     }
 
-    pub(super) fn mask(&mut self, runs: &[Run], scale: u32) -> Mask {
+    pub(super) fn mask(&mut self, spans: &[Span], scale: u32) -> Mask {
         let size = SIZE * f64::from(scale);
-        let (placed, width) = self.shape(runs, scale);
+        let (placed, width) = self.shape(spans, scale);
         let (ascent, descent) = self.metrics();
         let above = (ascent * f64::from(scale)).ceil() + 1.0;
         let below = (descent * f64::from(scale)).ceil() + 1.0;
         let mut mask = Mask {
-            width: pixels(width.ceil() + 2.0),
-            height: pixels(above + below),
+            width: whole(width.ceil() + 2.0),
+            height: whole(above + below),
             top: (HEIGHT + ascent - descent) / 2.0 - above / f64::from(scale),
             text: Vec::new(),
             hint: Vec::new(),
         };
-        let length = usize::try_from(mask.width * mask.height).unwrap_or(0);
+        let length = mask.width * mask.height;
         mask.text = vec![0; length];
         mask.hint = vec![0; length];
         for glyph in placed {
@@ -132,14 +133,10 @@ impl Fonts {
                 for (column, coverage) in line.iter().enumerate() {
                     let x = origin_x + count(column);
                     let y = origin_y + count(row);
-                    if x < 0.0
-                        || y < 0.0
-                        || x >= f64::from(mask.width)
-                        || y >= f64::from(mask.height)
-                    {
+                    if x < 0.0 || y < 0.0 || x >= count(mask.width) || y >= count(mask.height) {
                         continue;
                     }
-                    let at = usize::try_from(pixels(y) * mask.width + pixels(x)).unwrap_or(0);
+                    let at = whole(y) * mask.width + whole(x);
                     target[at] = target[at].saturating_add(*coverage);
                 }
             }
@@ -155,12 +152,12 @@ impl Fonts {
         })
     }
 
-    fn shape(&mut self, runs: &[Run], scale: u32) -> (Vec<Placed>, f64) {
+    fn shape(&mut self, spans: &[Span], scale: u32) -> (Vec<Placed>, f64) {
         let size = SIZE * f64::from(scale);
         let mut placed = Vec::new();
         let mut pen = 0.0;
-        for run in runs {
-            let face = if run.hint {
+        for span in spans {
+            let face = if span.hint {
                 &self.regular
             } else {
                 &self.medium
@@ -174,13 +171,13 @@ impl Fonts {
                 .size(narrow(size))
                 .variations([("wght", face.weight)])
                 .build();
-            shaper.add_str(&run.text);
+            shaper.add_str(&span.text);
             shaper.shape_with(|cluster| {
                 for glyph in cluster.glyphs {
                     placed.push(Placed {
                         id: glyph.id,
                         x: pen + f64::from(glyph.x),
-                        hint: run.hint,
+                        hint: span.hint,
                     });
                     pen += f64::from(glyph.advance);
                 }
@@ -247,19 +244,6 @@ fn locate(family: &str, style: &str) -> Result<(PathBuf, usize), String> {
 )]
 fn narrow(value: f64) -> f32 {
     value as f32
-}
-
-fn count(value: usize) -> f64 {
-    u32::try_from(value).map_or(0.0, f64::from)
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "callers pass whole numbers from 0 up to a mask's size"
-)]
-fn pixels(value: f64) -> u32 {
-    value.max(0.0) as u32
 }
 
 #[cfg(test)]

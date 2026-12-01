@@ -9,15 +9,13 @@ use cpal::{
 
 use crate::audio::resample::Resampler;
 use crate::log;
-use crate::session::{AudioSource, BoxError, Capture, Recording, Stopped};
+use crate::session::{AudioSource, BoxError, Capture, LEVEL_INTERVAL, Recording, Stopped};
 
-/// The stretch of samples one level is measured over, about one level's interval.
-const LEVEL_SAMPLES: usize = Recording::SAMPLE_RATE as usize * 33 / 1000;
+const LEVEL_SAMPLES: usize =
+    Recording::SAMPLE_RATE as usize * LEVEL_INTERVAL.subsec_millis() as usize / 1000;
 /// The level reported for digital silence: the quietest 16-bit audio is above it.
 const SILENCE_DBFS: f64 = -120.0;
 
-/// The RMS loudness of the last [`LEVEL_SAMPLES`] of `samples` in dBFS, rounded to a tenth of a
-/// decibel; `None` without samples.
 pub(crate) fn level(samples: &[i16]) -> Option<f64> {
     let stretch = &samples[samples.len().saturating_sub(LEVEL_SAMPLES)..];
     let count = u32::try_from(stretch.len())

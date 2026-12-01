@@ -1,6 +1,7 @@
 use super::scene::{
     BAR_PITCH, BAR_WIDTH, GAP, HEIGHT, HINT, LabelLook, Look, PADDING, Rgb, WAVE_WIDTH,
 };
+use super::{count, whole};
 
 /// How far the pill's bottom edge stands above the surface's, the panel's top edge.
 pub(super) const ABOVE_PANEL: f64 = 24.0;
@@ -12,11 +13,9 @@ pub(super) const ROOM_BESIDE: f64 = 20.0;
 const SINK: f64 = 14.0;
 const SUNK_SCALE: f64 = 0.9;
 const RADIUS: f64 = HEIGHT / 2.0;
-const FILL: Rgb = Rgb {
-    red: 32.0 / 255.0,
-    green: 35.0 / 255.0,
-    blue: 38.0 / 255.0,
-};
+const FILL: Rgb = Rgb::new(32.0, 35.0, 38.0);
+const SHADOW_COLOUR: Rgb = Rgb::new(0.0, 0.0, 0.0);
+const RING_COLOUR: Rgb = Rgb::new(255.0, 255.0, 255.0);
 const FILL_ALPHA: f64 = 0.86;
 const RING_ALPHA: f64 = 0.08;
 const SHADOW_ALPHA: f64 = 0.35;
@@ -36,8 +35,8 @@ pub(super) struct Canvas<'a> {
 /// The label's text as coverage, one byte a device pixel for the text and one for the hint,
 /// its top edge `top` logical pixels below the pill's, its left edge at the label's.
 pub(super) struct Mask {
-    pub(super) width: u32,
-    pub(super) height: u32,
+    pub(super) width: usize,
+    pub(super) height: usize,
     pub(super) top: f64,
     pub(super) text: Vec<u8>,
     pub(super) hint: Vec<u8>,
@@ -65,9 +64,8 @@ impl Mask {
     }
 
     fn index(&self, x: f64, y: f64) -> Option<usize> {
-        let inside =
-            x >= 0.0 && y >= 0.0 && x < f64::from(self.width) && y < f64::from(self.height);
-        inside.then(|| whole(y) * whole(f64::from(self.width)) + whole(x))
+        let inside = x >= 0.0 && y >= 0.0 && x < count(self.width) && y < count(self.height);
+        inside.then(|| whole(y) * self.width + whole(x))
     }
 }
 
@@ -273,19 +271,9 @@ fn paint_background(look: &Look, placement: &Placement, width: u32, pixels: &mut
         let shadow =
             SHADOW_ALPHA * 0.5 * erfc(shadow_edge / (SHADOW_SIGMA * std::f64::consts::SQRT_2));
         let ring = RING_ALPHA * coverage(edge - 1.0, pixel) * outside;
-        let black = Rgb {
-            red: 0.0,
-            green: 0.0,
-            blue: 0.0,
-        };
-        let white = Rgb {
-            red: 1.0,
-            green: 1.0,
-            blue: 1.0,
-        };
         Premultiplied::CLEAR
-            .under(Premultiplied::of(black, shadow * outside))
-            .under(Premultiplied::of(white, ring))
+            .under(Premultiplied::of(SHADOW_COLOUR, shadow * outside))
+            .under(Premultiplied::of(RING_COLOUR, ring))
             .under(Premultiplied::of(FILL, FILL_ALPHA * inside))
             .times(look.opacity)
             .write(bytes);
@@ -303,7 +291,7 @@ fn content_at(
     let mut painted = Premultiplied::CLEAR;
     let nearest = ((x - PADDING) / BAR_PITCH).floor();
     for bar in [nearest - 1.0, nearest, nearest + 1.0] {
-        let Some(at) = (0.0..f64::from(u32::try_from(look.bars.len()).unwrap_or(0)))
+        let Some(at) = (0.0..count(look.bars.len()))
             .contains(&bar)
             .then(|| whole(bar))
         else {
@@ -378,15 +366,6 @@ fn byte(share: f64) -> u8 {
     (share.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "callers pass whole numbers from 0 up to a canvas or mask size"
-)]
-fn whole(value: f64) -> usize {
-    value.max(0.0) as usize
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -394,7 +373,7 @@ mod tests {
         erfc, whole,
     };
     use crate::platform::kde_overlay::scene::{
-        BARS, BLUE, Bar, HINT, LOWEST_BAR, LabelLook, Look, ORANGE, Rgb, Run, TALLEST_BAR, WHITE,
+        BARS, BLUE, Bar, HINT, LOWEST_BAR, LabelLook, Look, ORANGE, Rgb, Span, TALLEST_BAR, WHITE,
     };
 
     const WIDTH: u32 = 400;
@@ -573,7 +552,7 @@ mod tests {
         let mut look = look([LOWEST_BAR; BARS]);
         look.width = 300.0;
         look.label = Some(LabelLook {
-            runs: vec![Run {
+            spans: vec![Span {
                 text: "x".to_owned(),
                 hint: false,
             }],
@@ -610,7 +589,7 @@ mod tests {
         let mut look = look([LOWEST_BAR; BARS]);
         look.width = 300.0;
         look.label = Some(LabelLook {
-            runs: Vec::new(),
+            spans: Vec::new(),
             colour: WHITE,
             opacity: 1.0,
             visible: 2.0,

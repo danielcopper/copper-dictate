@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
+use super::count;
 use super::motion::{Blend, EASE, EASE_OUT, OVERSHOOT, SPRING, Timing, Tween};
-use crate::session::OverlayEvent;
+use crate::session::{LEVEL_INTERVAL, OverlayEvent, whole_seconds};
 
 pub(super) const BARS: usize = 24;
 pub(super) const HEIGHT: f64 = 44.0;
@@ -16,8 +17,8 @@ pub(super) const LOWEST_BAR: f64 = 2.0;
 pub(super) const TALLEST_BAR: f64 = 24.0;
 const QUIET_DBFS: f64 = -60.0;
 const LOUD_DBFS: f64 = -10.0;
-/// How often the wave moves on by itself while the microphone is off.
-const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
+/// While the microphone is off, the wave moves on at the pace the levels came at.
+const TICK: Duration = LEVEL_INTERVAL;
 /// The ticks it takes a flattening wave to cross every bar; ticks missed beyond them change nothing.
 const CATCH_UP: Duration = Duration::from_millis(800);
 const PULSE_PERIOD: f64 = 2.0;
@@ -47,7 +48,7 @@ pub(super) struct Rgb {
 }
 
 impl Rgb {
-    const fn new(red: f64, green: f64, blue: f64) -> Self {
+    pub(super) const fn new(red: f64, green: f64, blue: f64) -> Self {
         Self {
             red: red / 255.0,
             green: green / 255.0,
@@ -68,12 +69,12 @@ impl Blend for Rgb {
 
 /// A stretch of the label in one style: the hint's is lighter and regular, the rest medium.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct Run {
+pub(super) struct Span {
     pub(super) text: String,
     pub(super) hint: bool,
 }
 
-impl Run {
+impl Span {
     fn plain(text: &str) -> Self {
         Self {
             text: text.to_owned(),
@@ -101,7 +102,7 @@ pub(super) struct Bar {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct LabelLook {
-    pub(super) runs: Vec<Run>,
+    pub(super) spans: Vec<Span>,
     pub(super) colour: Rgb,
     pub(super) opacity: f64,
     /// How much of the text shows: the room beside the wave less the gap.
@@ -117,18 +118,18 @@ enum Content {
 }
 
 impl Content {
-    fn runs(self, now: Instant) -> Vec<Run> {
+    fn spans(self, now: Instant) -> Vec<Span> {
         match self {
             Self::Nothing => Vec::new(),
-            Self::Countdown { until } => vec![Run::plain(&time_left(until, now))],
+            Self::Countdown { until } => vec![Span::plain(&time_left(until, now))],
             Self::LimitReached => vec![
-                Run::plain("Limit reached "),
-                Run {
+                Span::plain("Limit reached "),
+                Span {
                     text: "toggle to insert, cancel to discard".to_owned(),
                     hint: true,
                 },
             ],
-            Self::FinalTextFollows => vec![Run::plain("Final text follows")],
+            Self::FinalTextFollows => vec![Span::plain("Final text follows")],
         }
     }
 
@@ -145,21 +146,20 @@ impl Content {
 }
 
 /// The texts the label can show at their widest, for the room the surface leaves the pill.
-pub(super) fn widest_labels(now: Instant) -> [Vec<Run>; 3] {
+pub(super) fn widest_labels(now: Instant) -> [Vec<Span>; 3] {
     [
         Content::Countdown {
             until: now + Duration::from_secs(60),
         }
-        .runs(now),
-        Content::LimitReached.runs(now),
-        Content::FinalTextFollows.runs(now),
+        .spans(now),
+        Content::LimitReached.spans(now),
+        Content::FinalTextFollows.spans(now),
     ]
 }
 
 /// The time left as minutes and seconds, the seconds rounded up.
 fn time_left(until: Instant, now: Instant) -> String {
-    let left = until.saturating_duration_since(now);
-    let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    let seconds = whole_seconds(until.saturating_duration_since(now));
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
@@ -196,7 +196,7 @@ impl Label {
         }
     }
 
-    fn set(&mut self, content: Content, now: Instant, measure: &mut dyn FnMut(&[Run]) -> f64) {
+    fn set(&mut self, content: Content, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
         self.next = None;
         let showing = self.content != Content::Nothing && self.opacity.target() > 0.0;
         if content == Content::Nothing {
@@ -211,15 +211,15 @@ impl Label {
         }
     }
 
-    fn show(&mut self, content: Content, now: Instant, measure: &mut dyn FnMut(&[Run]) -> f64) {
+    fn show(&mut self, content: Content, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
         self.content = content;
         self.opacity.to(1.0, now);
-        self.room.to(GAP + measure(&content.runs(now)), now);
+        self.room.to(GAP + measure(&content.spans(now)), now);
         self.padding.to(PADDING_BESIDE_TEXT, now);
         self.colour.to(content.colour(), now);
     }
 
-    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(&[Run]) -> f64) {
+    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
         if let Some((content, at)) = self.next
             && now >= at
         {
@@ -227,13 +227,34 @@ impl Label {
             self.show(content, at, measure);
         }
         if self.content != Content::Nothing && self.opacity.target() > 0.0 {
-            self.room.to(GAP + measure(&self.content.runs(now)), now);
+            self.room.to(GAP + measure(&self.content.spans(now)), now);
+        }
+    }
+
+    fn next_change(&self, now: Instant) -> Option<Instant> {
+        let moving = !(self.opacity.settled(now)
+            && self.room.settled(now)
+            && self.padding.settled(now)
+            && self.colour.settled(now));
+        if moving {
+            return Some(now);
+        }
+        if let Some((_, at)) = self.next {
+            return Some(at.max(now));
+        }
+        match self.content {
+            Content::Countdown { until } if self.opacity.target() > 0.0 => {
+                let shown = whole_seconds(until.saturating_duration_since(now));
+                let next = shown.checked_sub(1)?;
+                until.checked_sub(Duration::from_secs(next))
+            }
+            _ => None,
         }
     }
 
     fn look(&self, now: Instant) -> Option<LabelLook> {
         (self.content != Content::Nothing).then(|| LabelLook {
-            runs: self.content.runs(now),
+            spans: self.content.spans(now),
             colour: self.colour.value(now),
             opacity: self.opacity.value(now),
             visible: (self.room.value(now) - GAP).max(0.0),
@@ -276,7 +297,7 @@ impl Scene {
         &mut self,
         event: OverlayEvent,
         now: Instant,
-        measure: &mut dyn FnMut(&[Run]) -> f64,
+        measure: &mut dyn FnMut(&[Span]) -> f64,
     ) {
         self.advance(now, measure);
         let (mode, colour, content) = match event {
@@ -316,7 +337,7 @@ impl Scene {
         self.label.set(content, now, measure);
     }
 
-    pub(super) fn look(&mut self, now: Instant, measure: &mut dyn FnMut(&[Run]) -> f64) -> Look {
+    pub(super) fn look(&mut self, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) -> Look {
         self.advance(now, measure);
         let label = self.label.look(now);
         let room = self.label.room.value(now);
@@ -334,6 +355,27 @@ impl Scene {
 
     pub(super) fn shown(&self) -> bool {
         self.shown
+    }
+
+    /// When the look changes next without another event: `now` while something moves, `None`
+    /// while it stays as it is.
+    pub(super) fn next_change(&self, now: Instant) -> Option<Instant> {
+        if self.gone(now) {
+            return None;
+        }
+        let moving = !self.opacity.settled(now)
+            || !self.lift.settled(now)
+            || self.heights.iter().any(|height| !height.settled(now))
+            || self.colours.iter().any(|colour| !colour.settled(now))
+            || match self.mode {
+                Mode::Voice => false,
+                Mode::Flat => self.shares.iter().any(|share| *share > 0.0),
+                Mode::Pulse { .. } => true,
+            };
+        if moving {
+            return Some(now);
+        }
+        self.label.next_change(now)
     }
 
     /// Whether the overlay has sunk out completely.
@@ -361,7 +403,7 @@ impl Scene {
         self.lift.to(1.0, now);
     }
 
-    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(&[Run]) -> f64) {
+    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
         self.label.advance(now, measure);
         if self.mode == Mode::Voice {
             return;
@@ -397,7 +439,6 @@ impl Scene {
     }
 }
 
-/// The share of the tallest bar a loudness gets, on a decibel scale.
 pub(super) fn share_of(dbfs: f64) -> f64 {
     ((dbfs - QUIET_DBFS) / (LOUD_DBFS - QUIET_DBFS)).clamp(0.0, 1.0)
 }
@@ -408,12 +449,8 @@ fn height_of(share: f64) -> f64 {
 
 /// How far the bar stands from the middle of the wave, from 0 there to 1 at either end.
 fn distance(bar: usize) -> f64 {
-    let middle = (index(BARS) - 1.0) / 2.0;
-    (index(bar) - middle).abs() / middle
-}
-
-fn index(bar: usize) -> f64 {
-    u32::try_from(bar).map_or(0.0, f64::from)
+    let middle = (count(BARS) - 1.0) / 2.0;
+    (count(bar) - middle).abs() / middle
 }
 
 fn sweep_delay(bar: usize) -> Duration {
@@ -433,15 +470,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        BARS, BLUE, LOWEST_BAR, Look, ORANGE, Rgb, Run, Scene, TALLEST_BAR, WHITE, share_of,
+        BARS, BLUE, LOWEST_BAR, Look, ORANGE, Rgb, Scene, Span, TALLEST_BAR, WHITE, share_of,
         time_left,
     };
     use crate::session::OverlayEvent;
 
-    /// Seven logical pixels a character.
-    fn measure(runs: &[Run]) -> f64 {
-        runs.iter()
-            .map(|run| 7.0 * f64::from(u32::try_from(run.text.chars().count()).unwrap()))
+    fn measure(spans: &[Span]) -> f64 {
+        spans
+            .iter()
+            .map(|span| 7.0 * f64::from(u32::try_from(span.text.chars().count()).unwrap()))
             .sum()
     }
 
@@ -475,12 +512,25 @@ mod tests {
         fn gone(&self, milliseconds: u64) -> bool {
             self.scene.gone(self.start + ms(milliseconds))
         }
+
+        /// The next change after the look at `milliseconds`, in milliseconds from the start.
+        fn next_change(&mut self, milliseconds: u64) -> Option<u128> {
+            self.look(milliseconds);
+            self.scene
+                .next_change(self.start + ms(milliseconds))
+                .map(|at| (at - self.start).as_millis())
+        }
     }
 
     fn texts(look: &Look) -> Vec<(String, bool)> {
         look.label
             .iter()
-            .flat_map(|label| label.runs.iter().map(|run| (run.text.clone(), run.hint)))
+            .flat_map(|label| {
+                label
+                    .spans
+                    .iter()
+                    .map(|span| (span.text.clone(), span.hint))
+            })
             .collect()
     }
 
@@ -750,5 +800,55 @@ mod tests {
         );
         assert!(look.bars.iter().all(|bar| close(bar.colour, WHITE)));
         assert_eq!(look.label, None);
+    }
+
+    #[test]
+    fn a_still_overlay_waits_for_the_next_event() {
+        let mut watched = Watched::new();
+        assert_eq!(watched.next_change(0), None);
+        watched.at(0, OverlayEvent::Recording);
+        assert_eq!(watched.next_change(100), Some(100));
+        assert_eq!(watched.next_change(1000), None);
+
+        watched.at(1000, OverlayEvent::Level { dbfs: -10.0 });
+
+        assert_eq!(watched.next_change(1050), Some(1050));
+        assert_eq!(watched.next_change(1500), None);
+    }
+
+    #[test]
+    fn at_the_limit_the_overlay_stands_still_once_the_wave_is_flat() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(10, OverlayEvent::Level { dbfs: -10.0 });
+        watched.at(1000, OverlayEvent::AtLimit);
+
+        assert_eq!(watched.next_change(1100), Some(1100));
+        for frame in (1100..3000).step_by(16) {
+            watched.look(frame);
+        }
+        assert_eq!(watched.next_change(3000), None);
+    }
+
+    #[test]
+    fn the_pulse_moves_until_the_overlay_has_sunk_out() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Transcribing);
+        assert_eq!(watched.next_change(5000), Some(5000));
+
+        watched.at(5000, OverlayEvent::Done);
+
+        assert_eq!(watched.next_change(5100), Some(5100));
+        assert_eq!(watched.next_change(6000), None);
+    }
+
+    #[test]
+    fn a_still_countdown_changes_at_the_next_second() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(1000, OverlayEvent::LimitNear { seconds: 60 });
+
+        assert_eq!(watched.next_change(2500), Some(3000));
+        assert_eq!(watched.next_change(3000), Some(4000));
     }
 }

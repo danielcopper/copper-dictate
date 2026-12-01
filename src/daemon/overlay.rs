@@ -4,15 +4,13 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use crate::daemon::protocol::write_message;
+use crate::daemon::protocol::{OverlayMessage, write_message};
 use crate::log;
 use crate::session::{Overlay, OverlayEvent};
 
 /// The events waiting for the overlay beyond which the oldest level gives way to a new event.
 const QUEUED: usize = 64;
 
-/// The overlay as a process of its own, started with the daemon and fed the overlay's events
-/// on its standard input; a dictation that starts while it is gone starts it again.
 pub(crate) struct OverlayProcess {
     shared: Arc<Shared>,
 }
@@ -126,7 +124,7 @@ impl Feeder {
             let Some(input) = &mut self.input else {
                 return;
             };
-            match write_message(input, &event) {
+            match write_message(input, &message(event)) {
                 Ok(()) => return,
                 Err(error) => self.gone(&error),
             }
@@ -140,7 +138,9 @@ impl Feeder {
             Ok(child) => child,
             Err(error) => {
                 log::eprint(format_args!(
-                    "cannot start the overlay, so it shows nothing until the next dictation: {error}"
+                    "cannot start the overlay {}: {error}; the next dictation tries again, and a \
+                     binary replaced or removed since the daemon started needs a restart of the daemon",
+                    command.get_program().display()
                 ));
                 return None;
             }
@@ -176,7 +176,19 @@ impl Feeder {
     }
 }
 
-/// Stops the process if it still runs and says how it ended.
+fn message(event: OverlayEvent) -> OverlayMessage {
+    match event {
+        OverlayEvent::Recording => OverlayMessage::Recording,
+        OverlayEvent::Level { dbfs } => OverlayMessage::Level { dbfs },
+        OverlayEvent::LimitNear { seconds } => OverlayMessage::LimitNear { seconds },
+        OverlayEvent::AtLimit => OverlayMessage::AtLimit,
+        OverlayEvent::Transcribing => OverlayMessage::Transcribing,
+        OverlayEvent::Done => OverlayMessage::Done,
+        OverlayEvent::Cancelled => OverlayMessage::Cancelled,
+        OverlayEvent::Failed => OverlayMessage::Failed,
+    }
+}
+
 fn end(mut child: Child) -> String {
     let _ = child.kill();
     match child.wait() {
@@ -193,7 +205,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{OverlayProcess, QUEUED};
+    use super::{OverlayProcess, QUEUED, message};
     use crate::session::{Overlay, OverlayEvent};
     use crate::test_support::{TempDir, wait_until};
 
@@ -264,7 +276,6 @@ mod tests {
         wait_until(|| written(&file).lines().count() == 2);
         thread::sleep(Duration::from_millis(200));
 
-        overlay.show(OverlayEvent::Done);
         overlay.show(OverlayEvent::Recording);
 
         wait_until(|| written(&file).lines().count() == 4);
@@ -283,29 +294,50 @@ mod tests {
         }
     }
 
+    /// Linux's default capacity of a pipe.
+    const PIPE: usize = 64 * 1024;
+
     #[test]
-    fn an_overlay_that_reads_nothing_never_blocks_and_keeps_its_last_states() {
+    fn an_overlay_that_reads_late_never_blocks_a_dictation_and_gets_every_state() {
         let dir = TempDir::new();
-        let overlay = OverlayProcess::start(shell("sleep 30", &dir.path().join("unused")));
+        let file = dir.path().join("events");
+        let overlay = OverlayProcess::start(shell("sleep 3; cat > \"$0\"", &file));
+        let level = OverlayEvent::Level { dbfs: -23.5 };
         let started = Instant::now();
 
         overlay.show(OverlayEvent::Recording);
-        for _ in 0..20_000 {
-            overlay.show(OverlayEvent::Level { dbfs: -23.5 });
+        for _ in 0..10_000 {
+            overlay.show(level);
         }
         overlay.show(OverlayEvent::Transcribing);
         overlay.show(OverlayEvent::Done);
+        overlay.show(OverlayEvent::Recording);
+        for _ in 0..10_000 {
+            overlay.show(level);
+        }
+        overlay.show(OverlayEvent::Cancelled);
 
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
-        );
-        let queued: Vec<OverlayEvent> = overlay.shared.lock().events.iter().copied().collect();
-        assert!(queued.len() <= QUEUED, "{}", queued.len());
+        let burst = started.elapsed();
+        assert!(burst < Duration::from_secs(2), "{burst:?}");
+        wait_until(|| written(&file).ends_with("{\"event\":\"cancelled\"}\n"));
+        let written = written(&file);
+        let level_line = serde_json::to_string(&message(level)).unwrap();
+        let (levels, states): (Vec<&str>, Vec<&str>) =
+            written.lines().partition(|line| *line == level_line);
         assert_eq!(
-            queued[queued.len() - 2..],
-            [OverlayEvent::Transcribing, OverlayEvent::Done]
+            states,
+            [
+                "{\"event\":\"recording\"}",
+                "{\"event\":\"transcribing\"}",
+                "{\"event\":\"done\"}",
+                "{\"event\":\"recording\"}",
+                "{\"event\":\"cancelled\"}"
+            ]
+        );
+        assert!(
+            levels.len() <= PIPE / level_line.len() + 1 + QUEUED,
+            "{}",
+            levels.len()
         );
     }
 
@@ -323,7 +355,7 @@ mod tests {
 
         let written: Vec<String> = every_event()
             .iter()
-            .map(|event| serde_json::to_string(event).unwrap())
+            .map(|event| serde_json::to_string(&message(*event)).unwrap())
             .collect();
 
         assert_eq!(documented, written);
