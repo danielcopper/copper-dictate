@@ -30,9 +30,13 @@ impl KeptRecording for KeptFile {
         let kept = match &self.path {
             None => Err("neither XDG_STATE_HOME nor HOME is set to an absolute path".to_owned()),
             Some(path) => write(path, recording).map_err(|error| {
-                // An older recording left there would be what a retry sends.
-                remove(path);
-                format!("{}: {error}", path.display())
+                let reason = format!("{}: {error}", path.display());
+                match xdg::remove_if_present(path) {
+                    Ok(()) => reason,
+                    Err(removing) => format!(
+                        "{reason}; the older recording there could not be deleted either, so a retry sends it: {removing}"
+                    ),
+                }
             }),
         };
         if let Err(reason) = &kept {
@@ -239,6 +243,28 @@ mod tests {
             "{error}"
         );
         assert_eq!(kept.recording(), Ok(None));
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_kept_says_when_the_older_one_stays_for_a_retry() {
+        let dir = TempDir::new();
+        let file = dir.path().join("state/failed-recording.wav");
+        let state = file.parent().unwrap();
+        let kept = KeptFile::new(Some(file.clone()));
+        kept.keep(&recording(&[1])).unwrap();
+
+        fs::set_permissions(state, fs::Permissions::from_mode(0o500)).unwrap();
+        let error = kept.keep(&recording(&[2])).unwrap_err();
+        fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            error.starts_with(&format!("{}: ", file.display()))
+                && error.contains(
+                    "; the older recording there could not be deleted either, so a retry sends it: "
+                ),
+            "{error}"
+        );
+        assert_eq!(kept.recording(), Ok(Some(recording(&[1]))));
     }
 
     #[test]
