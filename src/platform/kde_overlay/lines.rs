@@ -44,41 +44,21 @@ fn event(message: OverlayMessage) -> OverlayEvent {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::Path;
-
     use super::{LONGEST_LINE, Lines};
     use crate::session::OverlayEvent;
+    use crate::test_support::{documented_overlay_lines, every_overlay_event};
 
     #[test]
     fn every_line_the_protocol_document_shows_reads_as_its_event() {
-        let document = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/overlay-protocol.md"),
-        )
-        .unwrap();
         let mut lines = Lines::default();
 
-        let read: Vec<OverlayEvent> = document
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("{\"event\""))
+        let read: Vec<OverlayEvent> = documented_overlay_lines()
+            .into_iter()
             .flat_map(|line| lines.push(format!("{line}\n").as_bytes()))
             .map(Result::unwrap)
             .collect();
 
-        assert_eq!(
-            read,
-            [
-                OverlayEvent::Recording,
-                OverlayEvent::Level { dbfs: -23.5 },
-                OverlayEvent::LimitNear { seconds: 60 },
-                OverlayEvent::AtLimit,
-                OverlayEvent::Transcribing,
-                OverlayEvent::Done,
-                OverlayEvent::Cancelled,
-                OverlayEvent::Failed,
-            ]
-        );
+        assert_eq!(read, every_overlay_event());
     }
 
     #[test]

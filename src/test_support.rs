@@ -505,6 +505,29 @@ impl Overlay for FakeOverlay {
     }
 }
 
+pub(crate) fn every_overlay_event() -> [OverlayEvent; 8] {
+    [
+        OverlayEvent::Recording,
+        OverlayEvent::Level { dbfs: -23.5 },
+        OverlayEvent::LimitNear { seconds: 60 },
+        OverlayEvent::AtLimit,
+        OverlayEvent::Transcribing,
+        OverlayEvent::Done,
+        OverlayEvent::Cancelled,
+        OverlayEvent::Failed,
+    ]
+}
+
+pub(crate) fn documented_overlay_lines() -> Vec<String> {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/overlay-protocol.md"))
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("{\"event\""))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Hears speech in every sample that is not zero.
 pub(crate) struct FakeSpeechDetector;
 

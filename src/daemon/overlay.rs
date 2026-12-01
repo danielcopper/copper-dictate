@@ -207,7 +207,7 @@ mod tests {
 
     use super::{OverlayProcess, QUEUED, message};
     use crate::session::{Overlay, OverlayEvent};
-    use crate::test_support::{TempDir, wait_until};
+    use crate::test_support::{TempDir, documented_overlay_lines, every_overlay_event, wait_until};
 
     fn shell(script: &str, file: &Path) -> impl Fn() -> Command + Send + 'static {
         let script = script.to_owned();
@@ -224,19 +224,6 @@ mod tests {
     }
 
     /// One example of every event, as the protocol document lists them.
-    fn every_event() -> [OverlayEvent; 8] {
-        [
-            OverlayEvent::Recording,
-            OverlayEvent::Level { dbfs: -23.5 },
-            OverlayEvent::LimitNear { seconds: 60 },
-            OverlayEvent::AtLimit,
-            OverlayEvent::Transcribing,
-            OverlayEvent::Done,
-            OverlayEvent::Cancelled,
-            OverlayEvent::Failed,
-        ]
-    }
-
     #[test]
     fn the_overlay_starts_with_the_daemon_and_gets_each_event_as_a_json_line_in_order() {
         let dir = TempDir::new();
@@ -289,7 +276,7 @@ mod tests {
     fn an_overlay_that_cannot_start_takes_the_events_without_a_complaint() {
         let overlay = OverlayProcess::start(|| Command::new("/nonexistent/copper-dictate-overlay"));
 
-        for event in every_event() {
+        for event in every_overlay_event() {
             overlay.show(event);
         }
     }
@@ -343,21 +330,11 @@ mod tests {
 
     #[test]
     fn the_protocol_document_lists_every_event_as_it_is_written() {
-        let document = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/overlay-protocol.md"),
-        )
-        .unwrap();
-        let documented: Vec<&str> = document
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("{\"event\""))
-            .collect();
-
-        let written: Vec<String> = every_event()
+        let written: Vec<String> = every_overlay_event()
             .iter()
             .map(|event| serde_json::to_string(&message(*event)).unwrap())
             .collect();
 
-        assert_eq!(documented, written);
+        assert_eq!(documented_overlay_lines(), written);
     }
 }
