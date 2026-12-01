@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use swash::scale::{Render, ScaleContext, Source};
 use swash::shape::ShapeContext;
@@ -10,6 +9,7 @@ use swash::{FontRef, GlyphId};
 use super::paint::Mask;
 use super::scene::{HEIGHT, Span};
 use super::{count, whole};
+use crate::platform;
 use crate::xdg::{self, Env};
 
 /// Plasma's UI font when kdeglobals names none.
@@ -227,15 +227,9 @@ pub(super) fn located(output: &str) -> Option<(PathBuf, usize)> {
 /// The font fontconfig picks for the pattern, as the rest of the desktop would.
 fn locate(family: &str, style: &str) -> Result<(PathBuf, usize), String> {
     let pattern = pattern(family, style);
-    let output = Command::new("fc-match")
-        .arg("--format=%{file}\\n%{index}")
-        .arg(&pattern)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run fc-match: {error}"))?;
-    located(&String::from_utf8_lossy(&output.stdout))
-        .ok_or_else(|| format!("fc-match finds no font for {pattern}"))
+    let output = platform::run("fc-match", &["--format=%{file}\\n%{index}", &pattern])
+        .map_err(|error| error.to_string())?;
+    located(&output).ok_or_else(|| format!("fc-match finds no font for {pattern}"))
 }
 
 #[allow(

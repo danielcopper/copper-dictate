@@ -1,13 +1,12 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
 
 use thiserror::Error;
 
 use crate::log;
-use crate::platform::{autostart, shortcuts};
+use crate::platform::{autostart, output, run, shortcuts};
 use crate::session::BoxError;
 use crate::xdg::{self, Env};
 
@@ -80,30 +79,6 @@ impl SetupPrograms for SystemPrograms {
             format!("cannot read the unit's restart count from {restarts:?}: {error}")
         })?)
     }
-}
-
-/// The program's stdout once it succeeded.
-fn run(program: &str, args: &[&str]) -> Result<String, BoxError> {
-    let output = output(program, args)?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    let command = format!("{program} {}", args.join(" "));
-    Err(format!(
-        "`{}` failed ({}): {}",
-        command.trim_end(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
-    .into())
-}
-
-fn output(program: &str, args: &[&str]) -> Result<std::process::Output, BoxError> {
-    Ok(Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run {program}: {error}"))?)
 }
 
 struct Files<'a> {

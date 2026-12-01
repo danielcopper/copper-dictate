@@ -11,7 +11,7 @@ mod shortcuts;
 
 use std::fmt::Display;
 use std::io;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
 use rustix::event::{PollFd, Timespec, poll};
@@ -19,7 +19,7 @@ use rustix::event::{PollFd, Timespec, poll};
 use crate::config::InsertionConfig;
 use crate::daemon::overlay::OverlayProcess;
 use crate::log;
-use crate::session::{Copying, Insertion, Overlay, OverlayEvent};
+use crate::session::{BoxError, Copying, Insertion, Overlay, OverlayEvent};
 use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
@@ -116,6 +116,30 @@ fn poll_until(fds: &mut [PollFd<'_>], until: Option<Instant>) -> io::Result<bool
         Err(rustix::io::Errno::INTR) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// The program's stdout once it succeeded.
+fn run(program: &str, args: &[&str]) -> Result<String, BoxError> {
+    let output = output(program, args)?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let command = format!("{program} {}", args.join(" "));
+    Err(format!(
+        "`{}` failed ({}): {}",
+        command.trim_end(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+    .into())
+}
+
+fn output(program: &str, args: &[&str]) -> Result<Output, BoxError> {
+    Ok(Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?)
 }
 
 #[cfg(test)]
