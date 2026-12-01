@@ -40,7 +40,6 @@ pub(crate) fn encode(samples: &[i16]) -> Result<Vec<u8>, TooLong> {
     Ok(wav)
 }
 
-/// The samples of a file [`encode`] wrote; `None` for any other.
 pub(crate) fn decode(wav: &[u8]) -> Option<Vec<i16>> {
     let (header, data) = wav.split_at_checked(HEADER_LEN as usize)?;
     let empty = encode(&[]).ok()?;

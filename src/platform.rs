@@ -23,10 +23,10 @@ pub(crate) use autostart::UNIT;
 pub(crate) use kde_setup::{SystemPrograms, install_desktop};
 pub(crate) use notifications::start as notifications;
 
-pub(crate) const PRINTING_TOGGLE_OUTPUT: &str = "the output of a toggle run without --no-print";
+pub(crate) const PRINTING_OUTPUT: &str = "the output of a toggle or retry run without --no-print";
 
 /// Where the desktop offers no way to insert: the final text reaches only the output of a
-/// `toggle` run without `--no-print`.
+/// `toggle` or `retry` run without `--no-print`.
 pub(crate) struct NoInsertion;
 
 impl Insertion for NoInsertion {
@@ -52,7 +52,7 @@ pub(crate) fn insertion(env: Env<'_>, config: &InsertionConfig) -> Box<dyn Inser
 
 fn cannot_insert(reason: impl Display) {
     log::eprint(format_args!(
-        "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_TOGGLE_OUTPUT}"
+        "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_OUTPUT}"
     ));
 }
 

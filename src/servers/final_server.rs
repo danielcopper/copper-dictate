@@ -77,7 +77,6 @@ impl HttpFinalServer {
     }
 }
 
-/// The configured wait plus the recording's length, rounded up to whole seconds.
 fn answer_seconds(answer_timeout: Duration, samples: usize) -> u64 {
     let recording = u64::try_from(samples)
         .unwrap_or(u64::MAX)

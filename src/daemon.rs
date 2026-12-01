@@ -76,10 +76,10 @@ fn serve_connections(
 }
 
 fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
-    let outcome = match read_message::<Request>(&mut BufReader::new(connection)) {
+    let (command, outcome) = match read_message::<Request>(&mut BufReader::new(connection)) {
         Ok(None) => return Ok(()),
-        Ok(Some(Request::Toggle)) => session.toggle(),
-        Ok(Some(Request::Retry)) => session.retry(),
+        Ok(Some(Request::Toggle)) => ("toggle", session.toggle()),
+        Ok(Some(Request::Retry)) => ("retry", session.retry()),
         Ok(Some(Request::Cancel)) => {
             return write_message(connection, &cancel_reply(session.cancel()));
         }
@@ -100,19 +100,17 @@ fn handle(connection: &UnixStream, session: &Arc<Session>) -> io::Result<()> {
         return Err(error);
     };
     if session.keep(transcript) {
-        log::eprint(
-            "the toggle went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print",
-        );
+        log::eprint(format_args!(
+            "the {command} went away before its final text or failure arrived; the next toggle takes it and prints it unless run with --no-print"
+        ));
     } else {
-        log::eprint(
-            "the toggle went away before its final text or failure arrived, and a new dictation has begun; it is lost",
-        );
+        log::eprint(format_args!(
+            "the {command} went away before its final text or failure arrived, and a new dictation has begun; it is lost"
+        ));
     }
     Ok(())
 }
 
-/// Retries the kept recording whenever a notification's action asks; the final text is
-/// inserted and printed nowhere.
 pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session, out: &mut dyn Write) {
     for () in retries {
         let found = match session.retry() {
