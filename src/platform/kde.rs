@@ -59,17 +59,15 @@ enum Trouble {
     NotRestored(Selection, ClipboardError),
 }
 
-const STOPPED: &str = "the insertion at the cursor has stopped; the user journal says why";
+const STOPPED: &str = "the insertion at the cursor has stopped; the daemon's log says why";
 
 enum Job {
     Paste(String),
-    /// Leaves the text on the clipboard, and answers whether it is there.
     Copy(String, Sender<Result<(), String>>),
 }
 
 /// Inserts by pasting: the final text goes to the clipboard and the primary selection, the
-/// paste key is sent, and the previous contents come back. A copy goes to the clipboard alone
-/// and stays there.
+/// paste key is sent, and the previous contents come back.
 #[derive(Clone)]
 pub(crate) struct Paste {
     jobs: Sender<Job>,
@@ -273,7 +271,7 @@ impl<D: Desktop> Worker<D> {
     /// sets the clipboard.
     fn copy(&mut self, text: &str, copied: &Sender<Result<(), String>>) {
         let offered = connected(&mut self.desktop, &mut self.clipboard).and_then(|clipboard| {
-            clipboard.offer(Selection::Clipboard, Arc::new(contents::final_text(text)))?;
+            clipboard.offer(Selection::Clipboard, Arc::new(contents::copied_text(text)))?;
             clipboard.sync()
         });
         if offered.is_err() {
@@ -632,7 +630,7 @@ mod tests {
         Answer, Desktop, Job, Paste, PasteError, PasteKey, STOPPED, Selections, Trouble, Worker,
         run,
     };
-    use crate::platform::contents::{Lost, Previous, Snapshot};
+    use crate::platform::contents::{self, Lost, Previous, Snapshot};
     use crate::platform::data_control::{ClipboardError, Selection};
     use crate::platform::keyboard::KeyboardError;
     use crate::platform::remote_desktop::{self, PortalError, Started};
@@ -701,6 +699,7 @@ mod tests {
         pending_answer: Option<(Sender<Answered>, Answered)>,
         /// Under `run`: the job each wait between dictations brings, until none is left.
         dictations: Option<(Sender<Job>, Vec<Job>)>,
+        offered: Vec<(Selection, Snapshot)>,
     }
 
     impl Script {
@@ -731,6 +730,7 @@ mod tests {
             portal_waits: false,
             pending_answer: None,
             dictations: None,
+            offered: Vec::new(),
         }))
     }
 
@@ -954,6 +954,10 @@ mod tests {
         ) -> Result<(), ClipboardError> {
             let text = String::from_utf8_lossy(contents.data("text/plain").unwrap_or_default());
             self.step(format!("offer the {selection}: {text}"))?;
+            self.script
+                .borrow_mut()
+                .offered
+                .push((selection, contents.as_ref().clone()));
             self.owned[selection as usize] = Some(contents);
             Ok(())
         }
@@ -1163,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_may_not_be_at_the_cursor_is_said_to_reach_only_a_toggle_that_prints_it() {
+    fn a_text_that_may_not_be_at_the_cursor_is_said_to_reach_only_a_printing_toggle_or_retry() {
         let failed = || PasteError::from(KeyboardError::Paused);
 
         for trouble in [Trouble::NotPasted(failed()), Trouble::AfterTheKey(failed())] {
@@ -1459,6 +1463,35 @@ mod tests {
                 "offer the clipboard: Grüße",
                 "sync"
             ]
+        );
+    }
+
+    #[test]
+    fn a_copy_leaves_its_text_unmarked_for_klipper_while_a_paste_marks_it() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        let mut worker = worker(&script, None);
+        let (copied, _answer) = mpsc::channel();
+
+        worker.copy("copied", &copied);
+        inserted(&mut worker, "pasted");
+
+        let offered = script.borrow().offered.clone();
+        assert_eq!(
+            offered,
+            [
+                (Selection::Clipboard, contents::copied_text("copied")),
+                (Selection::Clipboard, contents::final_text("pasted")),
+                (Selection::Primary, contents::final_text("pasted")),
+                (Selection::Clipboard, contents::copied_text("copied")),
+            ]
+        );
+        let marks: Vec<_> = offered
+            .iter()
+            .map(|(_, snapshot)| snapshot.data("x-kde-passwordManagerHint"))
+            .collect();
+        assert_eq!(
+            marks,
+            [None, Some(&b"secret"[..]), Some(&b"secret"[..]), None]
         );
     }
 
