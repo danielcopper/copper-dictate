@@ -117,11 +117,6 @@ impl Fonts {
             else {
                 continue;
             };
-            let target = if glyph.hint {
-                &mut mask.hint
-            } else {
-                &mut mask.text
-            };
             let placement = image.placement;
             let origin_x = left + f64::from(placement.left);
             let origin_y = above - f64::from(placement.top);
@@ -131,12 +126,15 @@ impl Fonts {
                 .enumerate()
             {
                 for (column, coverage) in line.iter().enumerate() {
-                    let x = origin_x + count(column);
-                    let y = origin_y + count(row);
-                    if x < 0.0 || y < 0.0 || x >= count(mask.width) || y >= count(mask.height) {
+                    let Some(at) = mask.index(origin_x + count(column), origin_y + count(row))
+                    else {
                         continue;
-                    }
-                    let at = whole(y) * mask.width + whole(x);
+                    };
+                    let target = if glyph.hint {
+                        &mut mask.hint
+                    } else {
+                        &mut mask.text
+                    };
                     target[at] = target[at].saturating_add(*coverage);
                 }
             }

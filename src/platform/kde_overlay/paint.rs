@@ -63,7 +63,7 @@ impl Mask {
         (text, hint)
     }
 
-    fn index(&self, x: f64, y: f64) -> Option<usize> {
+    pub(super) fn index(&self, x: f64, y: f64) -> Option<usize> {
         let inside = x >= 0.0 && y >= 0.0 && x < count(self.width) && y < count(self.height);
         inside.then(|| whole(y) * self.width + whole(x))
     }
