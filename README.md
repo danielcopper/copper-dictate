@@ -151,7 +151,8 @@ it has no expiry, also across restarts of the daemon; delete the file to discard
 and so does a `cancel` during a retry, which discards only that attempt. A retry during a recording or a transcription
 is refused; without a kept recording, `retry` says there is nothing to retry and exits non-zero, and with one it cannot
 read, it names the file and the reason and exits non-zero. When the file cannot be written, the daemon says why on
-stderr, and a write that fails leaves no audio behind. No shortcut runs `retry`.
+stderr, and a write that fails leaves no audio behind; when the older recording cannot be deleted either, that one
+stays, and the daemon says so. No shortcut runs `retry`.
 
 Every failed dictation and every refused `toggle` or `retry` also shows a desktop notification: the final server failing
 (named by the host and port of the endpoint, with the reason, and the status of an HTTP error), the microphone failing,
