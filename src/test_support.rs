@@ -10,11 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use std::{fs, process};
 
+use crate::audio::microphone;
 use crate::config::{ApiKey, FinalServerConfig};
 use crate::session::{
     AudioSource, BoxError, Capture, Copying, Failure, FinalServer, Insertion, KeptRecording,
-    NotTranscribed, Notifier, Outcome, Parts, Recording, Refusal, Replacement, ServerFailure,
-    Session, SpeechDetector, Stopped,
+    NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
+    Replacement, ServerFailure, Session, SpeechDetector, Stopped,
 };
 
 pub(crate) struct TempDir(PathBuf);
@@ -261,6 +262,10 @@ struct FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn level(&self) -> Option<f64> {
+        microphone::level(&self.stopped.recording.samples)
+    }
+
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
         self.events.send("stop")?;
         Ok(self.stopped)
@@ -276,6 +281,10 @@ impl AudioSource for MicrophoneThatStops {
 }
 
 impl Capture for MicrophoneThatStops {
+    fn level(&self) -> Option<f64> {
+        None
+    }
+
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
         Err("the device is gone".into())
     }
@@ -473,6 +482,29 @@ impl Notifier for FakeNotifier {
     }
 }
 
+/// Takes every event the overlay gets, with the time it came.
+#[derive(Clone, Default)]
+pub(crate) struct FakeOverlay {
+    pub(crate) shown: Arc<Mutex<Vec<(Instant, OverlayEvent)>>>,
+}
+
+impl FakeOverlay {
+    pub(crate) fn events(&self) -> Vec<OverlayEvent> {
+        self.shown
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, event)| *event)
+            .collect()
+    }
+}
+
+impl Overlay for FakeOverlay {
+    fn show(&self, event: OverlayEvent) {
+        self.shown.lock().unwrap().push((Instant::now(), event));
+    }
+}
+
 /// Hears speech in every sample that is not zero.
 pub(crate) struct FakeSpeechDetector;
 
@@ -643,6 +675,7 @@ pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServ
         copying: Box::new(FakeInsertion::default()),
         kept: Box::new(FakeKeptRecording::default()),
         notifier: Box::new(FakeNotifier::default()),
+        overlay: Box::new(FakeOverlay::default()),
     }
 }
 

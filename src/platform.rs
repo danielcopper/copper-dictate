@@ -2,6 +2,7 @@ mod autostart;
 mod contents;
 mod data_control;
 mod kde;
+mod kde_overlay;
 mod kde_setup;
 mod keyboard;
 mod notifications;
@@ -10,16 +11,19 @@ mod shortcuts;
 
 use std::fmt::Display;
 use std::io;
+use std::process::Command;
 use std::time::Instant;
 
 use rustix::event::{PollFd, Timespec, poll};
 
 use crate::config::InsertionConfig;
+use crate::daemon::overlay::OverlayProcess;
 use crate::log;
-use crate::session::{Copying, Insertion};
+use crate::session::{Copying, Insertion, Overlay, OverlayEvent};
 use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
+pub(crate) use kde_overlay::run as run_overlay;
 pub(crate) use kde_setup::{SystemPrograms, install_desktop};
 pub(crate) use notifications::start as notifications;
 
@@ -63,6 +67,34 @@ pub(crate) fn insertion(
     )
 }
 
+/// Where the desktop has no overlay: shows nothing.
+struct NoOverlay;
+
+impl Overlay for NoOverlay {
+    fn show(&self, _event: OverlayEvent) {}
+}
+
+/// The overlay process this desktop runs, `binary` with the `overlay` subcommand; without a
+/// Wayland session, which the insertion already names, there is none.
+pub(crate) fn overlay(env: Env<'_>, binary: io::Result<std::path::PathBuf>) -> Box<dyn Overlay> {
+    if env("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty()) {
+        return Box::new(NoOverlay);
+    }
+    match binary {
+        Ok(binary) => Box::new(OverlayProcess::start(move || {
+            let mut command = Command::new(&binary);
+            command.arg("overlay");
+            command
+        })),
+        Err(error) => {
+            log::eprint(format_args!(
+                "no overlay: cannot find this binary's path: {error}"
+            ));
+            Box::new(NoOverlay)
+        }
+    }
+}
+
 fn cannot_insert(reason: impl Display) {
     log::eprint(format_args!(
         "cannot insert at the cursor: {reason}; the final text reaches only {PRINTING_OUTPUT}"
@@ -85,13 +117,20 @@ fn poll_until(fds: &mut [PollFd<'_>], until: Option<Instant>) -> io::Result<bool
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::fs;
     use std::io::{self, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use rustix::event::{PollFd, PollFlags};
 
-    use super::{insertion, poll_until};
+    use super::{insertion, overlay, poll_until};
     use crate::config::InsertionConfig;
+    use crate::session::OverlayEvent;
+    use crate::test_support::{TempDir, wait_until};
 
     #[test]
     fn without_a_wayland_session_a_copy_fails_with_the_reason() {
@@ -105,6 +144,42 @@ mod tests {
             copying.copy("text".to_owned()),
             Err("no Wayland session (WAYLAND_DISPLAY is not set)".to_owned())
         );
+    }
+
+    fn starter(dir: &TempDir) -> PathBuf {
+        let binary = dir.path().join("copper-dictate");
+        fs::write(
+            &binary,
+            "#!/bin/sh\necho \"$1\" > \"$(dirname \"$0\")/started\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        binary
+    }
+
+    #[test]
+    fn in_a_wayland_session_the_overlay_is_this_binary_run_with_overlay() {
+        let dir = TempDir::new();
+        let binary = starter(&dir);
+        let env = |name: &str| (name == "WAYLAND_DISPLAY").then(|| OsString::from("wayland-0"));
+
+        let _overlay = overlay(&env, Ok(binary));
+
+        wait_until(|| {
+            fs::read_to_string(dir.path().join("started")).is_ok_and(|args| args == "overlay\n")
+        });
+    }
+
+    #[test]
+    fn without_a_wayland_session_no_overlay_starts() {
+        let dir = TempDir::new();
+        let binary = starter(&dir);
+
+        let overlay = overlay(&|_| None, Ok(binary));
+        overlay.show(OverlayEvent::Recording);
+
+        thread::sleep(Duration::from_millis(200));
+        assert!(!dir.path().join("started").exists());
     }
 
     #[test]

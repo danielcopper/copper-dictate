@@ -25,7 +25,7 @@ use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
 use crate::servers::final_server::HttpFinalServer;
 use crate::session::{
-    AudioSource, BoxError, Copying, Insertion, KeptRecording, Notifier, Parts, Session,
+    AudioSource, BoxError, Copying, Insertion, KeptRecording, Notifier, Overlay, Parts, Session,
 };
 use crate::xdg::Env;
 
@@ -60,6 +60,9 @@ enum Command {
     /// entry and the systemd user unit, both naming this binary, enable and restart the unit, rebuild KDE's
     /// application database, and check that the daemon runs
     InstallDesktop,
+    /// Show the overlay of a running dictation on KDE Plasma (Wayland), as the events on standard input
+    /// ask; the daemon starts it and writes them
+    Overlay,
 }
 
 fn main() -> ExitCode {
@@ -93,6 +96,7 @@ fn main() -> ExitCode {
                 false
             }
         },
+        Command::Overlay => platform::run_overlay(&env),
     };
     if succeeded {
         ExitCode::SUCCESS
@@ -121,6 +125,7 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     let (insertion, copying) = platform::insertion(env, &config.insertion);
     let (notifier, retries) =
         platform::notifications(&config.notifications, &config.final_server.endpoint);
+    let overlay = platform::overlay(env, std::env::current_exe());
     let session = session(
         config,
         Box::new(Microphone),
@@ -128,6 +133,7 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
         copying,
         Box::new(KeptFile::new(kept::path(env))),
         notifier,
+        overlay,
     );
     thread::spawn({
         let session = Arc::clone(&session);
@@ -145,6 +151,7 @@ fn session(
     copying: Box<dyn Copying>,
     kept: Box<dyn KeptRecording>,
     notifier: Box<dyn Notifier>,
+    overlay: Box<dyn Overlay>,
 ) -> Arc<Session> {
     let session = Session::new(
         Parts {
@@ -155,6 +162,7 @@ fn session(
             copying,
             kept,
             notifier,
+            overlay,
         },
         config.replacements,
         config.max_recording,
@@ -175,12 +183,14 @@ mod tests {
     use std::fs;
     use std::net::TcpListener;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::Arc;
     use std::sync::mpsc::Receiver;
 
     use super::{Cli, session};
     use crate::audio::kept::KeptFile;
     use crate::config::{Config, InsertionConfig, NotificationConfig};
+    use crate::daemon::overlay::OverlayProcess;
     use crate::daemon::protocol::Request;
     use crate::daemon::{self, client};
     use crate::platform;
@@ -190,8 +200,8 @@ mod tests {
     };
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
-        FakeNotifier, Notice, TempDir, Watched, decode, final_server_config, quiet_noise,
-        source_files, speech_clip, wait_until,
+        FakeNotifier, FakeOverlay, Notice, TempDir, Watched, decode, final_server_config,
+        quiet_noise, source_files, speech_clip, wait_until,
     };
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
@@ -202,6 +212,7 @@ mod tests {
             Box::new(FakeInsertion::default()),
             Box::new(FakeKeptRecording::default()),
             Box::new(FakeNotifier::default()),
+            Box::new(FakeOverlay::default()),
         )
     }
 
@@ -215,6 +226,7 @@ mod tests {
                 copying,
                 Box::new(KeptFile::new(Some(kept_file(state)))),
                 notifier,
+                Box::new(FakeOverlay::default()),
             )
         });
         (watched, events)
@@ -308,6 +320,39 @@ mod tests {
         assert!(kept_file(&state).exists(), "the recording is kept");
     }
 
+    fn missing_overlay() -> Command {
+        Command::new("/nonexistent/copper-dictate-overlay")
+    }
+
+    fn overlay_that_exits() -> Command {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exit 1");
+        command
+    }
+
+    #[test]
+    fn with_no_overlay_running_a_dictation_still_inserts_its_final_text() {
+        for overlay in [missing_overlay as fn() -> Command, overlay_that_exits] {
+            let fake = FakeHttpServer::start(vec![(200, r#"{"text":"fine"}"#.to_owned())]);
+            let (microphone, _events) = FakeMicrophone::new(speech_clip());
+            let insertion = FakeInsertion::default();
+            let session = session(
+                config(&fake.url, Duration::from_secs(3600)),
+                Box::new(microphone),
+                Box::new(insertion.clone()),
+                Box::new(FakeInsertion::default()),
+                Box::new(FakeKeptRecording::default()),
+                Box::new(FakeNotifier::default()),
+                Box::new(OverlayProcess::start(overlay)),
+            );
+
+            session.toggle();
+            assert!(matches!(session.toggle(), Outcome::Done(Ok(_))));
+
+            assert_eq!(*insertion.inserted.lock().unwrap(), ["fine"]);
+        }
+    }
+
     #[test]
     fn a_successful_dictation_leaves_no_audio_file_behind() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"fine"}"#.to_owned())]);
@@ -392,6 +437,7 @@ mod tests {
             Box::new(insertion),
             Box::new(KeptFile::new(Some(kept_file(&state)))),
             notifications,
+            Box::new(FakeOverlay::default()),
         );
         let socket = runtime.path().join("daemon.sock");
         let listener = daemon::bind(&socket).unwrap();

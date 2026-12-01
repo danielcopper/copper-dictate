@@ -1,0 +1,62 @@
+# Overlay protocol
+
+The overlay is a process of its own: the daemon starts `copper-dictate overlay` when it starts itself and writes the
+overlay's events to that process's standard input. A dictation that starts while the overlay process is gone (it could
+not start, or it ended) starts it again. Nothing else feeds the overlay: there is no socket, and the end of its standard
+input tells the overlay that the daemon is gone, so it ends too (#14, D1, D4 and D5).
+
+## Framing
+
+Every event is one JSON object on one line, ended by a line feed, in the framing the daemon's socket uses
+(`src/daemon/protocol.rs`). The member `event` names the event; the members after it are its fields, in the order the
+table lists them. An overlay skips a line it cannot read and goes on with the next.
+
+## Events
+
+| Event          | Fields                  | When the daemon sends it                                                                         |
+| -------------- | ----------------------- | ------------------------------------------------------------------------------------------------ |
+| `recording`    | none                    | A dictation starts: the microphone records.                                                      |
+| `level`        | `dbfs`: number          | About 30 times a second while the microphone records (`recording`, `limit_near`).                |
+| `limit_near`   | `seconds`: whole number | The recording limit is near; `seconds` is the time left, rounded up.                             |
+| `at_limit`     | none                    | The microphone stopped at the recording limit; the dictation waits for a `toggle` or a `cancel`. |
+| `transcribing` | none                    | The recording went to the final server; the final text is on the way.                            |
+| `done`         | none                    | The dictation ended: its final text is inserted, or it held no speech.                           |
+| `cancelled`    | none                    | A `cancel` discarded the dictation.                                                              |
+| `failed`       | none                    | The dictation failed: the recording, or the final server.                                        |
+
+`dbfs` is the RMS loudness of the last 33 ms of the recording in dBFS, rounded to a tenth of a decibel: 0 is full scale,
+and digital silence is -120. The protocol carries the measurement; how the overlay draws it is the overlay's own.
+
+`limit_near` comes one minute before the recording limit, or halfway for a limit under two minutes (#14, D7); the
+overlay counts the time left down by itself from there.
+
+## Order
+
+A dictation's events come in this order, `level` between the others while the microphone records:
+
+1. `recording`
+2. `limit_near`, when the recording gets near the limit
+3. `at_limit`, when the recording reaches the limit
+4. `transcribing`, after the `toggle` that stops the dictation
+5. one of `done`, `cancelled` and `failed`, which ends the dictation; the overlay hides
+
+A `cancel` ends a dictation at any of these steps with `cancelled`. No `level` comes after `at_limit` or `transcribing`.
+A retry (`copper-dictate retry` or the notification's Retry action) is no dictation and sends no events (#14, D8).
+
+When the overlay does not take its events in time, the daemon drops the oldest `level` events it holds for it, never the
+others, so a dictation never waits for its overlay (#14, D12).
+
+## Examples
+
+One line of each event, as the daemon writes it:
+
+```text
+{"event":"recording"}
+{"event":"level","dbfs":-23.5}
+{"event":"limit_near","seconds":60}
+{"event":"at_limit"}
+{"event":"transcribing"}
+{"event":"done"}
+{"event":"cancelled"}
+{"event":"failed"}
+```

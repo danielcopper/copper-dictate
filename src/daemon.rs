@@ -1,4 +1,5 @@
 pub(crate) mod client;
+pub(crate) mod overlay;
 pub(crate) mod protocol;
 
 use std::fs;

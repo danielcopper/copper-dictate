@@ -11,6 +11,28 @@ use crate::audio::resample::Resampler;
 use crate::log;
 use crate::session::{AudioSource, BoxError, Capture, Recording, Stopped};
 
+/// The stretch of samples one level is measured over, about one level's interval.
+const LEVEL_SAMPLES: usize = Recording::SAMPLE_RATE as usize * 33 / 1000;
+/// The level reported for digital silence: the quietest 16-bit audio is above it.
+const SILENCE_DBFS: f64 = -120.0;
+
+/// The RMS loudness of the last [`LEVEL_SAMPLES`] of `samples` in dBFS, rounded to a tenth of a
+/// decibel; `None` without samples.
+pub(crate) fn level(samples: &[i16]) -> Option<f64> {
+    let stretch = &samples[samples.len().saturating_sub(LEVEL_SAMPLES)..];
+    let count = u32::try_from(stretch.len())
+        .ok()
+        .filter(|count| *count > 0)?;
+    let full_scale = f64::from(i16::MAX) + 1.0;
+    let power = stretch
+        .iter()
+        .map(|sample| (f64::from(*sample) / full_scale).powi(2))
+        .sum::<f64>()
+        / f64::from(count);
+    let dbfs = (10.0 * power.log10()).max(SILENCE_DBFS);
+    Some((dbfs * 10.0).round() / 10.0)
+}
+
 /// The default input device of the default audio host (ALSA on Linux).
 pub(crate) struct Microphone;
 
@@ -59,6 +81,10 @@ impl Captured {
                 }
             }
         }
+    }
+
+    fn level(&self) -> Option<f64> {
+        level(&self.samples)
     }
 
     fn take(&mut self) -> Result<Stopped, BoxError> {
@@ -111,6 +137,10 @@ impl AudioSource for Microphone {
 }
 
 impl Capture for MicrophoneCapture {
+    fn level(&self) -> Option<f64> {
+        lock(&self.captured).level()
+    }
+
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
         let Self { stream, captured } = *self;
         drop(stream);
@@ -202,7 +232,7 @@ mod tests {
         SupportedStreamConfigRange,
     };
 
-    use super::{Captured, config_at_16_khz, describe};
+    use super::{Captured, LEVEL_SAMPLES, SILENCE_DBFS, config_at_16_khz, describe, level};
 
     fn any_rate(channels: u16, format: SampleFormat) -> SupportedStreamConfigRange {
         SupportedStreamConfigRange::new(channels, 1, 384_000, SupportedBufferSize::Unknown, format)
@@ -341,5 +371,35 @@ mod tests {
             3,
             "a refused real-time priority loses no audio and is no glitch"
         );
+    }
+
+    #[test]
+    fn the_level_is_the_rms_loudness_in_dbfs_to_a_tenth() {
+        assert_eq!(level(&[16_384; 600]), Some(-6.0));
+        assert_eq!(level(&[i16::MIN; 600]), Some(0.0));
+        assert_eq!(level(&[3_277, -3_277].repeat(300)), Some(-20.0));
+    }
+
+    #[test]
+    fn the_level_measures_only_the_last_stretch_of_samples() {
+        let samples = [vec![0; 10_000], vec![16_384; LEVEL_SAMPLES]].concat();
+
+        assert_eq!(level(&samples), Some(-6.0));
+    }
+
+    #[test]
+    fn silence_has_the_lowest_level_and_no_samples_none() {
+        assert_eq!(level(&[0; 600]), Some(SILENCE_DBFS));
+        assert_eq!(level(&[]), None);
+    }
+
+    #[test]
+    fn a_capture_reports_the_level_of_what_it_collected() {
+        let mut captured = Captured::new(16_000, 1);
+        assert_eq!(captured.level(), None);
+
+        captured.push([0.5; 600]);
+
+        assert_eq!(captured.level(), Some(-6.0));
     }
 }
