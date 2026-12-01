@@ -255,9 +255,7 @@ fn not_inserted() -> Message {
 fn kept() -> Message {
     message(
         "Dictation kept for a retry",
-        &format!(
-            "The final server failed a dictation before copper-dictate started. {RETRY_OFFER}"
-        ),
+        &format!("A dictation was kept for a retry before copper-dictate started. {RETRY_OFFER}"),
         true,
     )
 }
@@ -761,7 +759,7 @@ mod tests {
         assert_eq!(message.summary, "Dictation kept for a retry");
         assert_eq!(
             message.body,
-            "The final server failed a dictation before copper-dictate started. The recording is \
+            "A dictation was kept for a retry before copper-dictate started. The recording is \
              kept: Retry, or `copper-dictate retry`, sends it again."
         );
         assert!(message.retry);
