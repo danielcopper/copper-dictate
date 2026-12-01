@@ -34,12 +34,12 @@ copper-dictate runs as a daemon under your user and records from the default mic
   server cannot be reached, answers with an error, does not answer in time or without a text), the audio sent is kept as
   `$XDG_STATE_HOME/copper-dictate/failed-recording.wav` (`~/.local/state/copper-dictate/` when the variable is unset), a
   file and directory only your user can open, so that `retry` can send it again, also after a restart. It lies there
-  until a retry succeeds (one from the notification's Retry action only once its text is pasted at the cursor) or the
-  next failure of the final server replaces it; it has no expiry, and deleting the file discards it. A write of it that
-  fails leaves no audio behind; when the older recording cannot be deleted either, that one stays, and the daemon says
-  so. The request also carries the vocabulary prompt built from `terms`, when the configuration lists any. A recording
-  that reaches `max_seconds` stops the microphone and waits in memory until the next `toggle` sends it or a `cancel`
-  drops it.
+  until a retry succeeds (one from the notification's Retry action only once its paste succeeds; a paste that fails
+  after its key was sent keeps it too) or the next failure of the final server replaces it; it has no expiry, and
+  deleting the file discards it. A write of it that fails leaves no audio behind; when the older recording cannot be
+  deleted either, that one stays, and the daemon says so. The request also carries the vocabulary prompt built from
+  `terms`, when the configuration lists any. A recording that reaches `max_seconds` stops the microphone and waits in
+  memory until the next `toggle` sends it or a `cancel` drops it.
 - **Network connections** go to that endpoint only: proxy variables are ignored, redirects are not followed, and there
   is no telemetry. With an `http://` endpoint, the audio, the vocabulary prompt and the key travel unencrypted.
 - **The API key** is read from the file `api_key_file` names or from `COPPER_DICTATE_FINAL_API_KEY`, never from
