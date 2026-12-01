@@ -81,6 +81,77 @@ fn insertable(text: &str) -> Option<String> {
 
 const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Replacement {
+    words: Vec<String>,
+    to: String,
+}
+
+impl Replacement {
+    pub(crate) fn new(from: &str, to: &str) -> Option<Self> {
+        let words: Vec<String> = from.split_whitespace().map(str::to_owned).collect();
+        (!words.is_empty()).then(|| Self {
+            words,
+            to: to.to_owned(),
+        })
+    }
+
+    fn matched_end(&self, text: &str, start: usize) -> Option<usize> {
+        let mut at = start;
+        for (index, word) in self.words.iter().enumerate() {
+            if index > 0 {
+                let gap = text[at..].len() - text[at..].trim_start().len();
+                if gap == 0 {
+                    return None;
+                }
+                at += gap;
+            }
+            at += prefix_ignoring_case(&text[at..], word)?;
+        }
+        let followed_by_word = text[at..].chars().next().is_some_and(char::is_alphanumeric);
+        (!followed_by_word).then_some(at)
+    }
+}
+
+fn prefix_ignoring_case(text: &str, word: &str) -> Option<usize> {
+    let mut chars = text.chars();
+    let mut length = 0;
+    for expected in word.chars() {
+        let found = chars.next()?;
+        if found != expected && !found.to_lowercase().eq(expected.to_lowercase()) {
+            return None;
+        }
+        length += found.len_utf8();
+    }
+    Some(length)
+}
+
+fn replaced(text: &str, replacements: &[Replacement]) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(char) = text[at..].chars().next() {
+        let preceded_by_word = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let found = if preceded_by_word {
+            None
+        } else {
+            replacements
+                .iter()
+                .find_map(|replacement| Some((replacement.matched_end(text, at)?, &replacement.to)))
+        };
+        if let Some((end, to)) = found {
+            result.push_str(to);
+            at = end;
+        } else {
+            result.push(char);
+            at += char.len_utf8();
+        }
+    }
+    result
+}
+
 fn without_repeated_last_sentence(text: String) -> String {
     let sentences = sentences(&text);
     let normalised = |sentence: &Range<usize>| comparable(&text[sentence.clone()]);
@@ -186,6 +257,7 @@ pub(crate) struct Session {
     audio: Box<dyn AudioSource>,
     speech_detector: Box<dyn SpeechDetector>,
     final_server: Box<dyn FinalServer>,
+    replacements: Vec<Replacement>,
     insertion: Box<dyn Insertion>,
     max_recording: Duration,
     shared: Mutex<Shared>,
@@ -197,6 +269,7 @@ impl Session {
         audio: Box<dyn AudioSource>,
         speech_detector: Box<dyn SpeechDetector>,
         final_server: Box<dyn FinalServer>,
+        replacements: Vec<Replacement>,
         insertion: Box<dyn Insertion>,
         max_recording: Duration,
     ) -> Arc<Self> {
@@ -204,6 +277,7 @@ impl Session {
             audio,
             speech_detector,
             final_server,
+            replacements,
             insertion,
             max_recording,
             shared: Mutex::new(Shared {
@@ -346,7 +420,7 @@ impl Session {
             .transcribe(&recording)
             .map_err(|error| format!("the final server failed: {error}"))?;
         Ok(FinalText {
-            text: without_repeated_last_sentence(text),
+            text: without_repeated_last_sentence(replaced(&text, &self.replacements)),
             glitches,
         })
     }
@@ -383,12 +457,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AudioSource, Cancelled, FinalText, Outcome, Recording, SPEECH_MARGIN, Session,
-        SpeechDetector, insertable, without_repeated_last_sentence,
+        AudioSource, Cancelled, FinalText, Outcome, Recording, Replacement, SPEECH_MARGIN, Session,
+        SpeechDetector, insertable, replaced, without_repeated_last_sentence,
     };
     use crate::test_support::{
-        BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, MicrophoneThatStops,
-        test_session, test_session_inserting, wait_until,
+        BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeMicrophone, FakeSpeechDetector,
+        MicrophoneThatStops, test_session, test_session_inserting, wait_until,
     };
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
@@ -1109,6 +1183,7 @@ mod tests {
                 Box::new(microphone),
                 Box::new(HearingSpeechIn(span.clone())),
                 Box::new(final_server),
+                Vec::new(),
                 Box::new(FakeInsertion::default()),
                 NO_LIMIT,
             );
@@ -1125,14 +1200,27 @@ mod tests {
     }
 
     fn dictated(answer: &str) -> (Outcome, Vec<String>) {
+        dictated_replacing(&[], answer)
+    }
+
+    fn replacements(pairs: &[(&str, &str)]) -> Vec<Replacement> {
+        pairs
+            .iter()
+            .map(|(from, to)| Replacement::new(from, to).unwrap())
+            .collect()
+    }
+
+    fn dictated_replacing(pairs: &[(&str, &str)], answer: &str) -> (Outcome, Vec<String>) {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server = FakeFinalServer::answering(&[Ok(answer)]);
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
-        let session = test_session_inserting(
+        let session = Session::new(
             Box::new(microphone),
+            Box::new(FakeSpeechDetector),
             Box::new(final_server),
-            insertion,
+            replacements(pairs),
+            Box::new(insertion),
             NO_LIMIT,
         );
 
@@ -1223,5 +1311,132 @@ mod tests {
                 "{kept:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_configured_phrase_in_the_final_text_is_inserted_and_returned_as_configured() {
+        let (outcome, inserted) = dictated_replacing(
+            &[("Cloud Code", "Claude Code")],
+            " Ich nutze Cloud Code heute.",
+        );
+
+        assert_eq!(outcome, text(" Ich nutze Claude Code heute."));
+        assert_eq!(inserted, [" Ich nutze Claude Code heute."]);
+    }
+
+    #[test]
+    fn a_phrase_is_replaced_wherever_it_stands_whole() {
+        let cloud = replacements(&[("Cloud Code", "Claude Code")]);
+
+        assert_eq!(
+            replaced("Cloud Code, (Cloud Code) und Cloud Code", &cloud),
+            "Claude Code, (Claude Code) und Claude Code"
+        );
+    }
+
+    #[test]
+    fn a_phrase_inside_a_longer_word_is_left_alone() {
+        let list = replacements(&[("Code", "Kot"), ("über", "ueber")]);
+        for kept in [
+            "Codes",
+            "Barcode",
+            "Code2",
+            "2Code",
+            "Codeü",
+            "überall",
+            "gegenüber",
+            "über3",
+        ] {
+            assert_eq!(replaced(kept, &list), kept, "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn a_phrase_between_other_characters_than_letters_and_digits_is_replaced() {
+        let list = replacements(&[("Code", "Kot")]);
+
+        assert_eq!(replaced("Code-Review", &list), "Kot-Review");
+        assert_eq!(replaced("\"Code\".", &list), "\"Kot\".");
+        assert_eq!(replaced("Code_x", &list), "Kot_x");
+    }
+
+    #[test]
+    fn a_text_without_any_configured_phrase_is_unchanged() {
+        let list = replacements(&[("Cloud Code", "Claude Code"), ("Docker", "Podman")]);
+        for kept in [
+            "",
+            " ",
+            "Ich nutze Claude Code.",
+            "Cloud\nund Code.",
+            " Grüße \n",
+        ] {
+            assert_eq!(replaced(kept, &list), kept, "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn a_phrase_in_another_case_or_with_other_whitespace_between_its_words_is_replaced() {
+        let list = replacements(&[("Cloud Code", "Claude Code"), ("Über", "Ueber")]);
+
+        assert_eq!(replaced("cLOUD CODE", &list), "Claude Code");
+        assert_eq!(replaced("Cloud \t\n Code", &list), "Claude Code");
+        assert_eq!(replaced("ÜBER über", &list), "Ueber Ueber");
+    }
+
+    #[test]
+    fn whitespace_between_the_words_of_a_configured_phrase_matches_any_run_of_whitespace() {
+        let list = replacements(&[(" Cloud \t  Code\n", "Claude  Code")]);
+
+        assert_eq!(replaced("Cloud Code", &list), "Claude  Code");
+        assert_eq!(replaced("CloudCode", &list), "CloudCode");
+    }
+
+    #[test]
+    fn where_two_entries_match_at_the_same_place_the_earlier_one_in_the_list_wins() {
+        let shorter_first = replacements(&[("Cloud", "Wolke"), ("Cloud Code", "Claude Code")]);
+        let longer_first = replacements(&[("Cloud Code", "Claude Code"), ("Cloud", "Wolke")]);
+
+        assert_eq!(replaced("Cloud Code", &shorter_first), "Wolke Code");
+        assert_eq!(replaced("Cloud Codes", &longer_first), "Wolke Codes");
+        assert_eq!(replaced("Cloud Code", &longer_first), "Claude Code");
+    }
+
+    #[test]
+    fn where_two_entries_overlap_the_one_that_starts_first_in_the_text_takes_the_shared_words() {
+        let list = replacements(&[
+            ("Code Review", "code review"),
+            ("Cloud Code", "Claude Code"),
+        ]);
+
+        assert_eq!(replaced("Cloud Code Review", &list), "Claude Code Review");
+    }
+
+    #[test]
+    fn a_replacements_output_is_not_replaced_again() {
+        let list = replacements(&[
+            ("Cloud Code", "Claude Code"),
+            ("Claude", "Anthropic"),
+            ("Ja", "Ja Ja"),
+        ]);
+
+        assert_eq!(replaced("Cloud Code", &list), "Claude Code");
+        assert_eq!(replaced("Ja.", &list), "Ja Ja.");
+    }
+
+    #[test]
+    fn a_repeated_last_sentence_that_becomes_equal_only_after_a_replacement_appears_once() {
+        let (outcome, inserted) = dictated_replacing(
+            &[("Cloud Code", "Claude Code")],
+            " Ich nutze Claude Code. Ich nutze Cloud Code.",
+        );
+
+        assert_eq!(outcome, text(" Ich nutze Claude Code."));
+        assert_eq!(inserted, [" Ich nutze Claude Code."]);
+    }
+
+    #[test]
+    fn a_phrase_of_nothing_but_whitespace_makes_no_replacement() {
+        assert_eq!(Replacement::new("", "x"), None);
+        assert_eq!(Replacement::new(" \t\n", "x"), None);
     }
 }

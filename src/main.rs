@@ -122,6 +122,7 @@ fn session(
         audio,
         Box::new(EarshotDetector),
         Box::new(HttpFinalServer::new(config.final_server)),
+        config.replacements,
         insertion,
         config.max_recording,
     )
@@ -136,7 +137,7 @@ mod tests {
 
     use super::{Cli, session};
     use crate::config::{Config, InsertionConfig};
-    use crate::session::{Outcome, SPEECH_MARGIN};
+    use crate::session::{FinalText, Outcome, Replacement, SPEECH_MARGIN};
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeMicrophone, decode,
         final_server_config, quiet_noise, source_files, speech_clip, wait_until,
@@ -176,6 +177,7 @@ mod tests {
     fn config(url: &str, max_recording: Duration) -> Config {
         Config {
             final_server: final_server_config(url, None),
+            replacements: Vec::new(),
             max_recording,
             insertion: InsertionConfig {
                 restore_timeout: Duration::from_secs(1),
@@ -210,6 +212,32 @@ mod tests {
         assert!(
             sent.windows(clip.len()).any(|window| window == clip),
             "the clip is sent whole"
+        );
+    }
+
+    #[test]
+    fn the_daemons_session_applies_the_configured_replacements_to_the_final_text() {
+        let fake = FakeHttpServer::start(vec![(
+            200,
+            r#"{"text":"Ich nutze Cloud Code."}"#.to_owned(),
+        )]);
+        let (microphone, _events) = FakeMicrophone::new(speech_clip());
+        let mut config = config(&fake.url, Duration::from_secs(3600));
+        config.replacements = vec![Replacement::new("Cloud Code", "Claude Code").unwrap()];
+        let session = session(
+            config,
+            Box::new(microphone),
+            Box::new(FakeInsertion::default()),
+        );
+
+        session.toggle();
+
+        assert_eq!(
+            session.toggle(),
+            Outcome::Done(Ok(FinalText {
+                text: "Ich nutze Claude Code.".to_owned(),
+                glitches: 0,
+            }))
         );
     }
 

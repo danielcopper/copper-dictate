@@ -8,6 +8,7 @@ use serde::Deserialize;
 use thiserror::Error;
 use ureq::http::Uri;
 
+use crate::session::Replacement;
 use crate::xdg::{self, Env};
 
 const API_KEY_VARIABLE: &str = "COPPER_DICTATE_FINAL_API_KEY";
@@ -19,6 +20,7 @@ const PROMPT_TOKEN_LIMIT: usize = 223;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) final_server: FinalServerConfig,
+    pub(crate) replacements: Vec<Replacement>,
     pub(crate) max_recording: Duration,
     pub(crate) insertion: InsertionConfig,
 }
@@ -118,6 +120,15 @@ struct FinalSection {
     api_key_file: Option<PathBuf>,
     #[serde(default)]
     terms: Vec<String>,
+    #[serde(default)]
+    replacements: Vec<ReplacementEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacementEntry {
+    from: String,
+    to: String,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +196,20 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
     })?;
 
     let vocabulary_prompt = vocabulary_prompt(&file.final_server.terms).map_err(invalid)?;
+    let replacements = file
+        .final_server
+        .replacements
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            Replacement::new(&entry.from, &entry.to).ok_or_else(|| {
+                invalid(format!(
+                    "from in entry {} of replacements in [final] must not be empty",
+                    index + 1
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let api_key = match file.final_server.api_key_file {
         Some(key_file) => {
@@ -213,6 +238,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             api_key,
             vocabulary_prompt,
         },
+        replacements,
         max_recording: Duration::from_secs(file.recording.max_seconds),
         insertion: InsertionConfig {
             restore_timeout: Duration::from_millis(file.insertion.restore_timeout_ms),
@@ -267,6 +293,7 @@ mod tests {
         ApiKey, Config, ConfigError, FinalServerConfig, InsertionConfig, KeyError,
         estimated_tokens, load, path,
     };
+    use crate::session::Replacement;
     use crate::test_support::TempDir;
 
     const MINIMAL: &str = r#"
@@ -373,6 +400,7 @@ mod tests {
                     api_key: None,
                     vocabulary_prompt: None,
                 },
+                replacements: Vec::new(),
                 max_recording: Duration::from_mins(15),
                 insertion: InsertionConfig {
                     restore_timeout: Duration::from_secs(1),
@@ -767,5 +795,46 @@ mod tests {
         assert_eq!(estimated_tokens("abc"), 2);
         assert_eq!(estimated_tokens("ü"), 1);
         assert_eq!(estimated_tokens("…"), 2);
+    }
+
+    #[test]
+    fn the_replacements_in_final_are_read_in_their_order_with_to_as_written() {
+        let dir = TempDir::new();
+        let config_path = write_config(
+            &dir,
+            &format!(
+                "{MINIMAL}replacements = [{{ from = \"Cloud Code\", to = \"Claude Code\" }}, {{ from = \"Doker\", to = \" docker \" }}]\n"
+            ),
+        );
+
+        let config = load(&config_path, &env(&[])).unwrap();
+
+        assert_eq!(
+            config.replacements,
+            [
+                Replacement::new("Cloud Code", "Claude Code").unwrap(),
+                Replacement::new("Doker", " docker ").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_from_stops_the_start_naming_its_entry() {
+        for from in ["", " \t"] {
+            let dir = TempDir::new();
+            let config_path = write_config(
+                &dir,
+                &format!(
+                    "{MINIMAL}replacements = [{{ from = \"Cloud\", to = \"Claude\" }}, {{ from = {from:?}, to = \"x\" }}]\n"
+                ),
+            );
+
+            let message = invalid_message(load(&config_path, &env(&[])), &config_path);
+
+            assert_eq!(
+                message, "from in entry 2 of replacements in [final] must not be empty",
+                "{from:?}"
+            );
+        }
     }
 }
