@@ -254,17 +254,15 @@ mod tests {
             .expect("the request ended within the limit")
     }
 
-    fn server_that_never_answers() -> (String, mpsc::Receiver<Instant>) {
+    fn server_that_never_answers() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let (sender, read) = mpsc::channel();
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             read_request(&mut BufReader::new(&stream));
-            let _ = sender.send(Instant::now());
             thread::sleep(Duration::from_secs(30));
         });
-        (url, read)
+        url
     }
 
     fn text_part(name: &str, value: &str) -> Part {
@@ -445,12 +443,12 @@ mod tests {
         assert_eq!(error, status(500, &format!("{}…", "x".repeat(1000))));
     }
 
-    const SHORTENED_SECOND: Duration = Duration::from_millis(20);
+    const SHORTENED_SECOND: Duration = Duration::from_millis(50);
 
     /// Sends two seconds of audio to a server that never answers: the failure and how long
     /// the client waited, in shortened seconds.
     fn waited_for_no_answer(server_config: &str) -> (ServerFailure, f64) {
-        let (url, read) = server_that_never_answers();
+        let url = server_that_never_answers();
         let dir = TempDir::new();
         let config_path = write_config(&dir, &url, server_config);
         let config = config::load(&config_path, &|_: &str| None).unwrap();
@@ -459,6 +457,7 @@ mod tests {
             ..TIMEOUTS
         };
 
+        let started = Instant::now();
         let result = transcribe_within(
             HttpFinalServer::with_timeouts(config.final_server, &timeouts),
             Recording {
@@ -466,7 +465,7 @@ mod tests {
             },
             Duration::from_secs(10),
         );
-        let waited = read.recv().unwrap().elapsed();
+        let waited = started.elapsed();
 
         (
             result.unwrap_err(),
