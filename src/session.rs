@@ -168,6 +168,8 @@ pub(crate) trait Notifier: Send + Sync {
     fn unreadable(&self, reason: &str);
     /// A retry the notification asked for keeps its recording, as its final text was not pasted.
     fn not_inserted(&self);
+    /// The daemon starts with a recording kept for a retry.
+    fn kept(&self);
 }
 
 /// The final text as it is inserted, so that it cannot press Enter or send an escape sequence;
@@ -422,6 +424,14 @@ impl Session {
                 self.refuse(Busy::Transcribing)
             }
             State::Finished(transcript) => Outcome::Done(transcript),
+        }
+    }
+
+    /// Offers the retry of a recording kept before the session began; one it cannot read is left
+    /// for a retry to report.
+    pub(crate) fn offer_kept_recording(&self) {
+        if matches!(self.parts.kept.recording(), Ok(Some(_))) {
+            self.parts.notifier.kept();
         }
     }
 
@@ -2344,6 +2354,40 @@ mod tests {
             [Notice::Retrying, Notice::Failed(unreachable("down"))]
         );
         assert_eq!(kept.current(), Some(spoken(&[2])));
+    }
+
+    #[test]
+    fn a_session_that_begins_with_a_kept_recording_offers_its_retry() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let kept = FakeKeptRecording::holding(spoken(&[7]));
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &kept,
+        );
+
+        watched.session.offer_kept_recording();
+
+        assert_eq!(watched.notices(), [Notice::Kept]);
+    }
+
+    #[test]
+    fn a_session_that_begins_without_a_recording_it_can_read_offers_no_retry() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let kept = FakeKeptRecording::default();
+        let empty = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[])),
+            &kept,
+        );
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let (unreadable, _received) = keeping_nothing(microphone, FakeFinalServer::answering(&[]));
+
+        empty.session.offer_kept_recording();
+        unreadable.session.offer_kept_recording();
+
+        assert_eq!(empty.notices(), []);
+        assert_eq!(unreadable.notices(), []);
     }
 
     #[test]

@@ -142,7 +142,7 @@ fn session(
     kept: Box<dyn KeptRecording>,
     notifier: Box<dyn Notifier>,
 ) -> Arc<Session> {
-    Session::new(
+    let session = Session::new(
         Parts {
             audio,
             speech_detector: Box::new(EarshotDetector),
@@ -153,7 +153,9 @@ fn session(
         },
         config.replacements,
         config.max_recording,
-    )
+    );
+    session.offer_kept_recording();
+    session
 }
 
 #[cfg(test)]
@@ -244,7 +246,8 @@ mod tests {
             | Notice::Failed(_)
             | Notice::Retrying
             | Notice::Unreadable(_)
-            | Notice::NotInserted => None,
+            | Notice::NotInserted
+            | Notice::Kept => None,
         }
     }
 
@@ -328,6 +331,11 @@ mod tests {
         drop(before);
 
         let (after, _after_events) = daemon_session(&fake.url, &state);
+        assert_eq!(
+            after.notices(),
+            [Notice::Kept],
+            "the daemon offers the retry"
+        );
         assert_eq!(
             after.session.retry(RetryBy::Command),
             Outcome::Done(Ok(FinalText {

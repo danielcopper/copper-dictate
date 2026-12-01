@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -31,6 +31,21 @@ struct Message {
     retry: bool,
 }
 
+impl Message {
+    /// KDE Plasma drops the actions of a notification that expired, unless it is resident.
+    fn expire_timeout(&self) -> i32 {
+        if self.retry { 0 } else { -1 }
+    }
+
+    fn hints(&self) -> HashMap<&'static str, Variant<'static>> {
+        if self.retry {
+            HashMap::from([("resident", Variant::from(true))])
+        } else {
+            HashMap::new()
+        }
+    }
+}
+
 enum Command {
     Show(Message),
     /// Closes the notification that offers the retry, as its recording is being retried,
@@ -45,8 +60,9 @@ trait Desktop: Send + 'static {
 }
 
 /// The desktop notification of every failed dictation and every refused toggle or retry; a
-/// failure of the final server whose recording is kept, and a retry whose final text was not
-/// pasted, offer a retry, which the receiver of [`start`] gets.
+/// failure of the final server whose recording is kept, a retry whose final text was not
+/// pasted and a recording kept at the daemon's start offer a retry, which the receiver of
+/// [`start`] gets.
 struct Notifications {
     server: String,
     commands: Sender<Command>,
@@ -76,6 +92,10 @@ impl Notifier for Notifications {
         self.send(Command::CloseRetry);
         self.send(Command::Show(not_inserted()));
     }
+
+    fn kept(&self) {
+        self.send(Command::Show(kept()));
+    }
 }
 
 impl Notifications {
@@ -104,6 +124,8 @@ impl Notifier for NoNotifications {
     fn unreadable(&self, _reason: &str) {}
 
     fn not_inserted(&self) {}
+
+    fn kept(&self) {}
 }
 
 /// The notifications, and the retries their action asks for; without a session bus the
@@ -230,6 +252,16 @@ fn not_inserted() -> Message {
     )
 }
 
+fn kept() -> Message {
+    message(
+        "Dictation kept for a retry",
+        &format!(
+            "The final server failed a dictation before copper-dictate started. {RETRY_OFFER}"
+        ),
+        true,
+    )
+}
+
 fn cut(answer: &str) -> String {
     match answer.char_indices().nth(ANSWER_LIMIT) {
         Some((end, _)) => format!("{}…", &answer[..end]),
@@ -250,44 +282,27 @@ fn message(summary: &str, body: &str, retry: bool) -> Message {
     }
 }
 
-/// The notifications this daemon showed, and the one among them that offers the retry while
-/// it stands.
+/// The notification that offers the retry while it stands.
 #[derive(Clone, Default)]
-struct Shown(Arc<Mutex<Ids>>);
-
-#[derive(Default)]
-struct Ids {
-    offering_retry: Option<u32>,
-    all: HashSet<u32>,
-}
+struct Shown(Arc<Mutex<Option<u32>>>);
 
 impl Shown {
-    fn ids(&self) -> MutexGuard<'_, Ids> {
+    fn offering_retry(&self) -> MutexGuard<'_, Option<u32>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn add(&self, id: u32, offers_retry: bool) {
-        let mut ids = self.ids();
-        ids.all.insert(id);
         if offers_retry {
-            ids.offering_retry = Some(id);
+            *self.offering_retry() = Some(id);
         }
     }
 
     fn take_retry(&self) -> Option<u32> {
-        self.ids().offering_retry.take()
+        self.offering_retry().take()
     }
 
-    #[cfg(test)]
     fn offers_retry(&self, id: u32) -> bool {
-        self.ids().offering_retry == Some(id)
-    }
-
-    /// Whether a retry action on `id` asks for a retry: on the notification that offers it,
-    /// or on one this daemon did not show, such as one from before its restart.
-    fn retries(&self, id: u32) -> bool {
-        let ids = self.ids();
-        ids.offering_retry == Some(id) || !ids.all.contains(&id)
+        *self.offering_retry() == Some(id)
     }
 }
 
@@ -317,7 +332,7 @@ fn close_retry(desktop: &mut impl Desktop, shown: &Shown) {
 }
 
 fn on_action(shown: &Shown, id: u32, action: &str, retries: &Sender<()>) {
-    if action == RETRY && shown.retries(id) {
+    if action == RETRY && shown.offers_retry(id) {
         let _ = retries.send(());
     }
 }
@@ -346,7 +361,6 @@ impl Desktop for Bus {
         } else {
             Vec::new()
         };
-        let hints: HashMap<&str, Variant<'_>> = HashMap::new();
         zbus::block_on(async {
             proxy(&self.connection)
                 .await?
@@ -359,8 +373,8 @@ impl Desktop for Bus {
                         message.summary.as_str(),
                         message.body.as_str(),
                         actions,
-                        hints,
-                        -1i32,
+                        message.hints(),
+                        message.expire_timeout(),
                     ),
                 )
                 .await
@@ -392,11 +406,13 @@ fn listen(connection: &Connection, shown: &Shown, retries: &Sender<()>) {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::collections::HashMap;
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     use ureq::http::Uri;
+    use zbus::wire::Variant;
 
     use super::{
         Desktop, Message, Notifications, RETRY, Shown, on_action, run, server_name, start_with,
@@ -724,10 +740,75 @@ mod tests {
     }
 
     #[test]
-    fn the_retry_action_of_a_notification_from_before_a_restart_asks_for_a_retry() {
+    fn the_retry_action_of_a_notification_that_does_not_offer_it_asks_for_nothing() {
+        let shows = Shows::new();
+        shows.server_failed();
+        wait_until(|| shows.shown.offers_retry(101));
+
+        assert!(
+            retries_after(&shows.shown, 7, RETRY).try_recv().is_err(),
+            "one this daemon did not show"
+        );
+    }
+
+    #[test]
+    fn a_recording_kept_at_the_start_is_notified_with_the_retry() {
         let shows = Shows::new();
 
-        assert_eq!(retries_after(&shows.shown, 7, RETRY).try_recv(), Ok(()));
+        shows.notifications.kept();
+
+        let message = shows.messages(1).pop().unwrap();
+        assert_eq!(message.summary, "Dictation kept for a retry");
+        assert_eq!(
+            message.body,
+            "The final server failed a dictation before copper-dictate started. The recording is \
+             kept: Retry, or `copper-dictate retry`, sends it again."
+        );
+        assert!(message.retry);
+        wait_until(|| shows.shown.offers_retry(101));
+        assert_eq!(retries_after(&shows.shown, 101, RETRY).try_recv(), Ok(()));
+        shows.notifications.retrying();
+        assert_eq!(shows.calls(2)[1], Call::Close(101));
+    }
+
+    #[test]
+    fn a_notification_that_offers_the_retry_does_not_expire_and_is_resident() {
+        let shows = Shows::new();
+        shows.server_failed();
+        shows.notifications.not_inserted();
+        shows.notifications.kept();
+
+        let messages = shows.messages(3);
+
+        for message in &messages {
+            assert!(message.retry, "{message:?}");
+            assert_eq!(message.expire_timeout(), 0, "{message:?}");
+            assert_eq!(
+                message.hints(),
+                HashMap::from([("resident", Variant::from(true))]),
+                "{message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notification_without_the_retry_expires_as_the_desktop_decides() {
+        let shows = Shows::new();
+        shows.notifications.refused(&Refusal::Busy(Busy::Recording));
+        shows.notifications.failed(&Failure::NoAudio);
+        shows.notifications.failed(&Failure::FinalServer {
+            failure: ServerFailure::NoAnswer { seconds: 32 },
+            kept: Err("no room".to_owned()),
+        });
+        shows.notifications.unreadable("permission denied");
+
+        let messages = shows.messages(4);
+
+        for message in &messages {
+            assert!(!message.retry, "{message:?}");
+            assert_eq!(message.expire_timeout(), -1, "{message:?}");
+            assert_eq!(message.hints(), HashMap::new(), "{message:?}");
+        }
     }
 
     #[test]

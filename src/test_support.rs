@@ -406,6 +406,7 @@ pub(crate) enum Notice {
     Retrying,
     Unreadable(String),
     NotInserted,
+    Kept,
 }
 
 #[derive(Clone, Default)]
@@ -441,6 +442,10 @@ impl Notifier for FakeNotifier {
 
     fn not_inserted(&self) {
         self.notices.lock().unwrap().push(Notice::NotInserted);
+    }
+
+    fn kept(&self) {
+        self.notices.lock().unwrap().push(Notice::Kept);
     }
 }
 
