@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::io;
+use std::fmt::Display;
+use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -20,6 +21,7 @@ type Start = Box<dyn Fn() -> Command + Send>;
 struct Shared {
     queue: Mutex<Queue>,
     queued: Condvar,
+    err: Mutex<Box<dyn Write + Send>>,
 }
 
 #[derive(Default)]
@@ -32,6 +34,11 @@ struct Queue {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn log(&self, message: impl Display) {
+        let mut err = self.err.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = log::write(&mut *err, message);
     }
 
     /// The next event, or `None` once the daemon's side is gone.
@@ -51,9 +58,17 @@ impl Shared {
 
 impl OverlayProcess {
     pub(crate) fn start(command: impl Fn() -> Command + Send + 'static) -> Self {
+        Self::logging_to(command, Box::new(io::stderr()))
+    }
+
+    fn logging_to(
+        command: impl Fn() -> Command + Send + 'static,
+        err: Box<dyn Write + Send>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
             queued: Condvar::new(),
+            err: Mutex::new(err),
         });
         let mut feeder = Feeder {
             shared: Arc::clone(&shared),
@@ -137,7 +152,7 @@ impl Feeder {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                log::eprint(format_args!(
+                self.shared.log(format_args!(
                     "cannot start the overlay {}: {error}; the next dictation tries again, and a \
                      binary replaced or removed since the daemon started needs a restart of the daemon",
                     command.get_program().display()
@@ -169,7 +184,7 @@ impl Feeder {
         let child = queue.child.take();
         drop(queue);
         let status = child.map(end);
-        log::eprint(format_args!(
+        self.shared.log(format_args!(
             "the overlay is gone ({}): {error}; it shows nothing until the next dictation starts it again",
             status.unwrap_or_else(|| "not started".to_owned())
         ));
@@ -200,8 +215,10 @@ fn end(mut child: Child) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{self, Write};
     use std::path::Path;
     use std::process::Command;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -272,12 +289,54 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    impl Write for Log {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn an_overlay_that_cannot_start_takes_the_events_without_a_complaint() {
-        let overlay = OverlayProcess::start(|| Command::new("/nonexistent/copper-dictate-overlay"));
+    fn an_overlay_that_cannot_start_logs_each_try_and_never_blocks_a_dictation() {
+        let log = Log::default();
+        let overlay = OverlayProcess::logging_to(
+            || Command::new("/nonexistent/copper-dictate-overlay"),
+            Box::new(log.clone()),
+        );
+        let started = Instant::now();
 
         for event in every_overlay_event() {
             overlay.show(event);
+        }
+        overlay.show(OverlayEvent::Recording);
+
+        let shown = started.elapsed();
+        assert!(shown < Duration::from_secs(1), "{shown:?}");
+        wait_until(|| log.lines().len() == 3);
+        for line in log.lines() {
+            assert!(
+                line.starts_with(
+                    "copper-dictate: cannot start the overlay /nonexistent/copper-dictate-overlay: "
+                ),
+                "{line}"
+            );
         }
     }
 
