@@ -10,6 +10,7 @@ use ureq::http::Uri;
 use zbus::wire::Variant;
 use zbus::{Connection, Proxy};
 
+use super::shortcuts::DESKTOP_ENTRY_NAME;
 use crate::config::NotificationConfig;
 use crate::log;
 use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
@@ -37,12 +38,13 @@ impl Message {
         if self.retry { 0 } else { -1 }
     }
 
+    /// KDE Plasma keeps notifications of no installed desktop entry out of its history.
     fn hints(&self) -> HashMap<&'static str, Variant<'static>> {
+        let mut hints = HashMap::from([("desktop-entry", Variant::from(DESKTOP_ENTRY_NAME))]);
         if self.retry {
-            HashMap::from([("resident", Variant::from(true))])
-        } else {
-            HashMap::new()
+            hints.insert("resident", Variant::from(true));
         }
+        hints
     }
 }
 
@@ -405,6 +407,8 @@ fn listen(connection: &Connection, shown: &Shown, retries: &Sender<()>) {
 mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::path::Path;
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -416,6 +420,7 @@ mod tests {
         Desktop, Message, Notifications, RETRY, Shown, on_action, run, server_name, start_with,
     };
     use crate::config::NotificationConfig;
+    use crate::platform::shortcuts::desktop_entry_path;
     use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
     use crate::test_support::wait_until;
 
@@ -770,6 +775,30 @@ mod tests {
     }
 
     #[test]
+    fn every_notification_names_the_desktop_entry_install_desktop_writes() {
+        let shows = Shows::new();
+        shows.server_failed();
+        shows.notifications.failed(&Failure::NoAudio);
+        shows.notifications.refused(&Refusal::Busy(Busy::Recording));
+        shows.notifications.kept();
+
+        let messages = shows.messages(4);
+
+        let written = desktop_entry_path(Path::new("/data"));
+        assert_eq!(
+            written.file_name(),
+            Some(OsStr::new("copper-dictate.desktop"))
+        );
+        for message in &messages {
+            assert_eq!(
+                message.hints().get("desktop-entry"),
+                Some(&Variant::from("copper-dictate")),
+                "{message:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_notification_that_offers_the_retry_does_not_expire_and_is_resident() {
         let shows = Shows::new();
         shows.server_failed();
@@ -783,7 +812,10 @@ mod tests {
             assert_eq!(message.expire_timeout(), 0, "{message:?}");
             assert_eq!(
                 message.hints(),
-                HashMap::from([("resident", Variant::from(true))]),
+                HashMap::from([
+                    ("desktop-entry", Variant::from("copper-dictate")),
+                    ("resident", Variant::from(true)),
+                ]),
                 "{message:?}"
             );
         }
@@ -805,7 +837,11 @@ mod tests {
         for message in &messages {
             assert!(!message.retry, "{message:?}");
             assert_eq!(message.expire_timeout(), -1, "{message:?}");
-            assert_eq!(message.hints(), HashMap::new(), "{message:?}");
+            assert_eq!(
+                message.hints(),
+                HashMap::from([("desktop-entry", Variant::from("copper-dictate"))]),
+                "{message:?}"
+            );
         }
     }
 
