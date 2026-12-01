@@ -250,9 +250,10 @@ overlay.
 
 The overlay is a process of its own, `copper-dictate overlay`, that the daemon starts with itself and feeds the events
 [docs/overlay-protocol.md](docs/overlay-protocol.md) describes on its standard input; it ends with the daemon. When it
-cannot start, ends, or takes no event for two seconds (then the daemon ends it), the daemon says so on stderr, the
-dictation goes on without it, and the next dictation starts it again. Its text is in Plasma's UI font, which it finds
-with `fc-match` (fontconfig); without a font it shows the wave alone. Without a Wayland session there is no overlay.
+cannot start, ends, or leaves its full input unread for two seconds (then the daemon ends it), the daemon says so on
+stderr, the dictation goes on without it, and the next dictation starts it again. Its text is in Plasma's UI font, which
+it finds with `fc-match` (fontconfig); without a font it shows the wave alone. Without a Wayland session there is no
+overlay.
 
 ## Development
 
