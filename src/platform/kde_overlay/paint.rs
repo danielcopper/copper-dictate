@@ -1,5 +1,6 @@
+use super::motion::Blend;
 use super::scene::{
-    BAR_PITCH, BAR_WIDTH, GAP, HEIGHT, HINT, LabelLook, Look, PADDING, Rgb, WAVE_WIDTH,
+    BAR_PITCH, BAR_WIDTH, GAP, HEIGHT, HINT, LOWEST_BAR, LabelLook, Look, PADDING, Rgb, WAVE_WIDTH,
 };
 use super::{count, whole};
 
@@ -305,11 +306,27 @@ fn content_at(
         if covered > 0.0 {
             painted = painted.under(Premultiplied::of(look.bars[at].colour, covered));
         }
+        if let Some(next) = look.bars.get(at + 1) {
+            let joined = covered_join(look.bars[at].joined, x - centre.0, y, pixel);
+            if joined > 0.0 {
+                let colour = look.bars[at].colour.blend(next.colour, 0.5);
+                painted = painted.under(Premultiplied::of(colour, joined));
+            }
+        }
     }
     if let (Some(label), Some(mask)) = (&look.label, mask) {
         painted = painted.under(label_at(label, mask, placement, x, y));
     }
     painted
+}
+
+/// How much of a pixel the line between a bar and the next covers, from the bar's centre on.
+fn covered_join(joined: f64, x: f64, y: f64, pixel: f64) -> f64 {
+    if joined <= 0.0 {
+        return 0.0;
+    }
+    let half = (BAR_PITCH / 2.0, LOWEST_BAR / 2.0);
+    joined * coverage(rounded_box((x - half.0, y - RADIUS), half, 0.0), pixel)
 }
 
 fn label_at(
@@ -373,7 +390,8 @@ mod tests {
         erfc, whole,
     };
     use crate::platform::kde_overlay::scene::{
-        BARS, BLUE, Bar, HINT, LOWEST_BAR, LabelLook, Look, ORANGE, Rgb, Span, TALLEST_BAR, WHITE,
+        BARS, BLUE, Bar, HINT, LOWEST_BAR, LabelLook, Look, ORANGE, RED, Rgb, Span, TALLEST_BAR,
+        WHITE,
     };
 
     const WIDTH: u32 = 400;
@@ -386,6 +404,7 @@ mod tests {
             bars: heights.map(|height| Bar {
                 height,
                 colour: WHITE,
+                joined: 0.0,
             }),
             label: None,
         }
@@ -461,6 +480,7 @@ mod tests {
         assert_eq!(bgra(WHITE, 1.0), [0xfc, 0xfc, 0xfc, 0xff]);
         assert_eq!(bgra(ORANGE, 1.0), [0x00, 0x74, 0xf6, 0xff]);
         assert_eq!(bgra(BLUE, 1.0), [0xe9, 0xae, 0x3d, 0xff]);
+        assert_eq!(bgra(RED, 1.0), [0x53, 0x44, 0xda, 0xff]);
         assert_eq!(bgra(HINT, 1.0), [0xa8, 0xa4, 0xa0, 0xff]);
     }
 
@@ -530,6 +550,29 @@ mod tests {
         let pixels = paint(&look, None, 1);
 
         assert_eq!(pixel(&pixels, &look, 1, 16.5, 22.5), bgra(ORANGE, 1.0));
+    }
+
+    #[test]
+    fn joined_bars_paint_one_solid_line_as_wide_as_the_wave() {
+        let mut look = look([LOWEST_BAR; BARS]);
+        for bar in &mut look.bars {
+            bar.colour = RED;
+            bar.joined = 1.0;
+        }
+
+        let pixels = paint(&look, None, 1);
+
+        for x in (17..109).map(|x| f64::from(x) + 0.5) {
+            assert_eq!(pixel(&pixels, &look, 1, x, 21.5), bgra(RED, 1.0), "{x}");
+            assert_eq!(pixel(&pixels, &look, 1, x, 22.5), bgra(RED, 1.0), "{x}");
+            assert_eq!(pixel(&pixels, &look, 1, x, 20.5), bgra(FILL, FILL_ALPHA));
+            assert_eq!(pixel(&pixels, &look, 1, x, 23.5), bgra(FILL, FILL_ALPHA));
+        }
+        assert_eq!(pixel(&pixels, &look, 1, 15.5, 22.5), bgra(FILL, FILL_ALPHA));
+        assert_eq!(
+            pixel(&pixels, &look, 1, 110.5, 22.5),
+            bgra(FILL, FILL_ALPHA)
+        );
     }
 
     #[test]

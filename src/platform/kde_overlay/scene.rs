@@ -28,6 +28,7 @@ const PULSE_FLOOR: f64 = 0.04;
 pub(super) const WHITE: Rgb = Rgb::new(252.0, 252.0, 252.0);
 pub(super) const ORANGE: Rgb = Rgb::new(246.0, 116.0, 0.0);
 pub(super) const BLUE: Rgb = Rgb::new(61.0, 174.0, 233.0);
+pub(super) const RED: Rgb = Rgb::new(218.0, 68.0, 83.0);
 pub(super) const HINT: Rgb = Rgb::new(160.0, 164.0, 168.0);
 
 const HEIGHT_MOTION: Timing = Timing::new(120, EASE_OUT);
@@ -98,6 +99,8 @@ pub(super) struct Look {
 pub(super) struct Bar {
     pub(super) height: f64,
     pub(super) colour: Rgb,
+    /// How far the line fills the gap to the next bar, from 0, open, to 1, closed.
+    pub(super) joined: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,7 +170,7 @@ fn time_left(until: Instant, now: Instant) -> String {
 enum Mode {
     /// The bars follow the microphone's loudness.
     Voice,
-    /// The bars flatten: the microphone is off.
+    /// The bars flatten and join into a line: the microphone is off.
     Flat,
     /// The bars swell from the middle outward.
     Pulse { since: Instant },
@@ -273,6 +276,7 @@ pub(super) struct Scene {
     shares: [f64; BARS],
     heights: [Tween<f64>; BARS],
     colours: [Tween<Rgb>; BARS],
+    joins: [Tween<f64>; BARS],
     label: Label,
 }
 
@@ -288,6 +292,9 @@ impl Scene {
             heights: [Tween::still(LOWEST_BAR, HEIGHT_MOTION, now); BARS],
             colours: std::array::from_fn(|bar| {
                 Tween::still(WHITE, COLOUR_MOTION.delayed(sweep_delay(bar)), now)
+            }),
+            joins: std::array::from_fn(|bar| {
+                Tween::still(0.0, COLOUR_MOTION.delayed(sweep_delay(bar)), now)
             }),
             label: Label::new(now),
         }
@@ -321,7 +328,7 @@ impl Scene {
                     until: now + Duration::from_secs(seconds),
                 },
             ),
-            OverlayEvent::AtLimit => (Mode::Flat, ORANGE, Content::LimitReached),
+            OverlayEvent::AtLimit => (Mode::Flat, RED, Content::LimitReached),
             OverlayEvent::Transcribing => {
                 (Mode::Pulse { since: now }, BLUE, Content::FinalTextFollows)
             }
@@ -333,6 +340,10 @@ impl Scene {
         }
         for tween in &mut self.colours {
             tween.to(colour, now);
+        }
+        let joined = if mode == Mode::Flat { 1.0 } else { 0.0 };
+        for tween in &mut self.joins {
+            tween.to(joined, now);
         }
         self.label.set(content, now, measure);
     }
@@ -348,6 +359,7 @@ impl Scene {
             bars: std::array::from_fn(|bar| Bar {
                 height: self.heights[bar].value(now),
                 colour: self.colours[bar].value(now),
+                joined: self.joins[bar].value(now),
             }),
             label,
         }
@@ -367,6 +379,7 @@ impl Scene {
             || !self.lift.settled(now)
             || self.heights.iter().any(|height| !height.settled(now))
             || self.colours.iter().any(|colour| !colour.settled(now))
+            || self.joins.iter().any(|join| !join.settled(now))
             || self.ticks();
         if moving {
             return Some(now);
@@ -390,6 +403,9 @@ impl Scene {
             }
             for colour in &mut self.colours {
                 colour.jump(WHITE, now);
+            }
+            for join in &mut self.joins {
+                join.jump(0.0, now);
             }
             self.label = Label::new(now);
             self.mode = Mode::Voice;
@@ -478,7 +494,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        BARS, BLUE, LOWEST_BAR, Look, ORANGE, Rgb, Scene, Span, TALLEST_BAR, WHITE, share_of,
+        BARS, BLUE, LOWEST_BAR, Look, ORANGE, RED, Rgb, Scene, Span, TALLEST_BAR, WHITE, share_of,
         time_left,
     };
     use crate::session::OverlayEvent;
@@ -654,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn at_the_limit_the_wave_flattens_and_the_label_says_so_with_the_hint() {
+    fn at_the_limit_a_solid_red_line_replaces_the_wave_and_the_label_says_so_with_the_hint() {
         let mut watched = Watched::new();
         watched.at(0, OverlayEvent::Recording);
         for step in 1..=30 {
@@ -676,7 +692,8 @@ mod tests {
                 .iter()
                 .all(|bar| (bar.height - LOWEST_BAR).abs() < 1e-9)
         );
-        assert!(look.bars.iter().all(|bar| close(bar.colour, ORANGE)));
+        assert!(look.bars.iter().all(|bar| close(bar.colour, RED)));
+        assert!(look.bars.iter().all(|bar| (bar.joined - 1.0).abs() < 1e-9));
         assert_eq!(
             texts(&look),
             [
@@ -684,6 +701,47 @@ mod tests {
                 ("toggle to insert, cancel to discard".to_owned(), true)
             ]
         );
+    }
+
+    #[test]
+    fn the_line_closes_from_the_middle_outward() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(1000, OverlayEvent::AtLimit);
+
+        let bars = watched.look(1200).bars;
+
+        let middle = bars[BARS / 2].joined;
+        let edge = bars[0].joined;
+        assert!(middle > edge && middle < 1.0, "{middle} {edge}");
+        assert!((watched.look(1700).bars[0].joined - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_line_opens_into_bars_again_when_the_final_text_follows() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(10, OverlayEvent::AtLimit);
+        watched.at(1000, OverlayEvent::Transcribing);
+
+        let look = watched.look(2000);
+
+        assert!(look.bars.iter().all(|bar| bar.joined == 0.0));
+        assert!(look.bars.iter().all(|bar| close(bar.colour, BLUE)));
+    }
+
+    #[test]
+    fn the_next_dictation_starts_without_the_line() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(10, OverlayEvent::AtLimit);
+        watched.at(1000, OverlayEvent::Cancelled);
+
+        watched.at(3000, OverlayEvent::Recording);
+        let look = watched.look(3000);
+
+        assert!(look.bars.iter().all(|bar| bar.joined == 0.0));
+        assert!(look.bars.iter().all(|bar| close(bar.colour, WHITE)));
     }
 
     #[test]
@@ -825,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn at_the_limit_the_overlay_stands_still_once_the_wave_is_flat() {
+    fn at_the_limit_the_overlay_stands_still_once_the_line_is_solid() {
         let mut watched = Watched::new();
         watched.at(0, OverlayEvent::Recording);
         watched.at(10, OverlayEvent::Level { dbfs: -10.0 });
