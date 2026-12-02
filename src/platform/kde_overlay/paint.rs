@@ -587,8 +587,7 @@ mod tests {
         let half_closed = gap(&look);
 
         assert_eq!(closed, [0xa8, 0xa0, 0xeb, 0xff]);
-        assert_ne!(half_closed, bgra(FILL, FILL_ALPHA));
-        assert_ne!(half_closed, closed);
+        assert_eq!(half_closed, [0x64, 0x5f, 0x84, 0xed]);
     }
 
     #[test]
