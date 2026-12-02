@@ -576,6 +576,22 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_gap_paints_the_blend_of_its_bars_at_how_far_it_has_closed() {
+        let mut look = look([LOWEST_BAR; BARS]);
+        look.bars[0].colour = RED;
+        let gap = |look: &Look| pixel(&paint(look, None, 1), look, 1, 19.5, 22.5);
+
+        look.bars[0].joined = 1.0;
+        let closed = gap(&look);
+        look.bars[0].joined = 0.5;
+        let half_closed = gap(&look);
+
+        assert_eq!(closed, [0xa8, 0xa0, 0xeb, 0xff]);
+        assert_ne!(half_closed, bgra(FILL, FILL_ALPHA));
+        assert_ne!(half_closed, closed);
+    }
+
+    #[test]
     fn at_twice_the_scale_the_pill_takes_twice_the_pixels() {
         let mut heights = [LOWEST_BAR; BARS];
         heights[0] = TALLEST_BAR;
