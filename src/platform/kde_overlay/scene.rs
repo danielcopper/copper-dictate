@@ -33,7 +33,7 @@ pub(super) const HINT: Rgb = Rgb::new(160.0, 164.0, 168.0);
 
 const HEIGHT_MOTION: Timing = Timing::new(120, EASE_OUT);
 const COLOUR_MOTION: Timing = Timing::new(450, EASE);
-/// When the outermost bars' colour starts to change after the middle ones'.
+/// When the outermost bars' colour and line start to change after the middle ones'.
 const COLOUR_SWEEP: Duration = Duration::from_millis(220);
 const FADE: Timing = Timing::new(180, EASE);
 const WIDTH_MOTION: Timing = Timing::new(400, OVERSHOOT);
@@ -99,8 +99,30 @@ pub(super) struct Look {
 pub(super) struct Bar {
     pub(super) height: f64,
     pub(super) colour: Rgb,
-    /// How far the line fills the gap to the next bar, from 0, open, to 1, closed.
+    /// How opaque the line across the gap to the next bar is, from 0, open, to 1, closed.
     pub(super) joined: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stroke {
+    colour: Rgb,
+    joined: f64,
+}
+
+impl Blend for Stroke {
+    fn blend(self, other: Self, share: f64) -> Self {
+        Self {
+            colour: self.colour.blend(other.colour, share),
+            joined: self.joined.blend(other.joined, share),
+        }
+    }
+}
+
+impl Stroke {
+    const OPEN_WHITE: Self = Self {
+        colour: WHITE,
+        joined: 0.0,
+    };
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +196,15 @@ enum Mode {
     Flat,
     /// The bars swell from the middle outward.
     Pulse { since: Instant },
+}
+
+impl Mode {
+    fn joined(self) -> f64 {
+        match self {
+            Self::Flat => 1.0,
+            Self::Voice | Self::Pulse { .. } => 0.0,
+        }
+    }
 }
 
 struct Label {
@@ -275,8 +306,7 @@ pub(super) struct Scene {
     /// The wave's heights as shares of the tallest bar, the newest on the right.
     shares: [f64; BARS],
     heights: [Tween<f64>; BARS],
-    colours: [Tween<Rgb>; BARS],
-    joins: [Tween<f64>; BARS],
+    strokes: [Tween<Stroke>; BARS],
     label: Label,
 }
 
@@ -290,11 +320,12 @@ impl Scene {
             ticked: now,
             shares: [0.0; BARS],
             heights: [Tween::still(LOWEST_BAR, HEIGHT_MOTION, now); BARS],
-            colours: std::array::from_fn(|bar| {
-                Tween::still(WHITE, COLOUR_MOTION.delayed(sweep_delay(bar)), now)
-            }),
-            joins: std::array::from_fn(|bar| {
-                Tween::still(0.0, COLOUR_MOTION.delayed(sweep_delay(bar)), now)
+            strokes: std::array::from_fn(|bar| {
+                Tween::still(
+                    Stroke::OPEN_WHITE,
+                    COLOUR_MOTION.delayed(sweep_delay(bar)),
+                    now,
+                )
             }),
             label: Label::new(now),
         }
@@ -338,12 +369,12 @@ impl Scene {
             self.mode = mode;
             self.ticked = now;
         }
-        for tween in &mut self.colours {
-            tween.to(colour, now);
-        }
-        let joined = if mode == Mode::Flat { 1.0 } else { 0.0 };
-        for tween in &mut self.joins {
-            tween.to(joined, now);
+        let stroke = Stroke {
+            colour,
+            joined: mode.joined(),
+        };
+        for tween in &mut self.strokes {
+            tween.to(stroke, now);
         }
         self.label.set(content, now, measure);
     }
@@ -356,10 +387,13 @@ impl Scene {
             opacity: self.opacity.value(now),
             lift: self.lift.value(now),
             width: PADDING + WAVE_WIDTH + room + self.label.padding.value(now),
-            bars: std::array::from_fn(|bar| Bar {
-                height: self.heights[bar].value(now),
-                colour: self.colours[bar].value(now),
-                joined: self.joins[bar].value(now),
+            bars: std::array::from_fn(|bar| {
+                let stroke = self.strokes[bar].value(now);
+                Bar {
+                    height: self.heights[bar].value(now),
+                    colour: stroke.colour,
+                    joined: stroke.joined,
+                }
             }),
             label,
         }
@@ -378,8 +412,7 @@ impl Scene {
         let moving = !self.opacity.settled(now)
             || !self.lift.settled(now)
             || self.heights.iter().any(|height| !height.settled(now))
-            || self.colours.iter().any(|colour| !colour.settled(now))
-            || self.joins.iter().any(|join| !join.settled(now))
+            || self.strokes.iter().any(|stroke| !stroke.settled(now))
             || self.ticks();
         if moving {
             return Some(now);
@@ -401,11 +434,8 @@ impl Scene {
             for height in &mut self.heights {
                 height.jump(LOWEST_BAR, now);
             }
-            for colour in &mut self.colours {
-                colour.jump(WHITE, now);
-            }
-            for join in &mut self.joins {
-                join.jump(0.0, now);
+            for stroke in &mut self.strokes {
+                stroke.jump(Stroke::OPEN_WHITE, now);
             }
             self.label = Label::new(now);
             self.mode = Mode::Voice;
