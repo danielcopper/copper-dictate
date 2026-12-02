@@ -14,14 +14,19 @@ the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `cop
 failed dictation and refused `toggle` shows a desktop notification (`org.freedesktop.Notifications`), the one of a
 failed final server with a Retry action when its recording is kept; the Retry action puts the final text on the
 clipboard instead of pasting it, as the click takes the focus, and says so, or offers the Retry action again when it
-cannot; a daemon that starts with a kept recording shows one with the Retry action for it.
-`copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon
-with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket
-in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API
-key comes from `api_key_file` or `COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in
-`src/session.rs` is platform-independent, with the audio source, the speech detection, the final server, the insertion,
-the copy to the clipboard, the kept recording and the notifications behind traits. Planned: the live text from a
-realtime WebSocket server, and the overlay as a platform part behind an interface, KDE first.
+cannot; a daemon that starts with a kept recording shows one with the Retry action for it. While a dictation runs, the
+overlay shows it: the daemon starts `copper-dictate overlay` as its child with itself and writes it the events of
+`docs/overlay-protocol.md` (recording, the microphone's loudness, the time left near the limit, at the limit, the final
+text on the way, and the dictation's end) as JSON lines on its standard input, and the overlay draws them on KDE Plasma
+on a layer-shell surface that takes neither focus nor clicks, in Rust (`docs/adr/0002-draw-the-overlay-in-rust.md`); a
+missing overlay costs a log line and the next dictation starts it again. `copper-dictate install-desktop` binds `toggle`
+and `cancel` to global shortcuts on KDE Plasma and starts the daemon with the desktop session through a systemd user
+unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the
+configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API key comes from `api_key_file` or
+`COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in `src/session.rs` is platform-independent,
+with the audio source, the speech detection, the final server, the insertion, the copy to the clipboard, the kept
+recording, the notifications and the overlay behind traits. Planned: the live text from a realtime WebSocket server,
+shown in the overlay.
 
 ## Where decisions live
 
@@ -43,20 +48,23 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
 
 - **Setup** `mise run setup` (the toolchain from `rust-toolchain.toml`, the cargo tools and deno from `mise.toml`, and
   `core.hooksPath .githooks`; building also needs the ALSA development files and pkg-config: `libasound2-dev` and
-  `pkg-config` on Debian and Ubuntu) · **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the
-  binary's tests in `tests/`, the audio the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as
-  errors) · **Coverage** `mise run coverage` → `lcov.info`.
+  `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font, which README.md's Development names) ·
+  **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests in `tests/`, the audio
+  the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage**
+  `mise run coverage` → `lcov.info`.
 - **Layout** by role, in one binary crate: `src/session.rs` is the core; `src/audio/` the audio source, the speech
   detection and the kept recording of a failed dictation; `src/servers/` the server clients (today the final server's;
   the live server's comes here too); `src/daemon.rs` the daemon, with `daemon/protocol.rs` (the socket path and the
-  one-JSON-message-per-line framing, for every client of the socket) and `daemon/client.rs` (the client of `toggle`,
-  `cancel` and `retry`); `config.rs`, `xdg.rs` and `log.rs` (every log line, which adds the `copper-dictate:` prefix) at
-  the top; `src/platform/` the platform parts (today the insertion on KDE Plasma, which `platform/kde.rs` puts together
-  from `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in
-  `notifications.rs`; and the setup of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together from
-  the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module is
-  the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or
-  a test under `tests/` needs the modules.
+  one-JSON-message-per-line framing, for the socket and the overlay's standard input), `daemon/client.rs` (the client of
+  `toggle`, `cancel` and `retry`) and `daemon/overlay.rs` (the overlay process the daemon starts and feeds);
+  `config.rs`, `xdg.rs` and `log.rs` (every log line, which adds the `copper-dictate:` prefix) at the top;
+  `src/platform/` the platform parts (today the insertion on KDE Plasma, which `platform/kde.rs` puts together from
+  `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in
+  `notifications.rs`; the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts together from `lines.rs`,
+  `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on
+  KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in `shortcuts.rs` and the
+  autostart's unit in `autostart.rs`). A directory's module is the file beside it (`audio.rs` next to `audio/`), never a
+  `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules.
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or

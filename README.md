@@ -18,9 +18,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 > **Pre-1.0 (v0.x).** Only the final text works yet: a daemon records from the default microphone when you press Meta+H
 > (or run `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the
-> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. When the transcription server fails, a desktop
-> notification says why and the recording is kept for a retry. The live preview and the overlay are planned, not
-> features.
+> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. Meanwhile an overlay at the bottom of the screen
+> shows that the microphone records, the time left near the recording limit and that the final text follows. When the
+> transcription server fails, a desktop notification says why and the recording is kept for a retry. The live preview is
+> planned, not a feature.
 
 ---
 
@@ -44,6 +45,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   nothing is inserted, a desktop notification names the server and the reason, and the recording is kept until
   `copper-dictate retry` or the notification's Retry action sends it again (the Retry action puts the text on the
   clipboard, since clicking it takes the focus); other failures notify too
+- **An overlay on KDE Plasma (Wayland)** — while you dictate, a small pill at the bottom of the screen shows a sound
+  wave of your voice, counts down the last minute before the recording limit, says when the limit stopped the microphone
+  and when the final text is on the way; it takes neither focus nor clicks, and a missing overlay never stops a
+  dictation
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -52,8 +57,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 ## Planned
 
-- **Live preview** — the text appears while you speak, from a self-hosted realtime WebSocket server
-- **An overlay** — KDE Plasma first, behind an interface
+- **Live preview** — the text appears in the overlay while you speak, from a self-hosted realtime WebSocket server
+- **Overlays for other desktops** — behind the same protocol as the KDE Plasma one
 
 ## Usage
 
@@ -233,10 +238,28 @@ ends when the daemon stops. After the portal ended the session itself (when it r
 denied, also at the daemon's start, the daemon deletes the token, so the next dictation shows the dialog again, after a
 restart of the daemon as well.
 
+### Overlay
+
+While a dictation runs on KDE Plasma (Wayland), a small pill shows at the bottom centre of the active screen, 24 px
+above the panel. White bars follow the microphone's loudness; one minute before `max_seconds` (halfway for a limit under
+two minutes) they turn orange and the time left counts down beside them; at the limit a solid red line in place of the
+bars and "Limit reached" say that the microphone stopped; blue bars that swell from the middle say that the final text
+follows. The pill sinks out once the dictation ends: its text is on the way to the cursor, it held no speech, it is
+cancelled or it fails. It takes neither the keyboard focus nor a click, so typing and clicks reach the window beneath. A
+retry shows no overlay.
+
+The overlay is a process of its own, `copper-dictate overlay`, that the daemon starts with itself and feeds the events
+[docs/overlay-protocol.md](docs/overlay-protocol.md) describes on its standard input; it ends with the daemon. When it
+cannot start, ends, or leaves its full input unread for two seconds (then the daemon ends it), the daemon says so on
+stderr, the dictation goes on without it, and the next dictation starts it again. Its text is in Plasma's UI font, which
+it finds with `fc-match` (fontconfig); without a font it shows the wave alone. Without a Wayland session there is no
+overlay.
+
 ## Development
 
 The toolchain comes from [mise](https://mise.jdx.dev/): `rust-toolchain.toml` pins Rust, `mise.toml` the cargo tools and
-deno. Building also needs the ALSA development files and `pkg-config` (Debian and Ubuntu: `libasound2-dev pkg-config`).
+deno. Building also needs the ALSA development files and `pkg-config` (Debian and Ubuntu: `libasound2-dev pkg-config`),
+and the tests fontconfig and a font (`fontconfig fonts-dejavu-core`).
 
 ```sh
 mise run setup   # install the toolchain, the cargo tools and deno, enable the repository's git hooks
@@ -249,11 +272,13 @@ detection that finds where to cut the silence, the WAV encoding and the file tha
 final server failed, `src/servers/` the clients of the servers (today the final server's), `src/platform/` the platform
 parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal and its
 emulated keyboard, and which clipboard contents are kept and when they come back; the desktop notifications of failures
-and their Retry action; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry
-and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with
-`toggle`, `cancel` and `retry` in `src/daemon/protocol.rs` and the client of those three commands in
-`src/daemon/client.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit
-at the top.
+and their Retry action; the overlay on KDE Plasma: the layer-shell surface it draws on, the reading of the daemon's
+events, the scene and its motion, and the painting of the pill and its text; and the setup `install-desktop` runs on KDE
+Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit), and `src/daemon.rs` the
+daemon, with the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing of the overlay's
+standard input, in `src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the
+overlay process it starts and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories
+(`xdg.rs`) and the log lines (`log.rs`) sit at the top.
 
 ## License
 

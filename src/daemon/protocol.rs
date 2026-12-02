@@ -51,6 +51,20 @@ pub(crate) enum Reply {
     },
 }
 
+/// What the daemon writes the overlay on its standard input.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(crate) enum OverlayMessage {
+    Recording,
+    Level { dbfs: f64 },
+    LimitNear { seconds: u64 },
+    AtLimit,
+    Transcribing,
+    Done,
+    Cancelled,
+    Failed,
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum ReadError {
     #[error(transparent)]
@@ -154,25 +168,23 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn no_other_module_names_the_socket() {
-        let naming: Vec<String> = production_code()
+    fn other_modules_naming(name: &str) -> Vec<(String, String)> {
+        production_code()
             .into_iter()
-            .filter(|(name, code)| name != "daemon/protocol.rs" && code.contains(SOCKET_FILE))
-            .map(|(name, _)| name)
-            .collect();
+            .filter(|(module, code)| module != "daemon/protocol.rs" && code.contains(name))
+            .collect()
+    }
 
-        assert!(naming.is_empty(), "{naming:?}");
+    fn modules_naming(name: &str) -> Vec<(String, String)> {
+        let naming = other_modules_naming(name);
+        assert!(!naming.is_empty(), "no module names {name}");
+        naming
     }
 
     fn socket_clients() -> Vec<(String, String)> {
-        let clients: Vec<(String, String)> = production_code()
+        let clients: Vec<(String, String)> = modules_naming("daemon::protocol")
             .into_iter()
-            .filter(|(name, code)| {
-                name != "daemon/protocol.rs"
-                    && code.contains("UnixStream")
-                    && code.contains("daemon::protocol")
-            })
+            .filter(|(_, code)| code.contains("UnixStream"))
             .collect();
         assert!(
             !clients.is_empty(),
@@ -181,11 +193,22 @@ mod tests {
         clients
     }
 
+    fn calls(code: &str, function: &str) -> bool {
+        code.contains(&format!("{function}(")) || code.contains(&format!("{function}::<"))
+    }
+
+    #[test]
+    fn no_other_module_names_the_socket() {
+        let naming: Vec<String> = other_modules_naming(SOCKET_FILE)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+
+        assert!(naming.is_empty(), "{naming:?}");
+    }
+
     #[test]
     fn every_socket_client_calls_read_message_and_write_message() {
-        let calls = |code: &str, function: &str| {
-            code.contains(&format!("{function}(")) || code.contains(&format!("{function}::<"))
-        };
         let missing: Vec<(String, &str)> = socket_clients()
             .into_iter()
             .flat_map(|(name, code)| {
@@ -200,7 +223,18 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_clients_make_none_of_the_framing_calls() {
+    fn both_ends_of_the_overlay_call_read_message_or_write_message() {
+        let missing: Vec<String> = modules_naming("OverlayMessage")
+            .into_iter()
+            .filter(|(_, code)| !calls(code, "read_message") && !calls(code, "write_message"))
+            .map(|(name, _)| name)
+            .collect();
+
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn the_socket_clients_and_the_overlay_make_none_of_the_framing_calls() {
         let framing = [
             "read_line",
             "read_until",
@@ -208,8 +242,8 @@ mod tests {
             "serde_json::to_",
             "serde_json::from_",
         ];
-        let clients = socket_clients();
-        let framing_elsewhere: Vec<(&str, &str)> = clients
+        let speakers = modules_naming("daemon::protocol");
+        let framing_elsewhere: Vec<(&str, &str)> = speakers
             .iter()
             .flat_map(|(name, code)| {
                 framing

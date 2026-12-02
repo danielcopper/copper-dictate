@@ -65,6 +65,11 @@ copper-dictate runs as a daemon under your user and records from the default mic
   the paste key. Those previous contents (the types and the limit [the README](README.md#insertion-at-the-cursor) names)
   stay in the daemon's memory, offered again, until another application sets that selection; contents marked for
   password managers are neither kept nor offered again.
+- **Overlay** (KDE Plasma on Wayland): the daemon runs `copper-dictate overlay` as its child and writes to its standard
+  input, a pipe only the two share, which step a dictation is at and, about 30 times a second while the microphone
+  records, its loudness; no audio and no dictated text. The overlay shows them on a surface of the compositor's overlay
+  layer that takes no keyboard focus and no clicks. To draw its text it reads the font family from Plasma's `kdeglobals`
+  and runs `fc-match` to find the font file.
 - **Retry from a notification**: since the click takes the focus, the notification's Retry action does not paste. It
   sets the final text, without its control characters, as the clipboard alone and leaves it there: the daemon keeps it
   in memory and any application on the desktop can read it until another application sets the clipboard. It carries no

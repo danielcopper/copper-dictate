@@ -64,6 +64,10 @@ jobs:
 
       - *alsa
 
+      # The label's test shapes text in the font fontconfig picks, as the overlay does.
+      - name: Install fontconfig and a font
+        run: sudo apt-get install --yes --no-install-recommends fontconfig fonts-dejavu-core
+
       - &mise
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
