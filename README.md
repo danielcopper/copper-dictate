@@ -290,11 +290,20 @@ names the group `render`. The endpoint for the client is `http://<host>:8080/v1/
 `parakeet-tdt-0.6b-v3.oss-align.q8_0`, the id `/v1/models` lists; the server refuses any other `model`, and a request
 without one gets this one.
 
-The port is published on `127.0.0.1` only, so only this machine reaches it. `LIVE_SERVER_PORT` in `.env` changes the
-port, and `LIVE_SERVER_ADDRESS=0.0.0.0` publishes it on every network interface, for a client on another machine: the
-server then answers anyone who reaches that port, without a key and over plain HTTP. `docker compose up -d --build`
-rebuilds the image after the repository's pins changed, and `docker compose down --volumes` removes the container and
-the downloaded model. NeMo-Speech.cpp's licence and notices are in the image under `/opt/nemo-speech/share/licenses/`.
+The port is published on `127.0.0.1` only, so only this machine reaches it, and `LIVE_SERVER_PORT` in `.env` changes it.
+For a client on another machine, publish it on every network interface and give the server a key, which it then asks of
+every request to its API as `Authorization: Bearer <key>` (`/ready` needs none); the client's live preview will send it.
+The server still speaks plain HTTP, so the key and the audio cross the network unencrypted:
+
+```sh
+echo "LIVE_SERVER_ADDRESS=0.0.0.0" >> .env
+echo "NEMO_SPEECH_HTTP_API_KEY=$(openssl rand -hex 32)" >> .env
+docker compose up -d
+```
+
+`docker compose up -d --build` rebuilds the image after the repository's pins changed, and
+`docker compose down --volumes` removes the container and the downloaded model. NeMo-Speech.cpp's licence and notices
+are in the image under `/opt/nemo-speech/share/licenses/`.
 
 ## Development
 

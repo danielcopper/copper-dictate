@@ -355,3 +355,13 @@ fn the_vulkan_service_joins_the_render_group_whose_id_the_environment_gives() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn each_live_server_service_takes_its_api_key_from_the_environment() {
+    for (name, lines) in services(&compose_file()) {
+        assert!(
+            lines.contains(&"NEMO_SPEECH_HTTP_API_KEY: ${NEMO_SPEECH_HTTP_API_KEY:-}"),
+            "{name}: {lines:?}"
+        );
+    }
+}
