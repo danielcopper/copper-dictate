@@ -269,8 +269,9 @@ on your machine from the Dockerfile beside it, which downloads NeMo-Speech.cpp's
 its sha256; the archive holds a ready build, so the build takes seconds plus the packages it installs. No model is in
 the image: at its first start the container downloads the model, a Q8_0 GGUF of about 714 MB, from Hugging Face at a
 pinned revision into the volume `model` and checks its sha256. A download that does not match is deleted and the
-container stops; at every later start the model in the volume is checked again, and downloaded again when it does not
-match, as after a change of the pinned model.
+container exits, and Docker starts it again, which downloads the model again, until `docker compose down` stops it. At
+every later start the model in the volume is checked again, and downloaded again when it does not match, as after a
+change of the pinned model.
 
 The default service, `live-server`, runs NeMo-Speech.cpp's Vulkan build on the GPU it gets as `/dev/dri`. To use it, the
 container joins the group that owns the GPU's render node, and that group's id differs from host to host; put it in a
@@ -286,9 +287,8 @@ curl -F file=@speech.wav http://127.0.0.1:8080/v1/audio/transcriptions
 ```
 
 Run one of the two, as both take the same port. Without `RENDER_GID` the Vulkan service does not start and the error
-names the group `render`. The endpoint for the client is `http://<host>:8080/v1/audio/transcriptions` with the model
-`parakeet-tdt-0.6b-v3.oss-align.q8_0`, the id `/v1/models` lists; the server refuses any other `model`, and a request
-without one gets this one.
+names the group `render`. The live endpoint is `http://<host>:8080/v1/audio/transcriptions` with the model
+`parakeet-tdt-0.6b-v3.oss-align.q8_0`, the id `/v1/models` lists; a request without `model` gets this one.
 
 The port is published on `127.0.0.1` only, so only this machine reaches it, and `LIVE_SERVER_PORT` in `.env` changes it.
 For a client on another machine, publish it on every network interface and give the server a key, which it then asks of
@@ -302,8 +302,8 @@ docker compose up -d
 ```
 
 `docker compose up -d --build` rebuilds the image after the repository's pins changed, and
-`docker compose down --volumes` removes the container and the downloaded model. NeMo-Speech.cpp's licence and notices
-are in the image under `/opt/nemo-speech/share/licenses/`.
+`docker compose --profile cpu down --volumes` removes the containers of both services and the downloaded model.
+NeMo-Speech.cpp's licence and notices are in the image under `/opt/nemo-speech/share/licenses/`.
 
 ## Development
 
@@ -329,7 +329,7 @@ daemon, with the socket protocol it shares with `toggle`, `cancel` and `retry`, 
 standard input, in `src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the
 overlay process it starts and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories
 (`xdg.rs`) and the log lines (`log.rs`) sit at the top. Beside the crate, `deploy/live-server/` holds the live server's
-reference deployment, whose start step `tests/live_server.rs` tests.
+reference deployment, which `tests/live_server.rs` tests.
 
 ## License
 
