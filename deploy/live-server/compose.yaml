@@ -1,0 +1,35 @@
+name: copper-dictate-live-server
+
+x-live-server: &live-server
+  ports:
+    - "${LIVE_SERVER_ADDRESS:-127.0.0.1}:${LIVE_SERVER_PORT:-8080}:8080"
+  volumes:
+    - model:/models
+  restart: unless-stopped
+
+services:
+  live-server:
+    <<: *live-server
+    build:
+      context: .
+      args:
+        NEMO_SPEECH_BUILD: vulkan
+    image: copper-dictate-live-server:vulkan
+    command: ["--device", "vulkan"]
+    devices:
+      - /dev/dri
+    group_add:
+      - "${RENDER_GID:-render}"
+
+  live-server-cpu:
+    <<: *live-server
+    profiles: [cpu]
+    build:
+      context: .
+      args:
+        NEMO_SPEECH_BUILD: cpu
+    image: copper-dictate-live-server:cpu
+    command: ["--device", "cpu"]
+
+volumes:
+  model:

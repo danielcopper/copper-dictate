@@ -65,7 +65,8 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on
   KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in `shortcuts.rs` and the
   autostart's unit in `autostart.rs`). A directory's module is the file beside it (`audio.rs` next to `audio/`), never a
-  `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules.
+  `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules. Beside the
+  crate, `deploy/live-server/` is the live server's reference deployment (Dockerfile, compose file and its start step).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
