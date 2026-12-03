@@ -57,7 +57,11 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 ## Planned
 
-- **Live preview** — the text appears in the overlay while you speak, from a self-hosted realtime WebSocket server
+- **Live preview** — the text appears in the overlay while you speak, in German and English, from a self-hosted live
+  server: one the client sends short windows of the recording to (Parakeet TDT v3 on NeMo-Speech.cpp), or a realtime
+  WebSocket server that streams text; either server alone also works, and with only a live server the live text is
+  inserted when you stop
+- **Correction with context** — optionally, a language model on a server of your choice corrects the final text
 - **Overlays for other desktops** — behind the same protocol as the KDE Plasma one
 
 ## Usage
