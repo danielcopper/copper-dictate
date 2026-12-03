@@ -8,8 +8,6 @@ const MODEL_URL: &str = "https://models.invalid/parakeet.gguf";
 const DOWNLOADED: &str = "parakeet";
 const DOWNLOADED_SHA256: &str = "ea6f44352cee3ddfc1c6161da4ebf33e99e699e7ad24bacc8484fd2c22e94a6d";
 
-/// A directory for one run of the live server's start step: its model volume and fake `curl` and `nemo-speech`
-/// programs that record their calls, removed on drop.
 struct StartStep(PathBuf);
 
 impl StartStep {
@@ -45,7 +43,6 @@ impl StartStep {
         self.0.join("models/parakeet.gguf")
     }
 
-    /// Runs the start step with `model_sha256` as the model's pinned checksum and `--device cpu` from the compose file.
     fn run(&self, model_sha256: &str) -> Output {
         Command::new("sh")
             .arg(Path::new(DEPLOYMENT).join("start.sh"))
@@ -159,6 +156,14 @@ fn the_start_step_downloads_a_model_again_whose_checksum_differs() {
     assert!(step.server_args().is_some());
 }
 
+fn is_semver(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_hex(text: &str, len: usize) -> bool {
     text.len() == len
         && text
@@ -166,7 +171,6 @@ fn is_hex(text: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The value after `prefix` up to the next whitespace, wherever `prefix` first stands in `text`.
 fn value_after<'a>(text: &'a str, prefix: &str) -> &'a str {
     let start = text
         .find(prefix)
@@ -187,9 +191,17 @@ fn the_live_server_image_pins_its_base_image_nemo_speech_and_the_model_each_with
         "{dockerfile}"
     );
 
-    assert!(dockerfile.contains(
-        "/releases/download/v0.3.1/nemo-speech-0.3.1-linux-x86_64-$NEMO_SPEECH_BUILD.tar.gz"
-    ));
+    let (version, archive) = value_after(
+        &dockerfile,
+        "\"https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v",
+    )
+    .split_once('/')
+    .unwrap();
+    assert!(is_semver(version), "{version}");
+    assert_eq!(
+        archive,
+        format!("nemo-speech-{version}-linux-x86_64-$NEMO_SPEECH_BUILD.tar.gz\";")
+    );
     for build in ["vulkan", "cpu"] {
         let sha256 = value_after(&dockerfile, &format!("{build}) sha256="));
         assert!(is_hex(sha256, 64), "{build}: {sha256}");
@@ -199,13 +211,147 @@ fn the_live_server_image_pins_its_base_image_nemo_speech_and_the_model_each_with
     );
 
     let model_url = value_after(&dockerfile, "MODEL_URL=");
-    let revision = model_url
-        .strip_prefix("https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/")
-        .and_then(|rest| rest.strip_suffix("/parakeet-tdt-0.6b-v3.q8_0.gguf"))
-        .unwrap_or_else(|| panic!("{model_url}"));
+    let parts: Vec<&str> = model_url
+        .strip_prefix("https://huggingface.co/")
+        .unwrap_or_else(|| panic!("{model_url}"))
+        .split('/')
+        .collect();
+    let [_, _, "resolve", revision, file] = parts[..] else {
+        panic!("{model_url}")
+    };
     assert!(is_hex(revision, 40), "{revision}");
+    assert!(
+        Path::new(file).extension().is_some_and(|ext| ext == "gguf"),
+        "{file}"
+    );
     assert!(
         is_hex(value_after(&dockerfile, "MODEL_SHA256="), 64),
         "{dockerfile}"
+    );
+}
+
+fn compose_file() -> String {
+    fs::read_to_string(Path::new(DEPLOYMENT).join("compose.yaml")).unwrap()
+}
+
+fn section<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
+    text.lines()
+        .skip_while(|line| *line != header)
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with(' '))
+        .map(str::trim)
+        .collect()
+}
+
+fn services(compose: &str) -> Vec<(String, Vec<&str>)> {
+    let shared = section(compose, "x-live-server: &live-server");
+    let mut services: Vec<(String, Vec<&str>)> = Vec::new();
+    for line in compose
+        .lines()
+        .skip_while(|line| *line != "services:")
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with(' '))
+    {
+        let service = line
+            .strip_prefix("  ")
+            .filter(|rest| !rest.starts_with(' '))
+            .and_then(|rest| rest.strip_suffix(':'));
+        match (service, services.last_mut()) {
+            (Some(name), _) => services.push((name.to_owned(), Vec::new())),
+            (None, Some((_, lines))) if line.trim() == "<<: *live-server" => {
+                lines.extend(&shared);
+            }
+            (None, Some((_, lines))) => lines.push(line.trim()),
+            (None, None) => {}
+        }
+    }
+    services
+}
+
+fn entry_after<'a>(lines: &[&'a str], key: &str) -> &'a str {
+    lines
+        .iter()
+        .skip_while(|line| **line != key)
+        .nth(1)
+        .unwrap_or_else(|| panic!("no {key} in {lines:?}"))
+}
+
+#[test]
+fn the_live_server_containers_run_the_start_step() {
+    let dockerfile = fs::read_to_string(Path::new(DEPLOYMENT).join("Dockerfile")).unwrap();
+
+    assert!(
+        dockerfile.lines().any(|line| line.starts_with("COPY ")
+            && line.ends_with(" start.sh /usr/local/bin/start-live-server")),
+        "{dockerfile}"
+    );
+    assert_eq!(
+        dockerfile
+            .lines()
+            .filter(|line| line.starts_with("ENTRYPOINT"))
+            .collect::<Vec<_>>(),
+        [r#"ENTRYPOINT ["start-live-server"]"#]
+    );
+    for (name, lines) in services(&compose_file()) {
+        assert!(
+            !lines.iter().any(|line| line.starts_with("entrypoint:")),
+            "{name}: {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn each_live_server_service_publishes_its_port_on_loopback_unless_the_environment_names_an_address()
+{
+    for (name, lines) in services(&compose_file()) {
+        let port = entry_after(&lines, "ports:");
+        assert!(
+            port.starts_with(r#"- "${LIVE_SERVER_ADDRESS:-127.0.0.1}:"#)
+                && port.ends_with(r#":8080""#),
+            "{name}: {port}"
+        );
+    }
+}
+
+#[test]
+fn each_live_server_service_runs_the_build_for_the_device_it_selects() {
+    let mut builds: Vec<(String, String)> = services(&compose_file())
+        .into_iter()
+        .map(|(name, lines)| {
+            let value = |prefix: &str, suffix: &str| {
+                lines
+                    .iter()
+                    .find_map(|line| line.strip_prefix(prefix)?.strip_suffix(suffix))
+                    .unwrap_or_else(|| panic!("{name}: no {prefix} in {lines:?}"))
+                    .to_owned()
+            };
+            (
+                value("NEMO_SPEECH_BUILD: ", ""),
+                value(r#"command: ["--device", ""#, r#""]"#),
+            )
+        })
+        .collect();
+    builds.sort();
+
+    assert_eq!(
+        builds,
+        [("cpu", "cpu"), ("vulkan", "vulkan")]
+            .map(|(build, device)| (build.to_owned(), device.to_owned()))
+    );
+}
+
+#[test]
+fn the_vulkan_service_joins_the_render_group_whose_id_the_environment_gives() {
+    let compose = compose_file();
+    let services = services(&compose);
+    let (_, lines) = services
+        .iter()
+        .find(|(name, _)| name == "live-server")
+        .unwrap();
+
+    assert_eq!(entry_after(lines, "devices:"), "- /dev/dri");
+    assert!(
+        entry_after(lines, "group_add:").starts_with(r#"- "${RENDER_GID"#),
+        "{lines:?}"
     );
 }
