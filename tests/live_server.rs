@@ -217,6 +217,14 @@ fn the_live_server_image_pins_its_base_image_nemo_speech_and_the_model_each_with
     assert!(
         dockerfile.contains(r#"echo "$sha256  /tmp/nemo-speech.tar.gz" | sha256sum --check -;"#)
     );
+    let runs: Vec<&str> = dockerfile
+        .lines()
+        .filter(|line| line.starts_with("RUN "))
+        .collect();
+    assert!(
+        !runs.is_empty() && runs.iter().all(|run| run.starts_with("RUN set -eu;")),
+        "{runs:?}"
+    );
 
     let model_url = value_after(&dockerfile, "MODEL_URL=");
     let parts: Vec<&str> = model_url
@@ -350,10 +358,10 @@ fn each_live_server_service_runs_the_build_for_the_device_it_selects() {
                     .unwrap_or_else(|| panic!("{name}: no {prefix} in {lines:?}"))
                     .to_owned()
             };
-            (
-                value("NEMO_SPEECH_BUILD: ", ""),
-                value(r#"command: ["--device", ""#, r#""]"#),
-            )
+            let build = value("NEMO_SPEECH_BUILD: ", "");
+            let image = value("image: ", "");
+            assert!(image.ends_with(&format!(":{build}")), "{name}: {image}");
+            (build, value(r#"command: ["--device", ""#, r#""]"#))
         })
         .collect();
     builds.sort();
@@ -363,6 +371,31 @@ fn each_live_server_service_runs_the_build_for_the_device_it_selects() {
         [("cpu", "cpu"), ("vulkan", "vulkan")]
             .map(|(build, device)| (build.to_owned(), device.to_owned()))
     );
+}
+
+#[test]
+fn each_live_server_service_keeps_the_model_in_the_volume() {
+    let compose = compose_file();
+    assert!(
+        block(&compose, "volumes:").contains(&"  model:"),
+        "{compose}"
+    );
+
+    let dockerfile = dockerfile();
+    let model_path = Path::new(value_after(&dockerfile, "MODEL_PATH="));
+    for (name, lines) in services(&compose) {
+        let mount = entry_after(&lines, "volumes:");
+        let target = mount
+            .strip_prefix("- model:")
+            .unwrap_or_else(|| panic!("{name}: {mount}"));
+        assert!(
+            model_path
+                .strip_prefix(target)
+                .is_ok_and(|file| file.file_name().is_some()),
+            "{name}: {} outside {target}",
+            model_path.display()
+        );
+    }
 }
 
 #[test]
