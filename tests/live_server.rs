@@ -156,6 +156,14 @@ fn the_start_step_downloads_a_model_again_whose_checksum_differs() {
     assert!(step.server_args().is_some());
 }
 
+fn dockerfile() -> String {
+    fs::read_to_string(Path::new(DEPLOYMENT).join("Dockerfile")).unwrap()
+}
+
+fn compose_file() -> String {
+    fs::read_to_string(Path::new(DEPLOYMENT).join("compose.yaml")).unwrap()
+}
+
 fn is_semver(text: &str) -> bool {
     let parts: Vec<&str> = text.split('.').collect();
     parts.len() == 3
@@ -181,7 +189,7 @@ fn value_after<'a>(text: &'a str, prefix: &str) -> &'a str {
 
 #[test]
 fn the_live_server_image_pins_its_base_image_nemo_speech_and_the_model_each_with_a_checksum() {
-    let dockerfile = fs::read_to_string(Path::new(DEPLOYMENT).join("Dockerfile")).unwrap();
+    let dockerfile = dockerfile();
 
     assert!(
         is_hex(
@@ -230,10 +238,6 @@ fn the_live_server_image_pins_its_base_image_nemo_speech_and_the_model_each_with
     );
 }
 
-fn compose_file() -> String {
-    fs::read_to_string(Path::new(DEPLOYMENT).join("compose.yaml")).unwrap()
-}
-
 fn section<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
     text.lines()
         .skip_while(|line| *line != header)
@@ -278,7 +282,7 @@ fn entry_after<'a>(lines: &[&'a str], key: &str) -> &'a str {
 
 #[test]
 fn the_live_server_containers_run_the_start_step() {
-    let dockerfile = fs::read_to_string(Path::new(DEPLOYMENT).join("Dockerfile")).unwrap();
+    let dockerfile = dockerfile();
 
     assert!(
         dockerfile.lines().any(|line| line.starts_with("COPY ")
