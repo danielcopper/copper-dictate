@@ -302,9 +302,10 @@ docker compose up -d                   # the Vulkan build on the GPU
 docker compose up -d live-server-cpu   # or the CPU build
 ```
 
-`docker compose up -d --build` rebuilds the image after the repository's pins changed, and
-`docker compose --profile cpu down --volumes` removes the containers of both services and the downloaded model.
-NeMo-Speech.cpp's licence and notices are in the image under `/opt/nemo-speech/share/licenses/`.
+After the repository's pins changed, `docker compose up -d --build` rebuilds the Vulkan service's image and
+`docker compose up -d --build live-server-cpu` the CPU service's; `docker compose --profile cpu down --volumes` removes
+the containers of both services and the downloaded model. NeMo-Speech.cpp's licence and notices are in the image under
+`/opt/nemo-speech/share/licenses/`.
 
 ## Development
 
