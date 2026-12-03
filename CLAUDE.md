@@ -25,8 +25,9 @@ unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket in `$XD
 configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and the API key comes from `api_key_file` or
 `COPPER_DICTATE_FINAL_API_KEY`, never from that file. The session logic in `src/session.rs` is platform-independent,
 with the audio source, the speech detection, the final server, the insertion, the copy to the clipboard, the kept
-recording, the notifications and the overlay behind traits. Planned: the live text from a realtime WebSocket server,
-shown in the overlay.
+recording, the notifications and the overlay behind traits. Planned: the live text in the overlay, from a live server
+the client sends short windows of the recording to or from a realtime WebSocket server; with only a live server, the
+live text inserted at stop; and an optional correction of the final text by a language model.
 
 ## Where decisions live
 
