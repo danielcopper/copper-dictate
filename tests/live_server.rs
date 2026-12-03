@@ -238,38 +238,59 @@ fn the_live_server_image_pins_its_base_image_nemo_speech_and_the_model_each_with
     );
 }
 
-fn section<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
+const SHARED: &str = "x-live-server: &live-server";
+
+fn block<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
     text.lines()
         .skip_while(|line| *line != header)
         .skip(1)
         .take_while(|line| line.is_empty() || line.starts_with(' '))
-        .map(str::trim)
         .collect()
 }
 
-fn services(compose: &str) -> Vec<(String, Vec<&str>)> {
-    let shared = section(compose, "x-live-server: &live-server");
-    let mut services: Vec<(String, Vec<&str>)> = Vec::new();
-    for line in compose
-        .lines()
-        .skip_while(|line| *line != "services:")
-        .skip(1)
-        .take_while(|line| line.is_empty() || line.starts_with(' '))
-    {
+fn keys<'a>(lines: &[&'a str], indent: &str) -> Vec<&'a str> {
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix(indent))
+        .filter(|rest| !rest.starts_with(' '))
+        .filter_map(|rest| Some(rest.split_once(':')?.0))
+        .collect()
+}
+
+fn service_blocks(compose: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut services: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in block(compose, "services:") {
         let service = line
             .strip_prefix("  ")
             .filter(|rest| !rest.starts_with(' '))
             .and_then(|rest| rest.strip_suffix(':'));
         match (service, services.last_mut()) {
-            (Some(name), _) => services.push((name.to_owned(), Vec::new())),
-            (None, Some((_, lines))) if line.trim() == "<<: *live-server" => {
-                lines.extend(&shared);
-            }
-            (None, Some((_, lines))) => lines.push(line.trim()),
+            (Some(name), _) => services.push((name, Vec::new())),
+            (None, Some((_, lines))) => lines.push(line),
             (None, None) => {}
         }
     }
     services
+}
+
+fn services(compose: &str) -> Vec<(String, Vec<&str>)> {
+    let shared: Vec<&str> = block(compose, SHARED).into_iter().map(str::trim).collect();
+    service_blocks(compose)
+        .into_iter()
+        .map(|(name, lines)| {
+            let merged = lines
+                .into_iter()
+                .flat_map(|line| {
+                    if line.trim() == "<<: *live-server" {
+                        shared.clone()
+                    } else {
+                        vec![line.trim()]
+                    }
+                })
+                .collect();
+            (name.to_owned(), merged)
+        })
+        .collect()
 }
 
 fn entry_after<'a>(lines: &[&'a str], key: &str) -> &'a str {
@@ -367,5 +388,19 @@ fn each_live_server_service_takes_its_api_key_from_the_environment() {
             lines.contains(&"NEMO_SPEECH_HTTP_API_KEY: ${NEMO_SPEECH_HTTP_API_KEY:-}"),
             "{name}: {lines:?}"
         );
+    }
+}
+
+#[test]
+fn no_live_server_service_replaces_a_setting_it_takes_from_the_shared_block() {
+    let compose = compose_file();
+    let shared = keys(&block(&compose, SHARED), "  ");
+    assert!(shared.contains(&"environment"), "{shared:?}");
+
+    for (name, lines) in service_blocks(&compose) {
+        let own = keys(&lines, "    ");
+        assert!(own.contains(&"<<"), "{name}: {own:?}");
+        let replaced: Vec<&&str> = own.iter().filter(|key| shared.contains(key)).collect();
+        assert!(replaced.is_empty(), "{name} replaces {replaced:?}");
     }
 }
