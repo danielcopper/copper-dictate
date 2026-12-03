@@ -1,5 +1,6 @@
 name: PR labeler
 
+# A repository Actions policy allows pull_request_target for this file only; never run pull request code here.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
