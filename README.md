@@ -269,9 +269,9 @@ on your machine from the Dockerfile beside it, which downloads NeMo-Speech.cpp's
 its sha256; the archive holds a ready build, so the build takes seconds plus the packages it installs. No model is in
 the image: at its first start the container downloads the model, a Q8_0 GGUF of about 714 MB, from Hugging Face at a
 pinned revision into the volume `model` and checks its sha256. A download that does not match is deleted and the
-container exits, and Docker starts it again, which downloads the model again, until `docker compose down` stops it. At
-every later start the model in the volume is checked again, and downloaded again when it does not match, as after a
-change of the pinned model.
+container exits, and Docker starts it again, which downloads the model again, until `docker compose --profile cpu down`
+stops it. At every later start the model in the volume is checked again, and downloaded again when it does not match, as
+after a change of the pinned model.
 
 The default service, `live-server`, runs NeMo-Speech.cpp's Vulkan build on the GPU it gets as `/dev/dri`. To use it, the
 container joins the group that owns the GPU's render node, and that group's id differs from host to host; put it in a
@@ -298,7 +298,8 @@ The server still speaks plain HTTP, so the key and the audio cross the network u
 ```sh
 echo "LIVE_SERVER_ADDRESS=0.0.0.0" >> .env
 echo "NEMO_SPEECH_HTTP_API_KEY=$(openssl rand -hex 32)" >> .env
-docker compose up -d
+docker compose up -d                   # the Vulkan build on the GPU
+docker compose up -d live-server-cpu   # or the CPU build
 ```
 
 `docker compose up -d --build` rebuilds the image after the repository's pins changed, and
