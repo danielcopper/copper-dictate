@@ -38,12 +38,12 @@ pub(super) const CARD_PADDING: f64 = 18.0;
 /// The room above the live text.
 pub(super) const CARD_TOP: f64 = 12.0;
 pub(super) const CARD_RADIUS: f64 = 18.0;
-/// 1.45 times the live text's size.
-pub(super) const LINE_HEIGHT: f64 = 23.2;
+pub(super) const LIVE_SIZE: f64 = 16.0;
+pub(super) const LINE_HEIGHT: f64 = 1.45 * LIVE_SIZE;
 /// The lines of live text the card shows at most.
-pub(super) const LINES: usize = 3;
+const LINES: u8 = 3;
 /// The height the live text adds to the pill at most.
-pub(super) const CARD_ROOM: f64 = CARD_TOP + 3.0 * LINE_HEIGHT;
+pub(super) const CARD_ROOM: f64 = CARD_TOP + LINES as f64 * LINE_HEIGHT;
 const TEXT_WIDTH: f64 = CARD_WIDTH - 2.0 * CARD_PADDING;
 
 const HEIGHT_MOTION: Timing = Timing::new(120, EASE_OUT);
@@ -386,7 +386,7 @@ impl Line {
 /// The live text in lines as wide as the card's text, each filled with as many words as fit.
 struct Live {
     /// The full lines of agreed words before the last line, which later words no longer change.
-    settled: Vec<Line>,
+    agreed_lines: Vec<Line>,
     /// The newest at the bottom.
     shown: Vec<Line>,
     width: Tween<f64>,
@@ -398,7 +398,7 @@ struct Live {
 impl Live {
     fn new(now: Instant) -> Self {
         Self {
-            settled: Vec::new(),
+            agreed_lines: Vec::new(),
             shown: Vec::new(),
             width: Tween::still(0.0, CARD_MOTION, now),
             height: Tween::still(0.0, CARD_MOTION, now),
@@ -414,8 +414,8 @@ impl Live {
         measure: &mut dyn FnMut(Typeface, &[Span]) -> f64,
     ) {
         let agreed: Vec<&str> = agreed.split_whitespace().collect();
-        let after_settled = self.after_settled(&agreed);
-        let words = agreed[after_settled..]
+        let after_agreed_lines = self.after_agreed_lines(&agreed);
+        let words = agreed[after_agreed_lines..]
             .iter()
             .map(|text| Word {
                 text: (*text).to_owned(),
@@ -426,16 +426,16 @@ impl Live {
                 tentative: true,
             }));
         let lines = wrap(words, measure);
-        let settling = lines[..lines.len().saturating_sub(1)]
+        let agreeing = lines[..lines.len().saturating_sub(1)]
             .iter()
             .take_while(|line| line.words.iter().all(|word| !word.tentative))
             .count();
-        self.settled.extend_from_slice(&lines[..settling]);
-        let kept = self.settled.len().saturating_sub(LINES);
-        self.settled.drain(..kept);
-        let mut shown: Vec<Line> = self.settled.clone();
-        shown.extend_from_slice(&lines[settling..]);
-        let hidden = shown.len().saturating_sub(LINES);
+        self.agreed_lines.extend_from_slice(&lines[..agreeing]);
+        let kept = self.agreed_lines.len().saturating_sub(usize::from(LINES));
+        self.agreed_lines.drain(..kept);
+        let mut shown: Vec<Line> = self.agreed_lines.clone();
+        shown.extend_from_slice(&lines[agreeing..]);
+        let hidden = shown.len().saturating_sub(usize::from(LINES));
         shown.drain(..hidden);
         self.shown = shown;
         let widest = self
@@ -457,23 +457,23 @@ impl Live {
             .to(if self.shown.is_empty() { 0.0 } else { 1.0 }, now);
     }
 
-    /// Where the agreed words after the settled lines begin. The agreed text may start inside
-    /// the settled lines, its front cut off; when it does not overlap them, nothing stays settled.
-    fn after_settled(&mut self, agreed: &[&str]) -> usize {
-        let settled: Vec<&str> = self
-            .settled
+    /// Where the agreed words after the agreed lines begin. The agreed text may start inside
+    /// the agreed lines, its front cut off; when it does not overlap them, no line is kept.
+    fn after_agreed_lines(&mut self, agreed: &[&str]) -> usize {
+        let kept_words: Vec<&str> = self
+            .agreed_lines
             .iter()
             .flat_map(|line| line.words.iter().map(|word| word.text.as_str()))
             .collect();
-        if settled.is_empty() {
+        if kept_words.is_empty() {
             return 0;
         }
         let found = (1..=agreed.len()).rev().find(|&end| {
-            let overlap = settled.len().min(end);
-            agreed[end - overlap..end] == settled[settled.len() - overlap..]
+            let overlap = kept_words.len().min(end);
+            agreed[end - overlap..end] == kept_words[kept_words.len() - overlap..]
         });
         if found.is_none() {
-            self.settled.clear();
+            self.agreed_lines.clear();
         }
         found.unwrap_or(0)
     }
@@ -800,7 +800,7 @@ mod tests {
         }
     }
 
-    /// The words `w00` up to but without `w{to}`; 17 of them fill a line of live text.
+    /// The words `w{from}` up to but without `w{to}`; 17 of them fill a line of live text.
     fn words(from: usize, to: usize) -> String {
         (from..to)
             .map(|word| format!("w{word:02}"))

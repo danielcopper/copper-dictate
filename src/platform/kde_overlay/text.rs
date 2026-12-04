@@ -7,7 +7,7 @@ use swash::zeno::{Format, Vector};
 use swash::{FontRef, GlyphId};
 
 use super::paint::Mask;
-use super::scene::{HEIGHT, LINE_HEIGHT, Span, Typeface};
+use super::scene::{HEIGHT, LINE_HEIGHT, LIVE_SIZE, Span, Typeface};
 use super::{count, whole};
 use crate::platform;
 use crate::xdg::{self, Env};
@@ -15,7 +15,6 @@ use crate::xdg::{self, Env};
 /// Plasma's UI font when kdeglobals names none.
 const DEFAULT_FAMILY: &str = "Noto Sans";
 const SIZE: f64 = 15.0;
-const LIVE_SIZE: f64 = 16.0;
 const MEDIUM: f32 = 500.0;
 const REGULAR: f32 = 400.0;
 
