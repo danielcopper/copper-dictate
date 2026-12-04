@@ -332,6 +332,9 @@ pub(crate) fn live_server_config(
         model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
         api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
         interval,
+        context: Duration::from_secs(10),
+        longest_window: Duration::from_secs(15),
+        settled_after: Duration::from_secs(1),
     }
 }
 
@@ -563,12 +566,23 @@ pub(crate) fn documented_overlay_lines() -> Vec<String> {
 pub(crate) struct FakeSpeechDetector;
 
 impl SpeechDetector for FakeSpeechDetector {
-    fn speech(&self, recording: &Recording) -> Option<Range<usize>> {
-        let samples = &recording.samples;
-        let start = samples.iter().position(|&sample| sample != 0)?;
-        let end = samples.iter().rposition(|&sample| sample != 0)? + 1;
-        Some(start..end)
+    fn segments(&self, samples: &[i16]) -> Vec<Range<usize>> {
+        runs(samples, |sample| sample != 0)
     }
+}
+
+pub(crate) fn runs(samples: &[i16], test: impl Fn(i16) -> bool) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for (index, &sample) in samples.iter().enumerate() {
+        if !test(sample) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.end == index => run.end += 1,
+            _ => runs.push(index..index + 1),
+        }
+    }
+    runs
 }
 
 /// A few seconds of a public-domain audiobook, 16 kHz mono, its speech reaching both ends.

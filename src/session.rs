@@ -37,10 +37,16 @@ pub(crate) trait Capture: Send {
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError>;
 }
 
-/// Finds the speech in a recording: the samples from the start of its first speech to the end of
-/// its last, `None` when it holds none.
 pub(crate) trait SpeechDetector: Send + Sync {
-    fn speech(&self, recording: &Recording) -> Option<Range<usize>>;
+    /// The stretches of speech in the samples, in order.
+    fn segments(&self, samples: &[i16]) -> Vec<Range<usize>>;
+
+    /// The samples from the start of the recording's first speech to the end of its last, `None`
+    /// when it holds none.
+    fn speech(&self, recording: &Recording) -> Option<Range<usize>> {
+        let segments = self.segments(&recording.samples);
+        Some(segments.first()?.start..segments.last()?.end)
+    }
 }
 
 /// The samples kept before the first and after the last speech.
@@ -1654,8 +1660,8 @@ mod tests {
     struct HearingSpeechIn(Range<usize>);
 
     impl SpeechDetector for HearingSpeechIn {
-        fn speech(&self, _recording: &Recording) -> Option<Range<usize>> {
-            Some(self.0.clone())
+        fn segments(&self, _samples: &[i16]) -> Vec<Range<usize>> {
+            vec![self.0.clone()]
         }
     }
 

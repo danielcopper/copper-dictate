@@ -148,7 +148,9 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
 
 fn live_server(config: LiveServerConfig) -> Box<dyn LiveServer> {
     match config.kind {
-        LiveServerKind::Transcription => Box::new(WindowedLiveServer::new(config)),
+        LiveServerKind::Transcription => {
+            Box::new(WindowedLiveServer::new(config, Box::new(EarshotDetector)))
+        }
     }
 }
 

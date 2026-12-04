@@ -14,6 +14,9 @@ use crate::xdg::{self, Env};
 const API_KEY_VARIABLE: &str = "COPPER_DICTATE_FINAL_API_KEY";
 const LIVE_API_KEY_VARIABLE: &str = "COPPER_DICTATE_LIVE_API_KEY";
 const DEFAULT_LIVE_INTERVAL_MS: u64 = 1000;
+const DEFAULT_LIVE_CONTEXT_MS: u64 = 10_000;
+const DEFAULT_LIVE_WINDOW_MS: u64 = 15_000;
+const DEFAULT_LIVE_SETTLED_AFTER_MS: u64 = 1000;
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
 const DEFAULT_ANSWER_TIMEOUT_SECONDS: u64 = 30;
@@ -60,6 +63,12 @@ pub(crate) struct LiveServerConfig {
     pub(crate) api_key: Option<ApiKey>,
     /// How often the live text is brought up to date.
     pub(crate) interval: Duration,
+    /// How much speech before the end of the agreed text a window holds.
+    pub(crate) context: Duration,
+    pub(crate) longest_window: Duration,
+    /// How much of the recording must follow the last word of two agreeing windows before it is
+    /// agreed on.
+    pub(crate) settled_after: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -189,6 +198,12 @@ struct LiveSection {
     api_key_file: Option<PathBuf>,
     #[serde(default = "default_live_interval_ms")]
     interval_ms: u64,
+    #[serde(default = "default_live_context_ms")]
+    context_ms: u64,
+    #[serde(default = "default_live_window_ms")]
+    window_ms: u64,
+    #[serde(default = "default_live_settled_after_ms")]
+    settled_after_ms: u64,
 }
 
 fn default_enabled() -> bool {
@@ -197,6 +212,18 @@ fn default_enabled() -> bool {
 
 fn default_live_interval_ms() -> u64 {
     DEFAULT_LIVE_INTERVAL_MS
+}
+
+fn default_live_context_ms() -> u64 {
+    DEFAULT_LIVE_CONTEXT_MS
+}
+
+fn default_live_window_ms() -> u64 {
+    DEFAULT_LIVE_WINDOW_MS
+}
+
+fn default_live_settled_after_ms() -> u64 {
+    DEFAULT_LIVE_SETTLED_AFTER_MS
 }
 
 #[derive(Deserialize)]
@@ -332,6 +359,11 @@ fn live_server(
             "interval_ms in [live] must be at least 1".to_owned(),
         ));
     }
+    if live.context_ms >= live.window_ms {
+        return Err(invalid(
+            "context_ms in [live] must be less than window_ms".to_owned(),
+        ));
+    }
     let endpoint = endpoint(&live.endpoint, "live").map_err(invalid)?;
     if !live.enabled {
         return Ok(None);
@@ -348,6 +380,9 @@ fn live_server(
             env,
         )?,
         interval: Duration::from_millis(live.interval_ms),
+        context: Duration::from_millis(live.context_ms),
+        longest_window: Duration::from_millis(live.window_ms),
+        settled_after: Duration::from_millis(live.settled_after_ms),
     }))
 }
 
@@ -572,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_section_gives_its_kind_endpoint_and_model_and_a_one_second_interval() {
+    fn a_live_section_gives_its_kind_endpoint_and_model_and_the_default_interval_and_lengths() {
         let config = live_config(LIVE, &[]).unwrap();
 
         assert_eq!(
@@ -585,6 +620,9 @@ mod tests {
                 model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
                 api_key: None,
                 interval: Duration::from_secs(1),
+                context: Duration::from_secs(10),
+                longest_window: Duration::from_secs(15),
+                settled_after: Duration::from_secs(1),
             })
         );
     }
@@ -603,6 +641,38 @@ mod tests {
         assert_eq!(
             config.live_server.unwrap().interval,
             Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn the_context_the_longest_window_and_the_settle_time_are_configurable() {
+        let live = live_config(
+            &format!("{LIVE}context_ms = 4000\nwindow_ms = 6000\nsettled_after_ms = 700\n"),
+            &[],
+        )
+        .unwrap()
+        .live_server
+        .unwrap();
+
+        assert_eq!(
+            (live.context, live.longest_window, live.settled_after),
+            (
+                Duration::from_secs(4),
+                Duration::from_secs(6),
+                Duration::from_millis(700)
+            )
+        );
+    }
+
+    #[test]
+    fn a_context_as_long_as_the_window_is_refused() {
+        assert_eq!(
+            live_invalid(&format!("{LIVE}context_ms = 15000\n")),
+            "context_ms in [live] must be less than window_ms"
+        );
+        assert_eq!(
+            live_invalid(&format!("{LIVE}context_ms = 0\nwindow_ms = 0\n")),
+            "context_ms in [live] must be less than window_ms"
         );
     }
 

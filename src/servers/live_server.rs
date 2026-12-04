@@ -1,5 +1,6 @@
 use std::fmt::Display;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -10,19 +11,16 @@ use crate::audio::wav;
 use crate::config::LiveServerConfig;
 use crate::log;
 use crate::servers::{self, AgentTimeouts, PostFailure};
-use crate::session::{LiveRecording, LiveServer, LiveText, Recording};
+use crate::session::{LiveRecording, LiveServer, LiveText, Recording, SpeechDetector};
 
-/// How far before the end of the agreed text a window starts, so that a word the last window
-/// cut off is heard whole.
-const LEFT: f64 = 2.0;
-/// Keeps a request's cost from growing with the length of the dictation.
-const LONGEST_WINDOW: f64 = 15.0;
+/// The recorded sound a window keeps before and after each stretch of speech, so that a pause in
+/// it lasts at most twice as long.
+const PAD: usize = Recording::SAMPLE_RATE as usize / 5;
+/// How far before the end of the recording the speech detection may still change what it found.
+const DETECTION_LAG: usize = Recording::SAMPLE_RATE as usize / 2;
 /// A window's first word that repeats the last agreed one and starts this soon after the agreed
 /// text's end is that word heard again.
 const SEAM: f64 = 0.5;
-/// How much of the newer window must follow a last word both windows heard before it is agreed
-/// on, so that a word the speaker may still be saying stays tentative.
-const AFTER_LAST_WORD: f64 = 1.0;
 
 struct Timeouts {
     connect: Duration,
@@ -34,22 +32,28 @@ const TIMEOUTS: Timeouts = Timeouts {
     request: Duration::from_secs(10),
 };
 
-/// A transcription endpoint the client sends windows of the recording to, at the interval and
-/// one at a time; the agreed text holds the words two windows in a row agree on and those that
-/// no longer fit in a window.
+/// A transcription endpoint the client sends windows of the recording's speech to, at the interval,
+/// one at a time, and only while speech comes or the last of it has yet to settle; the agreed text
+/// holds the words two windows in a row agree on and those that no longer fit in a window.
 pub(crate) struct WindowedLiveServer {
     agent: Agent,
     config: LiveServerConfig,
+    detector: Box<dyn SpeechDetector>,
     request_timeout: Duration,
     err: Mutex<Box<dyn Write + Send>>,
 }
 
 impl WindowedLiveServer {
-    pub(crate) fn new(config: LiveServerConfig) -> Self {
-        Self::with(config, &TIMEOUTS, Box::new(io::stderr()))
+    pub(crate) fn new(config: LiveServerConfig, detector: Box<dyn SpeechDetector>) -> Self {
+        Self::with(config, detector, &TIMEOUTS, Box::new(io::stderr()))
     }
 
-    fn with(config: LiveServerConfig, timeouts: &Timeouts, err: Box<dyn Write + Send>) -> Self {
+    fn with(
+        config: LiveServerConfig,
+        detector: Box<dyn SpeechDetector>,
+        timeouts: &Timeouts,
+        err: Box<dyn Write + Send>,
+    ) -> Self {
         Self {
             agent: servers::agent(&AgentTimeouts {
                 connect: timeouts.connect,
@@ -57,6 +61,7 @@ impl WindowedLiveServer {
                 body: timeouts.request,
             }),
             config,
+            detector,
             request_timeout: timeouts.request,
             err: Mutex::new(err),
         }
@@ -67,8 +72,8 @@ impl WindowedLiveServer {
         let _ = log::write(&mut *err, message);
     }
 
-    fn transcribe(&self, window: &[i16], offset: f64) -> Result<Vec<Word>, String> {
-        let wav = wav::encode(window).map_err(|error| error.to_string())?;
+    fn transcribe(&self, window: &Window) -> Result<Vec<Word>, String> {
+        let wav = wav::encode(&window.samples).map_err(|error| error.to_string())?;
         let answer = servers::post_recording(
             &self.agent,
             &self.config.endpoint,
@@ -96,8 +101,8 @@ impl WindowedLiveServer {
             .into_iter()
             .map(|word| Word {
                 text: word.word,
-                start: offset + word.start,
-                end: offset + word.end,
+                start: window.in_recording(word.start),
+                end: window.in_recording(word.end),
             })
             .collect())
     }
@@ -105,25 +110,35 @@ impl WindowedLiveServer {
 
 impl LiveServer for WindowedLiveServer {
     fn follow(&self, recording: &dyn LiveRecording) {
-        let mut agreement = Agreement::default();
+        let lengths = Lengths::of(&self.config);
+        let mut speech = Speech::default();
+        let mut agreement = Agreement::new(seconds(lengths.settled_after));
+        let mut answered = Answered::default();
         let mut shown = LiveText::default();
         let mut failed = false;
         let mut due = Instant::now() + self.config.interval;
         while recording.records_until(due) {
             due = Instant::now() + self.config.interval;
-            let earliest = sample_at(agreement.window_start());
-            let Some(recorded) = recording.recorded(earliest) else {
+            let Some(recorded) = recording.recorded(speech.len()) else {
                 return;
             };
-            let end = seconds(earliest + recorded.len());
-            let start = sample_at(agreement.window_ending_at(end)).max(earliest);
-            let window = recorded.get(start - earliest..).unwrap_or_default();
-            if window.is_empty() {
+            speech.take(recorded, self.detector.as_ref());
+            let Some(last_speech) = speech.last_end() else {
+                continue;
+            };
+            if !answered.wants_window(last_speech, lengths.settled_after) {
                 continue;
             }
-            match self.transcribe(window, seconds(start)) {
+            let Some(window) = speech.window(&mut agreement, &lengths) else {
+                continue;
+            };
+            match self.transcribe(&window) {
                 Ok(words) => {
-                    let live_text = agreement.agree(words, end);
+                    answered = Answered {
+                        speech: last_speech,
+                        end: window.end,
+                    };
+                    let live_text = agreement.agree(words, seconds(window.end));
                     if live_text != shown {
                         recording.show(&live_text);
                         shown = live_text;
@@ -156,6 +171,229 @@ struct AnswerWord {
     end: f64,
 }
 
+/// The configuration's lengths in samples.
+struct Lengths {
+    context: usize,
+    longest_window: usize,
+    settled_after: usize,
+}
+
+impl Lengths {
+    fn of(config: &LiveServerConfig) -> Self {
+        Self {
+            context: samples_in(config.context),
+            longest_window: samples_in(config.longest_window),
+            settled_after: samples_in(config.settled_after),
+        }
+    }
+}
+
+/// What the last window the live server answered held, in samples of the recording.
+#[derive(Default)]
+struct Answered {
+    /// The end of its last speech.
+    speech: usize,
+    /// The recording's length when it was cut.
+    end: usize,
+}
+
+impl Answered {
+    /// Whether speech came since this window, or it did not yet hold the last speech with
+    /// `settled_after` of the recording after it.
+    fn wants_window(&self, last_speech: usize, settled_after: usize) -> bool {
+        last_speech > self.speech || self.end < last_speech + settled_after
+    }
+}
+
+/// The recording of a dictation as far as the live client took it, and the speech found in it.
+#[derive(Default)]
+struct Speech {
+    /// The samples from `kept_from` on.
+    samples: Vec<i16>,
+    kept_from: usize,
+    /// The stretches of speech the detection no longer changes.
+    settled: Vec<Range<usize>>,
+    /// The stretches of speech after the settled ones, which the next look may still change.
+    recent: Vec<Range<usize>>,
+    /// Where the next look starts: in a pause after the settled speech.
+    detect_from: usize,
+    /// Where the last window started.
+    window_from: Option<usize>,
+}
+
+impl Speech {
+    fn len(&self) -> usize {
+        self.kept_from + self.samples.len()
+    }
+
+    fn take(&mut self, samples: Vec<i16>, detector: &dyn SpeechDetector) {
+        self.samples.extend(samples);
+        let from = self.detect_from;
+        let length = self.len();
+        let found: Vec<Range<usize>> = detector
+            .segments(
+                self.samples
+                    .get(from.saturating_sub(self.kept_from)..)
+                    .unwrap_or_default(),
+            )
+            .into_iter()
+            .map(|segment| from + segment.start..(from + segment.end).min(length))
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let settling = length.saturating_sub(DETECTION_LAG);
+        let settled = found
+            .iter()
+            .take_while(|segment| segment.end <= settling)
+            .count();
+        let (settled, recent) = found.split_at(settled);
+        self.settled.extend_from_slice(settled);
+        self.recent = recent.to_vec();
+        self.detect_from = if self.recent.is_empty() {
+            settling.max(from)
+        } else {
+            self.settled
+                .last()
+                .map_or(from, |segment| segment.end.max(from))
+        };
+        let needed = self.window_from.unwrap_or_else(|| {
+            self.settled
+                .first()
+                .or(self.recent.first())
+                .map_or(self.detect_from, |segment| segment.start)
+        });
+        self.keep_from(needed.min(self.detect_from).saturating_sub(PAD));
+    }
+
+    fn keep_from(&mut self, from: usize) {
+        if from > self.kept_from {
+            self.samples
+                .drain(..(from - self.kept_from).min(self.samples.len()));
+            self.kept_from = from;
+        }
+    }
+
+    fn last_end(&self) -> Option<usize> {
+        self.recent
+            .last()
+            .or(self.settled.last())
+            .map(|segment| segment.end)
+    }
+
+    /// The speech with the recorded sound around each stretch of it, merged where they meet.
+    fn spans(&self) -> Vec<Range<usize>> {
+        let length = self.len();
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        for segment in self.settled.iter().chain(&self.recent) {
+            let start = segment.start.saturating_sub(PAD);
+            let end = (segment.end + PAD).min(length);
+            match spans.last_mut() {
+                Some(span) if start <= span.end => span.end = span.end.max(end),
+                _ => spans.push(start..end),
+            }
+        }
+        spans
+    }
+
+    /// The speech from `context` of it before the end of the agreed text to its end, at most
+    /// `longest_window` of it; the tentative words a longer one would hold are agreed on as they
+    /// stand.
+    fn window(&mut self, agreement: &mut Agreement, lengths: &Lengths) -> Option<Window> {
+        let spans = self.spans();
+        let end = spans.last()?.end;
+        let longest = back(&spans, end, lengths.longest_window);
+        let context_start = |agreement: &Agreement| {
+            back(&spans, sample_at(agreement.agreed_until), lengths.context)
+        };
+        if speech_between(&spans, context_start(agreement)..longest) > 0 {
+            agreement.leave_out(seconds(forward(&spans, longest, lengths.context)));
+        }
+        let start = context_start(agreement).max(longest).max(self.kept_from);
+        let pieces: Vec<Range<usize>> = spans
+            .iter()
+            .map(|span| span.start.max(start)..span.end)
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        self.window_from = Some(pieces.first()?.start);
+        let samples = pieces
+            .iter()
+            .flat_map(|piece| {
+                self.samples
+                    .get(piece.start - self.kept_from..piece.end - self.kept_from)
+                    .unwrap_or_default()
+            })
+            .copied()
+            .collect();
+        Some(Window {
+            samples,
+            pieces,
+            end: self.len(),
+        })
+    }
+}
+
+/// The point `amount` samples of the spans before `to`, or the start of the first span when they
+/// hold less.
+fn back(spans: &[Range<usize>], to: usize, amount: usize) -> usize {
+    let mut left = amount;
+    for span in spans.iter().rev().filter(|span| span.start < to) {
+        let end = span.end.min(to);
+        if end - span.start >= left {
+            return end - left;
+        }
+        left -= end - span.start;
+    }
+    spans.first().map_or(to, |span| span.start.min(to))
+}
+
+/// The point `amount` samples of the spans after `from`, or the end of the last span when they
+/// hold less.
+fn forward(spans: &[Range<usize>], from: usize, amount: usize) -> usize {
+    let mut left = amount;
+    for span in spans.iter().filter(|span| span.end > from) {
+        let start = span.start.max(from);
+        if span.end - start >= left {
+            return start + left;
+        }
+        left -= span.end - start;
+    }
+    spans.last().map_or(from, |span| span.end.max(from))
+}
+
+fn speech_between(spans: &[Range<usize>], between: Range<usize>) -> usize {
+    spans
+        .iter()
+        .map(|span| {
+            span.end
+                .min(between.end)
+                .saturating_sub(span.start.max(between.start))
+        })
+        .sum()
+}
+
+/// The speech of the recording one request sends, its pauses shortened.
+struct Window {
+    samples: Vec<i16>,
+    /// The stretches of the recording the samples hold, in order.
+    pieces: Vec<Range<usize>>,
+    /// The recording's length when the window was cut.
+    end: usize,
+}
+
+impl Window {
+    /// Where a time in the window lies in the recording, both in seconds.
+    fn in_recording(&self, time: f64) -> f64 {
+        let mut left = time.max(0.0);
+        for piece in &self.pieces {
+            let length = seconds(piece.len());
+            if left <= length {
+                return seconds(piece.start) + left;
+            }
+            left -= length;
+        }
+        self.pieces.last().map_or(0.0, |piece| seconds(piece.end))
+    }
+}
+
 /// A word of the live text, where it lies in the recording in seconds from its start.
 #[derive(Debug, Clone, PartialEq)]
 struct Word {
@@ -165,7 +403,7 @@ struct Word {
 }
 
 /// The live text of one dictation as the windows heard it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Agreement {
     agreed: Vec<Word>,
     /// The end of the last agreed word, or the point up to which a long window agreed on the
@@ -173,36 +411,39 @@ struct Agreement {
     agreed_until: f64,
     /// The words of the last window after the agreed ones.
     tentative: Vec<Word>,
+    /// How much of the recording must follow the last word two windows in a row heard before it
+    /// is agreed on, so that a word the speaker may still be saying stays tentative.
+    settled_after: f64,
 }
 
 impl Agreement {
-    fn window_start(&self) -> f64 {
-        (self.agreed_until - LEFT).max(0.0)
-    }
-
-    /// Where a window ending at `end` starts; the tentative words it would leave out are agreed
-    /// on as they stand.
-    fn window_ending_at(&mut self, end: f64) -> f64 {
-        if end - LONGEST_WINDOW > self.agreed_until - LEFT {
-            let bound = end - LONGEST_WINDOW + LEFT;
-            let left_out = self
-                .tentative
-                .iter()
-                .take_while(|word| word.end <= bound)
-                .count();
-            let agreed_until = self
-                .tentative
-                .get(left_out.wrapping_sub(1))
-                .map_or(bound, |word| word.end);
-            self.agreed.extend(self.tentative.drain(..left_out));
-            self.agreed_until = self.agreed_until.max(agreed_until);
+    fn new(settled_after: f64) -> Self {
+        Self {
+            agreed: Vec::new(),
+            agreed_until: 0.0,
+            tentative: Vec::new(),
+            settled_after,
         }
-        self.window_start().max(end - LONGEST_WINDOW)
     }
 
-    /// Takes the words of a window ending at `end`: those that both it and the last window heard
-    /// after the agreed text are agreed on, its last word only once a second of the window
-    /// follows it.
+    /// Agrees on the recording up to `until` and on the tentative words in it as they stand.
+    fn leave_out(&mut self, until: f64) {
+        let left_out = self
+            .tentative
+            .iter()
+            .take_while(|word| word.end <= until)
+            .count();
+        let agreed_until = self
+            .tentative
+            .get(left_out.wrapping_sub(1))
+            .map_or(until, |word| word.end);
+        self.agreed.extend(self.tentative.drain(..left_out));
+        self.agreed_until = self.agreed_until.max(agreed_until);
+    }
+
+    /// Takes the words of a window cut when the recording reached `end`: those that both it and
+    /// the last window heard after the agreed text are agreed on, its last word only once
+    /// `settled_after` of the recording follows it.
     fn agree(&mut self, words: Vec<Word>, end: f64) -> LiveText {
         let mut heard: Vec<Word> = words
             .into_iter()
@@ -221,7 +462,7 @@ impl Agreement {
             .count();
         let agreeing = if heard
             .last()
-            .is_some_and(|last| end - last.end >= AFTER_LAST_WORD)
+            .is_some_and(|last| end - last.end >= self.settled_after)
         {
             common
         } else {
@@ -272,6 +513,10 @@ fn seconds(samples: usize) -> f64 {
     u32::try_from(samples).map_or(f64::MAX, f64::from) / f64::from(Recording::SAMPLE_RATE)
 }
 
+fn samples_in(duration: Duration) -> usize {
+    sample_at(duration.as_secs_f64())
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -285,13 +530,17 @@ fn sample_at(seconds: f64) -> usize {
 mod tests {
     use std::collections::VecDeque;
     use std::io::{self, Write};
+    use std::ops::Range;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{Agreement, TIMEOUTS, WindowedLiveServer, Word, normalised};
-    use crate::session::{LiveRecording, LiveServer, LiveText};
-    use crate::test_support::{FakeHttpServer, Request, decode, live_server_config};
+    use super::{Agreement, TIMEOUTS, Window, WindowedLiveServer, Word, normalised};
+    use crate::config::LiveServerConfig;
+    use crate::session::{LiveRecording, LiveServer, LiveText, SpeechDetector};
+    use crate::test_support::{
+        FakeHttpServer, FakeSpeechDetector, Request, decode, live_server_config, runs,
+    };
 
     const SECOND: usize = 16_000;
     const INTERVAL: Duration = Duration::from_millis(100);
@@ -373,11 +622,44 @@ mod tests {
     }
 
     fn live_server(url: &str, log: &Log) -> WindowedLiveServer {
-        WindowedLiveServer::with(
+        following(
             live_server_config(url, None, INTERVAL),
-            &TIMEOUTS,
-            Box::new(log.clone()),
+            Box::new(FakeSpeechDetector),
+            log,
         )
+    }
+
+    fn following(
+        config: LiveServerConfig,
+        detector: Box<dyn SpeechDetector>,
+        log: &Log,
+    ) -> WindowedLiveServer {
+        WindowedLiveServer::with(config, detector, &TIMEOUTS, Box::new(log.clone()))
+    }
+
+    fn with_lengths(url: &str, context: Duration, longest_window: Duration) -> LiveServerConfig {
+        LiveServerConfig {
+            context,
+            longest_window,
+            ..live_server_config(url, None, INTERVAL)
+        }
+    }
+
+    /// Hears speech in the samples of a [`Growing`] recording whose milliseconds lie in its ranges.
+    struct SpeechAt(Vec<(i16, i16)>);
+
+    impl SpeechDetector for SpeechAt {
+        fn segments(&self, samples: &[i16]) -> Vec<Range<usize>> {
+            runs(samples, |millisecond| {
+                self.0
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&millisecond))
+            })
+        }
+    }
+
+    fn hearing(config: LiveServerConfig, speech: &[(i16, i16)]) -> WindowedLiveServer {
+        following(config, Box::new(SpeechAt(speech.to_vec())), &Log::default())
     }
 
     /// A `verbose_json` answer with the words and their times in the window.
@@ -409,6 +691,22 @@ mod tests {
         let parts = request.multipart();
         let samples = decode(&parts.last().unwrap().data).samples;
         (samples[0], *samples.last().unwrap())
+    }
+
+    /// The stretches of the recording a request's window held, as the milliseconds of the first
+    /// and last sample of each.
+    fn pieces(request: &Request) -> Vec<(i16, i16)> {
+        let parts = request.multipart();
+        let mut pieces: Vec<(i16, i16)> = Vec::new();
+        for millisecond in decode(&parts.last().unwrap().data).samples {
+            match pieces.last_mut() {
+                Some((_, last)) if millisecond == *last || millisecond == *last + 1 => {
+                    *last = millisecond;
+                }
+                _ => pieces.push((millisecond, millisecond)),
+            }
+        }
+        pieces
     }
 
     fn requests(fake: &FakeHttpServer) -> Vec<Request> {
@@ -444,7 +742,7 @@ mod tests {
         assert_eq!(
             requests.iter().map(window).collect::<Vec<_>>(),
             [(0, 999), (0, 1999), (0, 2999)],
-            "each window starts two seconds before the agreed text ends, at the start at first"
+            "each window reaches back the context before the agreed text ends, to the start at first"
         );
         for request in &requests {
             assert_eq!(request.path, "/v1/audio/transcriptions");
@@ -578,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_starts_two_seconds_before_the_end_of_the_agreed_text() {
+    fn a_window_without_pauses_reaches_back_the_set_context_before_the_end_of_the_agreed_text() {
         let fake = FakeHttpServer::start(vec![
             answer(&[("eins", 0.5, 1.0), ("zwei", 1.5, 2.0), ("drei", 3.0, 3.5)]),
             answer(&[
@@ -591,7 +889,12 @@ mod tests {
         ]);
         let recording = Growing::new(&[4 * SECOND, 5 * SECOND, 6 * SECOND]);
 
-        live_server(&fake.url, &Log::default()).follow(&recording);
+        following(
+            with_lengths(&fake.url, Duration::from_secs(2), Duration::from_secs(15)),
+            Box::new(FakeSpeechDetector),
+            &Log::default(),
+        )
+        .follow(&recording);
 
         assert_eq!(
             requests(&fake).iter().map(window).collect::<Vec<_>>(),
@@ -611,7 +914,12 @@ mod tests {
         ]);
         let recording = Growing::new(&[10 * SECOND, 18 * SECOND]);
 
-        live_server(&fake.url, &Log::default()).follow(&recording);
+        following(
+            with_lengths(&fake.url, Duration::from_secs(2), Duration::from_secs(15)),
+            Box::new(FakeSpeechDetector),
+            &Log::default(),
+        )
+        .follow(&recording);
 
         assert_eq!(
             requests(&fake).iter().map(window).collect::<Vec<_>>(),
@@ -634,7 +942,12 @@ mod tests {
         ]);
         let recording = Growing::new(&[10 * SECOND, 18 * SECOND]);
 
-        live_server(&fake.url, &Log::default()).follow(&recording);
+        following(
+            with_lengths(&fake.url, Duration::from_secs(2), Duration::from_secs(15)),
+            Box::new(FakeSpeechDetector),
+            &Log::default(),
+        )
+        .follow(&recording);
 
         assert_eq!(
             requests(&fake).iter().map(window).collect::<Vec<_>>(),
@@ -662,7 +975,12 @@ mod tests {
         ]);
         let recording = Growing::new(&[10 * SECOND, 18 * SECOND]);
 
-        live_server(&fake.url, &Log::default()).follow(&recording);
+        following(
+            with_lengths(&fake.url, Duration::from_secs(2), Duration::from_secs(15)),
+            Box::new(FakeSpeechDetector),
+            &Log::default(),
+        )
+        .follow(&recording);
 
         assert_eq!(
             requests(&fake).iter().map(window).collect::<Vec<_>>(),
@@ -679,10 +997,10 @@ mod tests {
         let fake = FakeHttpServer::start(vec![answer(&[("Hallo", 0.1, 0.4)])]);
         let recording = Growing::new(&[SECOND]);
 
-        WindowedLiveServer::with(
+        following(
             live_server_config(&fake.url, Some("sk-live"), INTERVAL),
-            &TIMEOUTS,
-            Box::new(Log::default()),
+            Box::new(FakeSpeechDetector),
+            &Log::default(),
         )
         .follow(&recording);
 
@@ -739,6 +1057,200 @@ mod tests {
         assert_eq!(recording.shown(), []);
     }
 
+    #[test]
+    fn a_window_holds_only_the_speech_with_each_pause_shortened_to_four_tenths_of_a_second() {
+        let fake = FakeHttpServer::start(vec![answer(&[("Hallo", 0.2, 0.6)])]);
+        let recording = Growing::new(&[5 * SECOND]);
+
+        hearing(
+            live_server_config(&fake.url, None, INTERVAL),
+            &[(0, 1000), (3000, 4000), (4300, 5000)],
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(pieces).collect::<Vec<_>>(),
+            [vec![(0, 1199), (2800, 4999)]]
+        );
+    }
+
+    #[test]
+    fn a_window_reaches_back_the_set_speech_before_the_end_of_the_agreed_text_across_a_pause() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("eins", 0.2, 0.8), ("zwei", 1.5, 1.9)]),
+            answer(&[("eins", 0.2, 0.8), ("zwei", 1.5, 1.9), ("drei", 2.4, 2.8)]),
+            answer(&[("zwei", 0.5, 0.9), ("drei", 1.5, 1.9), ("vier", 2.0, 2.4)]),
+        ]);
+        let recording = Growing::new(&[
+            3500 * SECOND / 1000,
+            4500 * SECOND / 1000,
+            5500 * SECOND / 1000,
+        ]);
+
+        hearing(
+            with_lengths(&fake.url, Duration::from_secs(1), Duration::from_secs(15)),
+            &[(0, 1000), (3000, 5000)],
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(pieces).collect::<Vec<_>>(),
+            [
+                vec![(0, 1199), (2800, 3499)],
+                vec![(0, 1199), (2800, 4499)],
+                vec![(900, 1199), (2800, 5199)],
+            ]
+        );
+        assert_eq!(
+            recording.shown(),
+            [
+                live_text("", "eins zwei"),
+                live_text("eins zwei", "drei"),
+                live_text("eins zwei drei", "vier"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_holds_at_most_the_set_window_of_speech() {
+        let fake = FakeHttpServer::start(vec![answer(&[("drei", 1.0, 1.4)])]);
+        let recording = Growing::new(&[6500 * SECOND / 1000]);
+
+        hearing(
+            with_lengths(&fake.url, Duration::from_secs(1), Duration::from_secs(3)),
+            &[(0, 2000), (4000, 6000)],
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(pieces).collect::<Vec<_>>(),
+            [vec![(1600, 2199), (3800, 6199)]]
+        );
+    }
+
+    #[test]
+    fn no_window_goes_to_the_live_server_while_no_new_speech_came() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.2, 0.8)]),
+            answer(&[("Hallo", 0.2, 0.8)]),
+            answer(&[("Hallo", 0.2, 0.8)]),
+            answer(&[("Welt", 1.9, 2.3)]),
+            answer(&[("Welt", 1.9, 2.3)]),
+        ]);
+        let recording = Growing::new(&[
+            SECOND,
+            2 * SECOND,
+            3 * SECOND,
+            4 * SECOND,
+            5 * SECOND,
+            6 * SECOND,
+            7 * SECOND,
+        ]);
+
+        hearing(
+            live_server_config(&fake.url, None, INTERVAL),
+            &[(0, 1500), (5200, 7000)],
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(pieces).collect::<Vec<_>>(),
+            [
+                vec![(0, 999)],
+                vec![(0, 1699)],
+                vec![(0, 1699)],
+                vec![(0, 1699), (5000, 5999)],
+                vec![(0, 1699), (5000, 6999)],
+            ],
+            "windows at 1, 2 and 3 s, none in the pause once one held a second after its speech, \
+             then again at 6 and 7 s"
+        );
+        assert_eq!(
+            recording.shown(),
+            [
+                live_text("", "Hallo"),
+                live_text("Hallo", ""),
+                live_text("Hallo", "Welt"),
+                live_text("Hallo Welt", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_time_after_the_last_word_counts_in_the_recording_not_in_the_shortened_window() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.3, 0.9)]),
+            answer(&[("Hallo", 0.3, 0.9)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND]);
+
+        hearing(live_server_config(&fake.url, None, INTERVAL), &[(0, 1000)]).follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(pieces).collect::<Vec<_>>(),
+            [vec![(0, 999)], vec![(0, 1199)]]
+        );
+        assert_eq!(
+            recording.shown(),
+            [live_text("", "Hallo"), live_text("Hallo", "")]
+        );
+    }
+
+    #[test]
+    fn a_last_word_is_agreed_on_once_the_set_time_of_the_recording_follows_it() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.3, 0.9)]),
+            answer(&[("Hallo", 0.3, 0.9)]),
+        ]);
+        let recording = Growing::new(&[SECOND, SECOND + SECOND / 2]);
+
+        hearing(
+            LiveServerConfig {
+                settled_after: Duration::from_millis(500),
+                ..live_server_config(&fake.url, None, INTERVAL)
+            },
+            &[(0, 1000)],
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            recording.shown(),
+            [live_text("", "Hallo"), live_text("Hallo", "")]
+        );
+    }
+
+    #[test]
+    fn a_window_the_live_server_failed_on_is_sent_again_after_the_speech_ended() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.3, 0.9)]),
+            (503, "loading".to_owned()),
+            answer(&[("Hallo", 0.3, 0.9)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND, 3 * SECOND, 4 * SECOND]);
+
+        hearing(live_server_config(&fake.url, None, INTERVAL), &[(0, 1000)]).follow(&recording);
+
+        assert_eq!(requests(&fake).len(), 3);
+        assert_eq!(
+            recording.shown(),
+            [live_text("", "Hallo"), live_text("Hallo", "")]
+        );
+    }
+
+    #[test]
+    fn a_time_in_the_window_lies_where_its_piece_lies_in_the_recording() {
+        let window = Window {
+            samples: Vec::new(),
+            pieces: vec![0..SECOND, 5 * SECOND..6 * SECOND],
+            end: 6 * SECOND,
+        };
+
+        assert!((window.in_recording(0.5) - 0.5).abs() < 1e-9);
+        assert!((window.in_recording(1.0) - 1.0).abs() < 1e-9);
+        assert!((window.in_recording(1.25) - 5.25).abs() < 1e-9);
+        assert!((window.in_recording(3.0) - 6.0).abs() < 1e-9);
+    }
+
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word {
             text: text.to_owned(),
@@ -749,7 +1261,7 @@ mod tests {
 
     #[test]
     fn a_last_word_less_than_a_second_before_the_end_of_the_window_stays_tentative() {
-        let mut agreement = Agreement::default();
+        let mut agreement = Agreement::new(1.0);
         agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.0);
 
         let agreed = agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.9);
@@ -759,7 +1271,7 @@ mod tests {
 
     #[test]
     fn windows_agree_up_to_their_first_difference() {
-        let mut agreement = Agreement::default();
+        let mut agreement = Agreement::new(1.0);
         agreement.agree(
             vec![
                 word("eins", 0.0, 0.5),
@@ -795,7 +1307,7 @@ mod tests {
 
     #[test]
     fn a_word_heard_again_at_the_seam_of_the_agreed_text_is_dropped() {
-        let mut agreement = Agreement::default();
+        let mut agreement = Agreement::new(1.0);
         agreement.agree(
             vec![
                 word("eins", 0.0, 0.5),
@@ -827,7 +1339,7 @@ mod tests {
 
     #[test]
     fn a_word_whose_middle_lies_in_the_agreed_text_is_left_out() {
-        let mut agreement = Agreement::default();
+        let mut agreement = Agreement::new(1.0);
         agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.5);
         agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.5);
 
