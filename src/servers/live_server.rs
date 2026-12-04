@@ -15,7 +15,7 @@ use crate::session::{LiveRecording, LiveServer, LiveText, Recording};
 /// How far before the end of the agreed text a window starts, so that a word the last window
 /// cut off is heard whole.
 const LEFT: f64 = 2.0;
-/// Keeps a request as costly at the end of a long dictation as at its start.
+/// Keeps a request's cost from growing with the length of the dictation.
 const LONGEST_WINDOW: f64 = 15.0;
 /// A window's first word that repeats the last agreed one and starts this soon after the agreed
 /// text's end is that word heard again.
@@ -100,6 +100,9 @@ impl WindowedLiveServer {
             .map_err(|error| format!("its answer cannot be read: {error}"))?;
         let answer: Answer = serde_json::from_str(&answer)
             .map_err(|error| format!("its answer holds no words with their times: {error}"))?;
+        if answer.words.is_empty() && !answer.text.trim().is_empty() {
+            return Err("its answer has text but no word times".to_owned());
+        }
         Ok(answer
             .words
             .into_iter()
@@ -153,6 +156,8 @@ impl LiveServer for WindowedLiveServer {
 
 #[derive(Deserialize)]
 struct Answer {
+    #[serde(default)]
+    text: String,
     words: Vec<AnswerWord>,
 }
 
@@ -249,8 +254,8 @@ impl Agreement {
     }
 }
 
-/// A word as two windows are compared by: its letters, digits and apostrophes in lower case,
-/// a hyphen or other punctuation splitting it.
+/// A word as two windows are compared by: its letters, digits, underscores and ASCII
+/// apostrophes in lower case, any other character splitting it.
 fn normalised(word: &str) -> Vec<String> {
     word.to_lowercase()
         .chars()
@@ -301,7 +306,8 @@ mod tests {
     struct Growing {
         lengths: Mutex<VecDeque<usize>>,
         length: Mutex<usize>,
-        asked: Mutex<Vec<Instant>>,
+        /// Each wait's `until` and when it ended.
+        waits: Mutex<Vec<(Instant, Instant)>>,
         shown: Mutex<Vec<LiveText>>,
     }
 
@@ -310,7 +316,7 @@ mod tests {
             Self {
                 lengths: Mutex::new(lengths.iter().copied().collect()),
                 length: Mutex::new(0),
-                asked: Mutex::default(),
+                waits: Mutex::default(),
                 shown: Mutex::default(),
             }
         }
@@ -326,13 +332,13 @@ mod tests {
 
     impl LiveRecording for Growing {
         fn recorded(&self, from: usize) -> Option<Vec<i16>> {
-            self.asked.lock().unwrap().push(Instant::now());
             let length = *self.length.lock().unwrap();
             Some((from.min(length)..length).map(millisecond_of).collect())
         }
 
         fn records_until(&self, until: Instant) -> bool {
             thread::sleep(until.saturating_duration_since(Instant::now()));
+            self.waits.lock().unwrap().push((until, Instant::now()));
             match self.lengths.lock().unwrap().pop_front() {
                 Some(length) => {
                     *self.length.lock().unwrap() = length;
@@ -454,14 +460,26 @@ mod tests {
         for request in &requests {
             assert_eq!(request.path, "/v1/audio/transcriptions");
             assert_eq!(request.header("authorization"), None);
-            let names: Vec<(String, Vec<u8>)> = request
-                .multipart()
+            let parts = request.multipart();
+            assert_eq!(
+                parts
+                    .iter()
+                    .map(|part| part.name.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "model",
+                    "response_format",
+                    "timestamp_granularities[]",
+                    "file"
+                ]
+            );
+            let fields: Vec<(String, Vec<u8>)> = parts
                 .into_iter()
                 .map(|part| (part.name, part.data))
                 .take(3)
                 .collect();
             assert_eq!(
-                names,
+                fields,
                 [
                     (
                         "model".to_owned(),
@@ -472,11 +490,50 @@ mod tests {
                 ]
             );
         }
-        let asked = recording.asked.lock().unwrap().clone();
-        assert!(asked[0] - started >= INTERVAL, "{:?}", asked[0] - started);
-        for pair in asked.windows(2) {
-            assert!(pair[1] - pair[0] >= INTERVAL, "{:?}", pair[1] - pair[0]);
+        let mut since = started;
+        for (until, woke) in recording.waits.lock().unwrap().clone() {
+            assert!(
+                (INTERVAL..INTERVAL + INTERVAL / 2).contains(&(until - since)),
+                "{:?}",
+                until - since
+            );
+            since = woke;
         }
+    }
+
+    #[test]
+    fn a_live_text_that_did_not_change_is_not_shown_again() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.1, 0.4)]),
+            answer(&[("Hallo", 0.1, 0.4)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND]);
+
+        live_server(&fake.url, &Log::default()).follow(&recording);
+
+        assert_eq!(requests(&fake).len(), 2);
+        assert_eq!(recording.shown(), [live_text("", "Hallo")]);
+    }
+
+    #[test]
+    fn an_answer_with_text_but_no_word_times_is_a_failure() {
+        let fake = FakeHttpServer::start(vec![(
+            200,
+            r#"{"text":"Hallo Welt","words":[]}"#.to_owned(),
+        )]);
+        let log = Log::default();
+        let recording = Growing::new(&[SECOND]);
+
+        live_server(&fake.url, &log).follow(&recording);
+
+        assert_eq!(recording.shown(), []);
+        assert_eq!(
+            log.lines(),
+            [
+                "copper-dictate: the live server failed, and the live preview of this dictation goes \
+              on without logging its failures again: its answer has text but no word times"
+            ]
+        );
     }
 
     #[test]
