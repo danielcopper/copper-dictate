@@ -514,6 +514,21 @@ mod tests {
     }
 
     #[test]
+    fn a_window_without_words_is_no_failure() {
+        let fake = FakeHttpServer::start(vec![
+            (200, r#"{"text":"","words":[]}"#.to_owned()),
+            answer(&[("Hallo", 0.1, 0.4)]),
+        ]);
+        let log = Log::default();
+        let recording = Growing::new(&[SECOND, 2 * SECOND]);
+
+        live_server(&fake.url, &log).follow(&recording);
+
+        assert_eq!(log.lines(), Vec::<String>::new());
+        assert_eq!(recording.shown(), [live_text("", "Hallo")]);
+    }
+
+    #[test]
     fn a_window_starts_two_seconds_before_the_end_of_the_agreed_text() {
         let fake = FakeHttpServer::start(vec![
             answer(&[("eins", 0.5, 1.0), ("zwei", 1.5, 2.0), ("drei", 3.0, 3.5)]),
