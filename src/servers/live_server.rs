@@ -32,7 +32,8 @@ const TIMEOUTS: Timeouts = Timeouts {
 };
 
 /// A transcription endpoint the client sends windows of the recording to, at the interval and
-/// one at a time, keeping the part two windows in a row agree on.
+/// one at a time; the agreed text holds the words two windows in a row agree on and those that
+/// no longer fit in a window.
 pub(crate) struct WindowedLiveServer {
     agent: Agent,
     config: LiveServerConfig,

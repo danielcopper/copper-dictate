@@ -52,9 +52,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   dictation
 - **Live preview** — with a self-hosted live server configured (Parakeet TDT v3 on NeMo-Speech.cpp, see
   [Live server](#live-server)), the client sends it a window of the recording at the set interval (`interval_ms`, one
-  second by default), and the overlay shows the agreed text, the words two windows agree on, in white and the tentative
-  text, the newest words, in grey, up to three lines above the wave; the live text is never inserted, and a live server
-  that fails or cannot be reached leaves the overlay showing the recording alone
+  second by default), and the overlay shows the agreed text, the words two windows agree on or that no longer fit in a
+  15-second window, in white and the tentative text, the newest words, in grey, up to three lines above the wave; the
+  live text is never inserted, and while the live server fails or cannot be reached, the overlay keeps the live text it
+  shows, or shows the recording alone before the first words
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
