@@ -5,7 +5,7 @@ use ureq::Agent;
 
 use crate::audio::wav;
 use crate::config::FinalServerConfig;
-use crate::servers::{self, AgentTimeouts};
+use crate::servers::{self, AgentTimeouts, PostFailure};
 use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
@@ -20,9 +20,7 @@ pub(crate) struct HttpFinalServer {
 }
 
 struct Timeouts {
-    connect: Duration,
-    write: Duration,
-    body: Duration,
+    agent: AgentTimeouts,
     /// The unit of the answer bound; tests shorten it.
     answer_second: Duration,
 }
@@ -31,9 +29,11 @@ struct Timeouts {
 // an answer body that takes longer than a minute; the wait for the answer, which a slow
 // server spends transcribing, grows with the recording instead (`answer_seconds`).
 const TIMEOUTS: Timeouts = Timeouts {
-    connect: Duration::from_secs(10),
-    write: Duration::from_secs(60),
-    body: Duration::from_secs(60),
+    agent: AgentTimeouts {
+        connect: Duration::from_secs(10),
+        write: Duration::from_secs(60),
+        body: Duration::from_secs(60),
+    },
     answer_second: Duration::from_secs(1),
 };
 
@@ -48,13 +48,8 @@ impl HttpFinalServer {
     }
 
     fn with_timeouts(config: FinalServerConfig, timeouts: &Timeouts) -> Self {
-        let agent = servers::agent(&AgentTimeouts {
-            connect: timeouts.connect,
-            write: timeouts.write,
-            body: timeouts.body,
-        });
         Self {
-            agent,
+            agent: servers::agent(&timeouts.agent),
             config,
             answer_second: timeouts.answer_second,
         }
@@ -83,35 +78,27 @@ impl FinalServer for HttpFinalServer {
                 .as_deref()
                 .map(|prompt| ("prompt", prompt)),
         );
-        let (content_type, body) = servers::multipart(&fields, &wav);
-        let mut request = self
-            .agent
-            .post(self.config.endpoint.clone())
-            .header("Content-Type", content_type);
-        if let Some(key) = &self.config.api_key {
-            request = request.header("Authorization", key.bearer());
-        }
         let seconds = answer_seconds(self.config.answer_timeout, recording.samples.len());
         let bound = self
             .answer_second
             .saturating_mul(u32::try_from(seconds).unwrap_or(u32::MAX));
-        let request = request.config().timeout_recv_response(Some(bound)).build();
-        let mut response = match request.send(&body[..]) {
-            Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse)) => {
-                return Err(ServerFailure::NoAnswer { seconds }.into());
+        let answer = servers::post_recording(
+            &self.agent,
+            &self.config.endpoint,
+            self.config.api_key.as_ref(),
+            &fields,
+            &wav,
+            |config| config.timeout_recv_response(Some(bound)),
+        )
+        .map_err(|failure| match failure {
+            PostFailure::Send(ureq::Error::Timeout(ureq::Timeout::RecvResponse)) => {
+                ServerFailure::NoAnswer { seconds }
             }
-            result => result.map_err(|error| unreachable(&error))?,
-        };
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ServerFailure::Status {
-                status: status.as_u16(),
-                answer: servers::error_answer(response.body_mut()),
+            PostFailure::Send(error) => unreachable(&error),
+            PostFailure::Status { status, answer } => ServerFailure::Status { status, answer },
+            PostFailure::Read(error) => {
+                ServerFailure::NoText(format!("the answer cannot be read: {error}"))
             }
-            .into());
-        }
-        let answer = response.body_mut().read_to_string().map_err(|error| {
-            ServerFailure::NoText(format!("the answer cannot be read: {error}"))
         })?;
         let transcription: Transcription = serde_json::from_str(&answer)
             .map_err(|error| ServerFailure::NoText(error.to_string()))?;
@@ -132,6 +119,7 @@ mod tests {
 
     use super::{HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds};
     use crate::config;
+    use crate::servers::AgentTimeouts;
     use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
     use crate::test_support::{
         Decoded, FakeHttpServer, HttpAnswer, Part, Request, TempDir, decode, final_server_config,
@@ -451,7 +439,10 @@ mod tests {
             thread::sleep(Duration::from_secs(30));
         });
         let timeouts = Timeouts {
-            write: SHORT,
+            agent: AgentTimeouts {
+                write: SHORT,
+                ..TIMEOUTS.agent
+            },
             ..TIMEOUTS
         };
 
@@ -482,7 +473,10 @@ mod tests {
             thread::sleep(Duration::from_secs(30));
         });
         let timeouts = Timeouts {
-            body: SHORT,
+            agent: AgentTimeouts {
+                body: SHORT,
+                ..TIMEOUTS.agent
+            },
             ..TIMEOUTS
         };
 

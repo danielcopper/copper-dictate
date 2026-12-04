@@ -5,13 +5,16 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ureq::config::ConfigBuilder;
+use ureq::http::Uri;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::typestate::{RequestScope, WithBody};
 use ureq::{Agent, Body};
+
+use crate::config::ApiKey;
 
 const ERROR_ANSWER_LIMIT: usize = 1000;
 
-/// The timeouts that end a connection that does not open, a server that stops reading the
-/// request and an answer body that stops coming.
 pub(crate) struct AgentTimeouts {
     pub(crate) connect: Duration,
     pub(crate) write: Duration,
@@ -38,7 +41,49 @@ pub(crate) fn agent(timeouts: &AgentTimeouts) -> Agent {
         .new_agent()
 }
 
-pub(crate) fn error_answer(body: &mut Body) -> String {
+pub(crate) enum PostFailure {
+    /// The request did not get through, or its answer did not come in time.
+    Send(ureq::Error),
+    Status {
+        status: u16,
+        answer: String,
+    },
+    Read(ureq::Error),
+}
+
+pub(crate) fn post_recording(
+    agent: &Agent,
+    endpoint: &Uri,
+    api_key: Option<&ApiKey>,
+    fields: &[(&str, &str)],
+    wav: &[u8],
+    timeout: impl FnOnce(ConfigBuilder<RequestScope<WithBody>>) -> ConfigBuilder<RequestScope<WithBody>>,
+) -> Result<String, PostFailure> {
+    let (content_type, body) = multipart(fields, wav);
+    let mut request = agent
+        .post(endpoint.clone())
+        .header("Content-Type", content_type);
+    if let Some(key) = api_key {
+        request = request.header("Authorization", key.bearer());
+    }
+    let mut response = timeout(request.config())
+        .build()
+        .send(&body[..])
+        .map_err(PostFailure::Send)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(PostFailure::Status {
+            status: status.as_u16(),
+            answer: error_answer(response.body_mut()),
+        });
+    }
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(PostFailure::Read)
+}
+
+fn error_answer(body: &mut Body) -> String {
     let mut bytes = Vec::new();
     let mut reader = body.as_reader().take(ERROR_ANSWER_LIMIT as u64 + 1);
     if let Err(error) = reader.read_to_end(&mut bytes) {
@@ -53,7 +98,7 @@ pub(crate) fn error_answer(body: &mut Body) -> String {
     answer
 }
 
-pub(crate) fn multipart(fields: &[(&str, &str)], wav: &[u8]) -> (String, Vec<u8>) {
+fn multipart(fields: &[(&str, &str)], wav: &[u8]) -> (String, Vec<u8>) {
     let mut contents: Vec<&[u8]> = fields.iter().map(|(_, value)| value.as_bytes()).collect();
     contents.push(wav);
     let boundary = boundary_absent_from(&contents);

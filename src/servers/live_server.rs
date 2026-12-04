@@ -9,7 +9,7 @@ use ureq::Agent;
 use crate::audio::wav;
 use crate::config::LiveServerConfig;
 use crate::log;
-use crate::servers::{self, AgentTimeouts};
+use crate::servers::{self, AgentTimeouts, PostFailure};
 use crate::session::{LiveRecording, LiveServer, LiveText, Recording};
 
 /// How far before the end of the agreed text a window starts, so that a word the last window
@@ -65,39 +65,23 @@ impl WindowedLiveServer {
 
     fn transcribe(&self, window: &[i16], offset: f64) -> Result<Vec<Word>, String> {
         let wav = wav::encode(window).map_err(|error| error.to_string())?;
-        let (content_type, body) = servers::multipart(
+        let answer = servers::post_recording(
+            &self.agent,
+            &self.config.endpoint,
+            self.config.api_key.as_ref(),
             &[
                 ("model", &self.config.model),
                 ("response_format", "verbose_json"),
                 ("timestamp_granularities[]", "word"),
             ],
             &wav,
-        );
-        let mut request = self
-            .agent
-            .post(self.config.endpoint.clone())
-            .header("Content-Type", content_type);
-        if let Some(key) = &self.config.api_key {
-            request = request.header("Authorization", key.bearer());
-        }
-        let mut response = request
-            .config()
-            .timeout_global(Some(self.request_timeout))
-            .build()
-            .send(&body[..])
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!(
-                "it answered {}: {}",
-                status.as_u16(),
-                servers::error_answer(response.body_mut())
-            ));
-        }
-        let answer = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("its answer cannot be read: {error}"))?;
+            |config| config.timeout_global(Some(self.request_timeout)),
+        )
+        .map_err(|failure| match failure {
+            PostFailure::Send(error) => error.to_string(),
+            PostFailure::Status { status, answer } => format!("it answered {status}: {answer}"),
+            PostFailure::Read(error) => format!("its answer cannot be read: {error}"),
+        })?;
         let answer: Answer = serde_json::from_str(&answer)
             .map_err(|error| format!("its answer holds no words with their times: {error}"))?;
         if answer.words.is_empty() && !answer.text.trim().is_empty() {
