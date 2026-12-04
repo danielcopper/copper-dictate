@@ -1,0 +1,260 @@
+use std::ops::Range;
+use std::time::Duration;
+
+use super::agreement::Agreement;
+use crate::config::LiveServerConfig;
+use crate::session::{Recording, SpeechDetector};
+
+/// The recorded sound a window keeps before and after each stretch of speech, so that a pause in
+/// it lasts at most twice as long.
+const PAD: usize = Recording::SAMPLE_RATE as usize / 5;
+/// How far before the end of the recording the speech detection may still change what it found.
+const DETECTION_LAG: usize = Recording::SAMPLE_RATE as usize / 2;
+
+/// The configuration's lengths in samples.
+pub(super) struct Lengths {
+    pub(super) context: usize,
+    pub(super) longest_window: usize,
+    pub(super) settled_after: usize,
+}
+
+impl Lengths {
+    pub(super) fn of(config: &LiveServerConfig) -> Self {
+        Self {
+            context: samples_in(config.context),
+            longest_window: samples_in(config.longest_window),
+            settled_after: samples_in(config.settled_after),
+        }
+    }
+}
+
+/// The recording of a dictation as far as the live client took it, and the speech found in it.
+#[derive(Default)]
+pub(super) struct Speech {
+    /// The samples from `kept_from` on.
+    samples: Vec<i16>,
+    kept_from: usize,
+    /// The stretches of speech the detection no longer changes.
+    settled: Vec<Range<usize>>,
+    /// The stretches of speech after the settled ones, which the next look may still change.
+    recent: Vec<Range<usize>>,
+    /// Where the next look starts: in a pause after the settled speech.
+    detect_from: usize,
+    /// Where the last window started.
+    window_from: Option<usize>,
+}
+
+impl Speech {
+    pub(super) fn len(&self) -> usize {
+        self.kept_from + self.samples.len()
+    }
+
+    pub(super) fn take(&mut self, samples: Vec<i16>, detector: &dyn SpeechDetector) {
+        self.samples.extend(samples);
+        let from = self.detect_from;
+        let length = self.len();
+        let found: Vec<Range<usize>> = detector
+            .segments(
+                self.samples
+                    .get(from.saturating_sub(self.kept_from)..)
+                    .unwrap_or_default(),
+            )
+            .into_iter()
+            .map(|segment| from + segment.start..(from + segment.end).min(length))
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let settling = length.saturating_sub(DETECTION_LAG);
+        let settled = found
+            .iter()
+            .take_while(|segment| segment.end <= settling)
+            .count();
+        let (settled, recent) = found.split_at(settled);
+        self.settled.extend_from_slice(settled);
+        self.recent = recent.to_vec();
+        self.detect_from = if self.recent.is_empty() {
+            settling.max(from)
+        } else {
+            self.settled
+                .last()
+                .map_or(from, |segment| segment.end.max(from))
+        };
+        let needed = self.window_from.unwrap_or_else(|| {
+            self.settled
+                .first()
+                .or(self.recent.first())
+                .map_or(self.detect_from, |segment| segment.start)
+        });
+        self.keep_from(needed.min(self.detect_from).saturating_sub(PAD));
+    }
+
+    fn keep_from(&mut self, from: usize) {
+        if from > self.kept_from {
+            self.samples
+                .drain(..(from - self.kept_from).min(self.samples.len()));
+            self.kept_from = from;
+        }
+    }
+
+    pub(super) fn last_end(&self) -> Option<usize> {
+        self.recent
+            .last()
+            .or(self.settled.last())
+            .map(|segment| segment.end)
+    }
+
+    /// The speech with the recorded sound around each stretch of it, merged where they meet.
+    fn spans(&self) -> Vec<Range<usize>> {
+        let length = self.len();
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        for segment in self.settled.iter().chain(&self.recent) {
+            let start = segment.start.saturating_sub(PAD);
+            let end = (segment.end + PAD).min(length);
+            match spans.last_mut() {
+                Some(span) if start <= span.end => span.end = span.end.max(end),
+                _ => spans.push(start..end),
+            }
+        }
+        spans
+    }
+
+    /// The speech from `context` of it before the end of the agreed text to its end, at most
+    /// `longest_window` of it; the tentative words a longer one would hold are agreed on as they
+    /// stand.
+    pub(super) fn window(
+        &mut self,
+        agreement: &mut Agreement,
+        lengths: &Lengths,
+    ) -> Option<Window> {
+        let spans = self.spans();
+        let end = spans.last()?.end;
+        let longest = back(&spans, end, lengths.longest_window);
+        let context_start = |agreement: &Agreement| {
+            back(&spans, sample_at(agreement.agreed_until), lengths.context)
+        };
+        if speech_between(&spans, context_start(agreement)..longest) > 0 {
+            agreement.leave_out(seconds(forward(&spans, longest, lengths.context)));
+        }
+        let start = context_start(agreement).max(longest).max(self.kept_from);
+        let pieces: Vec<Range<usize>> = spans
+            .iter()
+            .map(|span| span.start.max(start)..span.end)
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        self.window_from = Some(pieces.first()?.start);
+        let samples = pieces
+            .iter()
+            .flat_map(|piece| {
+                self.samples
+                    .get(piece.start - self.kept_from..piece.end - self.kept_from)
+                    .unwrap_or_default()
+            })
+            .copied()
+            .collect();
+        Some(Window {
+            samples,
+            pieces,
+            end: self.len(),
+        })
+    }
+}
+
+/// The point `amount` samples of the spans before `to`, or the start of the first span when they
+/// hold less.
+fn back(spans: &[Range<usize>], to: usize, amount: usize) -> usize {
+    let mut left = amount;
+    for span in spans.iter().rev().filter(|span| span.start < to) {
+        let end = span.end.min(to);
+        if end - span.start >= left {
+            return end - left;
+        }
+        left -= end - span.start;
+    }
+    spans.first().map_or(to, |span| span.start.min(to))
+}
+
+/// The point `amount` samples of the spans after `from`, or the end of the last span when they
+/// hold less.
+fn forward(spans: &[Range<usize>], from: usize, amount: usize) -> usize {
+    let mut left = amount;
+    for span in spans.iter().filter(|span| span.end > from) {
+        let start = span.start.max(from);
+        if span.end - start >= left {
+            return start + left;
+        }
+        left -= span.end - start;
+    }
+    spans.last().map_or(from, |span| span.end.max(from))
+}
+
+fn speech_between(spans: &[Range<usize>], between: Range<usize>) -> usize {
+    spans
+        .iter()
+        .map(|span| {
+            span.end
+                .min(between.end)
+                .saturating_sub(span.start.max(between.start))
+        })
+        .sum()
+}
+
+/// The speech of the recording one request sends, its pauses shortened.
+pub(super) struct Window {
+    pub(super) samples: Vec<i16>,
+    /// The stretches of the recording the samples hold, in order.
+    pieces: Vec<Range<usize>>,
+    /// The recording's length when the window was cut.
+    pub(super) end: usize,
+}
+
+impl Window {
+    /// Where a time in the window lies in the recording, both in seconds.
+    pub(super) fn in_recording(&self, time: f64) -> f64 {
+        let mut left = time.max(0.0);
+        for piece in &self.pieces {
+            let length = seconds(piece.len());
+            if left <= length {
+                return seconds(piece.start) + left;
+            }
+            left -= length;
+        }
+        self.pieces.last().map_or(0.0, |piece| seconds(piece.end))
+    }
+}
+
+pub(super) fn seconds(samples: usize) -> f64 {
+    u32::try_from(samples).map_or(f64::MAX, f64::from) / f64::from(Recording::SAMPLE_RATE)
+}
+
+fn samples_in(duration: Duration) -> usize {
+    sample_at(duration.as_secs_f64())
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the seconds are clamped to zero and lie within a recording of at most hours"
+)]
+fn sample_at(seconds: f64) -> usize {
+    (seconds.max(0.0) * f64::from(Recording::SAMPLE_RATE)).round() as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Window;
+
+    const SECOND: usize = 16_000;
+
+    #[test]
+    fn a_time_in_the_window_lies_where_its_piece_lies_in_the_recording() {
+        let window = Window {
+            samples: Vec::new(),
+            pieces: vec![0..SECOND, 5 * SECOND..6 * SECOND],
+            end: 6 * SECOND,
+        };
+
+        assert!((window.in_recording(0.5) - 0.5).abs() < 1e-9);
+        assert!((window.in_recording(1.0) - 1.0).abs() < 1e-9);
+        assert!((window.in_recording(1.25) - 5.25).abs() < 1e-9);
+        assert!((window.in_recording(3.0) - 6.0).abs() < 1e-9);
+    }
+}

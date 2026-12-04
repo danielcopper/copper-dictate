@@ -60,18 +60,20 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   errors) · **Coverage** `mise run coverage` → `lcov.info`.
 - **Layout** by role, in one binary crate: `src/session.rs` is the core; `src/audio/` the audio source, the speech
   detection and the kept recording of a failed dictation; `src/servers/` the server clients (the final server's, and the
-  live server's with the agreement of its windows); `src/daemon.rs` the daemon, with `daemon/protocol.rs` (the socket
-  path and the one-JSON-message-per-line framing, for the socket and the overlay's standard input), `daemon/client.rs`
-  (the client of `toggle`, `cancel` and `retry`) and `daemon/overlay.rs` (the overlay process the daemon starts and
-  feeds); `config.rs`, `xdg.rs` and `log.rs` (every log line, which adds the `copper-dictate:` prefix) at the top;
-  `src/platform/` the platform parts (today the insertion on KDE Plasma, which `platform/kde.rs` puts together from
-  `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in
-  `notifications.rs`; the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts together from `lines.rs`,
-  `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on
-  KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in `shortcuts.rs` and the
-  autostart's unit in `autostart.rs`). A directory's module is the file beside it (`audio.rs` next to `audio/`), never a
-  `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules. Beside the
-  crate, `deploy/live-server/` is the live server's reference deployment (Dockerfile, compose file and its start step).
+  live server's, which `servers/live_server.rs` puts together from the windows of the recording's speech in `window.rs`
+  and their agreement in `agreement.rs` in `servers/live_server/`); `src/daemon.rs` the daemon, with
+  `daemon/protocol.rs` (the socket path and the one-JSON-message-per-line framing, for the socket and the overlay's
+  standard input), `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and `daemon/overlay.rs` (the
+  overlay process the daemon starts and feeds); `config.rs`, `xdg.rs` and `log.rs` (every log line, which adds the
+  `copper-dictate:` prefix) at the top; `src/platform/` the platform parts (today the insertion on KDE Plasma, which
+  `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside
+  it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts
+  together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup
+  of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in
+  `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module is the file beside it (`audio.rs`
+  next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs
+  the modules. Beside the crate, `deploy/live-server/` is the live server's reference deployment (Dockerfile, compose
+  file and its start step).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
