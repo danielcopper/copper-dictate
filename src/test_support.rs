@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use std::{fs, process};
 
 use crate::audio::microphone;
-use crate::config::{ApiKey, FinalServerConfig};
+use crate::config::{ApiKey, FinalServerConfig, LiveServerConfig, LiveServerKind};
 use crate::session::{
     AudioSource, BoxError, Capture, Copying, Failure, FinalServer, Insertion, KeptRecording,
     NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
@@ -318,6 +318,20 @@ pub(crate) fn final_server_config(url: &str, api_key: Option<&str>) -> FinalServ
         api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
         vocabulary_prompt: None,
         answer_timeout: Duration::from_secs(30),
+    }
+}
+
+pub(crate) fn live_server_config(
+    url: &str,
+    api_key: Option<&str>,
+    interval: Duration,
+) -> LiveServerConfig {
+    LiveServerConfig {
+        kind: LiveServerKind::Transcription,
+        endpoint: url.parse().unwrap(),
+        model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
+        api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
+        interval,
     }
 }
 

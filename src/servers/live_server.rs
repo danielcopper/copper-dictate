@@ -278,9 +278,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{Agreement, TIMEOUTS, WindowedLiveServer, Word, normalised};
-    use crate::config::{ApiKey, LiveServerConfig, LiveServerKind};
     use crate::session::{LiveRecording, LiveServer, LiveText};
-    use crate::test_support::{FakeHttpServer, Request, decode};
+    use crate::test_support::{FakeHttpServer, Request, decode, live_server_config};
 
     const SECOND: usize = 16_000;
     const INTERVAL: Duration = Duration::from_millis(100);
@@ -361,18 +360,12 @@ mod tests {
         }
     }
 
-    fn config(url: &str, api_key: Option<&str>) -> LiveServerConfig {
-        LiveServerConfig {
-            kind: LiveServerKind::Transcription,
-            endpoint: url.parse().unwrap(),
-            model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
-            api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
-            interval: INTERVAL,
-        }
-    }
-
     fn live_server(url: &str, log: &Log) -> WindowedLiveServer {
-        WindowedLiveServer::with(config(url, None), &TIMEOUTS, Box::new(log.clone()))
+        WindowedLiveServer::with(
+            live_server_config(url, None, INTERVAL),
+            &TIMEOUTS,
+            Box::new(log.clone()),
+        )
     }
 
     /// A `verbose_json` answer with the words and their times in the window.
@@ -623,7 +616,7 @@ mod tests {
         let recording = Growing::new(&[SECOND]);
 
         WindowedLiveServer::with(
-            config(&fake.url, Some("sk-live")),
+            live_server_config(&fake.url, Some("sk-live"), INTERVAL),
             &TIMEOUTS,
             Box::new(Log::default()),
         )

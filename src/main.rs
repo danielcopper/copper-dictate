@@ -195,14 +195,13 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::Receiver;
     use std::thread;
 
     use super::{Cli, session};
     use crate::audio::kept::KeptFile;
-    use crate::config::{
-        self, Config, InsertionConfig, LiveServerConfig, LiveServerKind, NotificationConfig,
-    };
+    use crate::config::{self, Config, InsertionConfig, NotificationConfig};
     use crate::daemon::overlay::OverlayProcess;
     use crate::daemon::protocol::Request;
     use crate::daemon::{self, client};
@@ -214,7 +213,7 @@ mod tests {
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
         FakeNotifier, FakeOverlay, Notice, TempDir, Watched, decode, final_server_config,
-        quiet_noise, source_files, speech_clip, wait_until,
+        live_server_config, quiet_noise, source_files, speech_clip, wait_until,
     };
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
@@ -366,15 +365,7 @@ mod tests {
         }
     }
 
-    fn live_server_config(url: &str) -> LiveServerConfig {
-        LiveServerConfig {
-            kind: LiveServerKind::Transcription,
-            endpoint: url.parse().unwrap(),
-            model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
-            api_key: None,
-            interval: Duration::from_millis(20),
-        }
-    }
+    const LIVE_INTERVAL: Duration = Duration::from_millis(20);
 
     /// A session of the daemon whose final texts and overlay events the test sees.
     fn overlaid_session(
@@ -416,7 +407,7 @@ mod tests {
             r#"{"text":"live","words":[{"word":"live","start":0.1,"end":0.4}]}"#.to_owned(),
         )]);
         let mut config = config(&final_server.url, Duration::from_secs(3600));
-        config.live_server = Some(live_server_config(&live_server.url));
+        config.live_server = Some(live_server_config(&live_server.url, None, LIVE_INTERVAL));
         let (session, insertion, overlay, _events) = overlaid_session(config);
 
         session.toggle();
@@ -452,14 +443,31 @@ mod tests {
     fn with_the_live_server_unreachable_the_dictation_inserts_its_final_text_and_the_overlay_shows_only_the_recording_state()
      {
         let final_server = FakeHttpServer::start(vec![(200, r#"{"text":"final"}"#.to_owned())]);
+        let live_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_url = format!(
+            "http://{}/v1/audio/transcriptions",
+            live_server.local_addr().unwrap()
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        thread::spawn(move || {
+            for connection in live_server.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(connection);
+            }
+        });
         let mut config = config(&final_server.url, Duration::from_secs(3600));
-        config.live_server = Some(live_server_config(&unreachable_url()));
+        config.live_server = Some(live_server_config(&live_url, None, LIVE_INTERVAL));
         let (session, insertion, overlay, _events) = overlaid_session(config);
 
         session.toggle();
         thread::sleep(Duration::from_millis(300));
         session.toggle();
 
+        assert!(
+            attempts.load(Ordering::SeqCst) > 0,
+            "the live client tried the live server"
+        );
         assert_eq!(*insertion.inserted.lock().unwrap(), ["final"]);
         assert_eq!(
             states(&overlay),
