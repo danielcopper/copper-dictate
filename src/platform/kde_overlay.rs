@@ -153,17 +153,20 @@ struct Surface {
     /// The live text's lines as last drawn, at the scale they were drawn at.
     live_mask: Option<(Vec<Vec<Span>>, u32, Mask)>,
     /// Whether the surface grew to the card's size; it keeps that size until it goes.
-    card: bool,
+    grown: bool,
 }
 
 impl Surface {
-    /// The size in device pixels: the pill's until live text shows, then the card's.
-    fn buffer_size(&mut self, sizes: Sizes, live_text_shows: bool) -> (u32, u32) {
-        if live_text_shows && !self.card {
-            self.card = true;
+    fn grow_to_card(&mut self, sizes: Sizes) {
+        if !self.grown {
+            self.grown = true;
             self.layer.set_size(sizes.card.0, sizes.card.1);
         }
-        let (width, height) = if self.card { sizes.card } else { sizes.pill };
+    }
+
+    /// The size in device pixels.
+    fn buffer_size(&self, sizes: Sizes) -> (u32, u32) {
+        let (width, height) = if self.grown { sizes.card } else { sizes.pill };
         (width * self.scale, height * self.scale)
     }
 }
@@ -261,7 +264,7 @@ impl OverlayWindow {
             frame_pending: false,
             mask: None,
             live_mask: None,
-            card: false,
+            grown: false,
         })
     }
 
@@ -308,7 +311,10 @@ impl OverlayWindow {
             let mask = fonts.live_mask(wanted, scale);
             surface.live_mask = Some((wanted.clone(), scale, mask));
         }
-        let (width, height) = surface.buffer_size(self.sizes, look.live.is_some());
+        if look.live.is_some() {
+            surface.grow_to_card(self.sizes);
+        }
+        let (width, height) = surface.buffer_size(self.sizes);
         let (Ok(buffer_width), Ok(buffer_height), Ok(stride)) = (
             i32::try_from(width),
             i32::try_from(height),
