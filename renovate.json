@@ -6,6 +6,7 @@
   ],
   "enabledManagers": [
     "cargo",
+    "dockerfile",
     "github-actions",
     "mise",
     "rust-toolchain"

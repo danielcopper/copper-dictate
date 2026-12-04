@@ -259,6 +259,54 @@ stderr, the dictation goes on without it, and the next dictation starts it again
 it finds with `fc-match` (fontconfig); without a font it shows the wave alone. Without a Wayland session there is no
 overlay.
 
+## Live server
+
+`deploy/live-server/` runs a live server with Docker Compose:
+[NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) v0.3.1 (Apache-2.0) serving
+[Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (CC-BY-4.0, by NVIDIA) for German and English
+on its transcription endpoint. The client's live preview, which is to use it, is still planned. Compose builds the image
+on your machine from the Dockerfile beside it, which downloads NeMo-Speech.cpp's release archive and checks it against
+its sha256; the archive holds a ready build, so the build takes seconds plus the packages it installs. No model is in
+the image: at its first start the container downloads the model, a Q8_0 GGUF of about 714 MB, from Hugging Face at a
+pinned revision into the volume `model` and checks its sha256. A download that does not match is deleted and the
+container exits, and Docker starts it again, which downloads the model again, until `docker compose --profile cpu down`
+stops it. At every later start the model in the volume is checked again, and downloaded again when it does not match, as
+after a change of the pinned model.
+
+The default service, `live-server`, runs NeMo-Speech.cpp's Vulkan build on the GPU it gets as `/dev/dri`. To use it, the
+container joins the group that owns the GPU's render node, and that group's id differs from host to host; put it in a
+`.env` file beside `compose.yaml`, which Compose reads on every run:
+
+```sh
+cd deploy/live-server
+echo "RENDER_GID=$(getent group render | cut -d: -f3)" > .env
+docker compose up -d                   # the Vulkan build on the GPU
+docker compose up -d live-server-cpu   # or the CPU build, on a machine without a usable GPU
+curl http://127.0.0.1:8080/ready       # "ready":true once the model is loaded
+curl -F file=@speech.wav http://127.0.0.1:8080/v1/audio/transcriptions
+```
+
+Run one of the two, as both take the same port. Without `RENDER_GID` the Vulkan service does not start and the error
+names the group `render`. The live endpoint is `http://<host>:8080/v1/audio/transcriptions` with the model
+`parakeet-tdt-0.6b-v3.oss-align.q8_0`, the id `/v1/models` lists; a request without `model` gets this one.
+
+The port is published on `127.0.0.1` only, so only this machine reaches it, and `LIVE_SERVER_PORT` in `.env` changes it.
+For a client on another machine, publish it on every network interface and give the server a key, which it then asks of
+every request to its API as `Authorization: Bearer <key>` (`/ready` needs none); the client's live preview will send it.
+The server still speaks plain HTTP, so the key and the audio cross the network unencrypted:
+
+```sh
+echo "LIVE_SERVER_ADDRESS=0.0.0.0" >> .env
+echo "NEMO_SPEECH_HTTP_API_KEY=$(openssl rand -hex 32)" >> .env
+docker compose up -d                   # the Vulkan build on the GPU
+docker compose up -d live-server-cpu   # or the CPU build
+```
+
+After the repository's pins changed, `docker compose up -d --build` rebuilds the Vulkan service's image and
+`docker compose up -d --build live-server-cpu` the CPU service's; `docker compose --profile cpu down --volumes` removes
+the containers of both services and the downloaded model. NeMo-Speech.cpp's licence and notices are in the image under
+`/opt/nemo-speech/share/licenses/`.
+
 ## Development
 
 The toolchain comes from [mise](https://mise.jdx.dev/): `rust-toolchain.toml` pins Rust, `mise.toml` the cargo tools and
@@ -282,7 +330,8 @@ Plasma, which writes the shortcuts' desktop entry and the autostart's systemd us
 daemon, with the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing of the overlay's
 standard input, in `src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the
 overlay process it starts and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories
-(`xdg.rs`) and the log lines (`log.rs`) sit at the top.
+(`xdg.rs`) and the log lines (`log.rs`) sit at the top. Beside the crate, `deploy/live-server/` holds the live server's
+reference deployment, which `tests/live_server.rs` tests.
 
 ## License
 

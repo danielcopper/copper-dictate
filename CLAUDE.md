@@ -50,9 +50,9 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
 - **Setup** `mise run setup` (the toolchain from `rust-toolchain.toml`, the cargo tools and deno from `mise.toml`, and
   `core.hooksPath .githooks`; building also needs the ALSA development files and pkg-config: `libasound2-dev` and
   `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font, which README.md's Development names) ·
-  **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests in `tests/`, the audio
-  the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage**
-  `mise run coverage` → `lcov.info`.
+  **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests and the live server
+  deployment's in `tests/`, the audio the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as
+  errors) · **Coverage** `mise run coverage` → `lcov.info`.
 - **Layout** by role, in one binary crate: `src/session.rs` is the core; `src/audio/` the audio source, the speech
   detection and the kept recording of a failed dictation; `src/servers/` the server clients (today the final server's;
   the live server's comes here too); `src/daemon.rs` the daemon, with `daemon/protocol.rs` (the socket path and the
@@ -65,7 +65,8 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on
   KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in `shortcuts.rs` and the
   autostart's unit in `autostart.rs`). A directory's module is the file beside it (`audio.rs` next to `audio/`), never a
-  `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules.
+  `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules. Beside the
+  crate, `deploy/live-server/` is the live server's reference deployment (Dockerfile, compose file and its start step).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
