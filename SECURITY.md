@@ -41,10 +41,11 @@ copper-dictate runs as a daemon under your user and records from the default mic
   configuration lists any. A recording that reaches `max_seconds` stops the microphone and waits in memory until the
   next `toggle` sends it or a `cancel` drops it.
 - **Live preview**, only with a `[live]` section that is not `enabled = false`: while the microphone records, the daemon
-  sends windows of the recording, up to 15 seconds of 16 kHz mono WAV each, about once every `interval_ms`, to the live
-  endpoint in your configuration, with its `model` and no term list. The live server's answers stay in the daemon's
-  memory for the dictation and are never inserted; the end of them goes to the overlay (see below). Without the section,
-  or with it turned off, no connection to a live server is opened.
+  sends windows of the recording's speech, its pauses shortened, up to `window_ms` (15 seconds by default) of 16 kHz
+  mono WAV each, about once every `interval_ms` while new speech comes, to the live endpoint in your configuration, with
+  its `model` and no term list. The live server's answers stay in the daemon's memory for the dictation and are never
+  inserted; the end of them goes to the overlay (see below). Without the section, or with it turned off, no connection
+  to a live server is opened.
 - **Network connections** go to the final endpoint and, with the live preview on, the live endpoint only: proxy
   variables are ignored, redirects are not followed, and there is no telemetry. With an `http://` endpoint, the audio,
   the vocabulary prompt and the key travel unencrypted.

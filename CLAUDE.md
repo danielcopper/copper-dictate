@@ -20,14 +20,14 @@ overlay shows it: the daemon starts `copper-dictate overlay` as its child with i
 limit, the final text on the way, and the dictation's end) as JSON lines on its standard input, and the overlay draws
 them on KDE Plasma on a layer-shell surface that takes neither focus nor clicks, in Rust
 (`docs/adr/0002-draw-the-overlay-in-rust.md`); a missing overlay costs a log line and the next dictation starts it
-again. With a `[live]` section in the configuration, the daemon sends a window of the recording to the live server at
-the set interval (`interval_ms`, one second by default) while the microphone records, and the overlay shows the live
-text above its wave: the agreed text, the words two windows agree on or that no longer fit in a window, and the
-tentative text in grey; the live text is never inserted, and a failing live server costs one log line per dictation.
-`copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon
-with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket
-in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and each
-server's API key comes from its `api_key_file` or its variable (`COPPER_DICTATE_FINAL_API_KEY`,
+again. With a `[live]` section in the configuration, the daemon sends a window of the recording's speech, its pauses
+shortened, to the live server at the set interval (`interval_ms`, one second by default) while new speech comes, and the
+overlay shows the live text above its wave: the agreed text, the words two windows agree on or that no longer fit in a
+window, and the tentative text in grey; the live text is never inserted, and a failing live server costs one log line
+per dictation. `copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts
+the daemon with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a
+Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`,
+and each server's API key comes from its `api_key_file` or its variable (`COPPER_DICTATE_FINAL_API_KEY`,
 `COPPER_DICTATE_LIVE_API_KEY`), never from that file. The session logic in `src/session.rs` is platform-independent,
 with the audio source, the speech detection, the final server, the live server, the insertion, the copy to the
 clipboard, the kept recording, the notifications and the overlay behind traits. Planned: the live text from a realtime
