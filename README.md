@@ -16,12 +16,13 @@
 
 Self-hosted live dictation for Linux desktops: live preview while you speak, an accurate final text when you stop.
 
-> **Pre-1.0 (v0.x).** Only the final text works yet: a daemon records from the default microphone when you press Meta+H
-> (or run `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the
-> cursor (KDE Plasma on Wayland); Meta+Shift+H cancels the dictation. Meanwhile an overlay at the bottom of the screen
-> shows that the microphone records, the time left near the recording limit and that the final text follows. When the
-> transcription server fails, a desktop notification says why and the recording is kept for a retry. The live preview is
-> planned, not a feature.
+> **Pre-1.0 (v0.x).** A daemon records from the default microphone when you press Meta+H (or run
+> `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the cursor (KDE
+> Plasma on Wayland); Meta+Shift+H cancels the dictation. Meanwhile an overlay at the bottom of the screen shows that
+> the microphone records, the time left near the recording limit and that the final text follows, and, with a live
+> server configured, the live text while you speak. When the transcription server fails, a desktop notification says why
+> and the recording is kept for a retry. A realtime WebSocket live server and dictation with only a live server are
+> planned.
 
 ---
 
@@ -49,17 +50,21 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   wave of your voice, counts down the last minute before the recording limit, says when the limit stopped the microphone
   and when the final text is on the way; it takes neither focus nor clicks, and a missing overlay never stops a
   dictation
+- **Live preview** — with a self-hosted live server configured (Parakeet TDT v3 on NeMo-Speech.cpp, see
+  [Live server](#live-server)), the client sends it a window of the recording every second, and the overlay shows the
+  words two windows agree on in white and the newest ones in grey, up to three lines above the wave; the live text is
+  never inserted, and a live server that fails or cannot be reached leaves the overlay showing the recording alone
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
-  configured endpoint (proxy variables are ignored, redirects are not followed), and the recording is dropped once its
+  configured endpoints (proxy variables are ignored, redirects are not followed), and the recording is dropped once its
   text is back, or kept on disk for a retry when the server failed
 
 ## Planned
 
-- **Live preview** — the text appears in the overlay while you speak, in German and English, from a self-hosted live
-  server: one the client sends short windows of the recording to (Parakeet TDT v3 on NeMo-Speech.cpp), or a realtime
-  WebSocket server that streams text; either server alone also works, and with only a live server the live text is
+- **A realtime live server** — the live preview from a realtime WebSocket server that streams text, beside the windowed
+  one that works today
+- **Dictation with only a live server** — either server alone works, and with only a live server the live text is
   inserted when you stop
 - **Correction with context** — optionally, a language model on a server of your choice corrects the final text
 - **Overlays for other desktops** — behind the same protocol as the KDE Plasma one
@@ -86,6 +91,14 @@ restore_timeout_ms = 1000 # the previous clipboard comes back after this long wh
 
 [notifications]
 enabled = true # a desktop notification for every failed dictation; true when left out
+
+# [live] # the live preview; without this section there is none
+# kind = "transcription" # a server the client sends windows of the recording to
+# endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
+# model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
+# api_key_file = "/home/me/.config/copper-dictate/live.key"
+# interval_ms = 1000 # how often a window goes to the live server; 1000 when left out
+# enabled = true # false turns the live preview off and keeps the section; true when left out
 ```
 
 The endpoint is the full URL, `http` or `https`. The API key never goes into this file. It is read from the file
@@ -93,6 +106,15 @@ The endpoint is the full URL, `http` or `https`. The API key never goes into thi
 environment variable `COPPER_DICTATE_FINAL_API_KEY`; with neither, or with the variable empty, the request carries no
 key. A key file that is empty, or a key with spaces, line breaks or characters outside visible ASCII, stops the daemon
 at start.
+
+`[live]` turns on the live preview. `kind`, `endpoint` and `model` are required. The one kind today is `transcription`:
+an OpenAI-compatible transcription endpoint that answers with the times of its words (`response_format=verbose_json`
+with `timestamp_granularities[]=word`), such as the one under [Live server](#live-server). Every `interval_ms` the
+client sends it a window of the recording, unless the last request is still open: the window starts two seconds before
+the end of the words agreed on so far and is at most 15 seconds long, and the live server gets no term list. Its key
+comes from its own `api_key_file` or from `COPPER_DICTATE_LIVE_API_KEY`, never from the final server's, and is not read
+while `enabled = false`. A live server that fails or cannot be reached costs one line on stderr per dictation; the
+dictation and its final text go on as without it.
 
 `terms` is the term list. With it, every request carries a vocabulary prompt, the sentence
 `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them come back
@@ -248,9 +270,12 @@ While a dictation runs on KDE Plasma (Wayland), a small pill shows at the bottom
 above the panel. White bars follow the microphone's loudness; one minute before `max_seconds` (halfway for a limit under
 two minutes) they turn orange and the time left counts down beside them; at the limit a solid red line in place of the
 bars and "Limit reached" say that the microphone stopped; blue bars that swell from the middle say that the final text
-follows. The pill sinks out once the dictation ends: its text is on the way to the cursor, it held no speech, it is
-cancelled or it fails. It takes neither the keyboard focus nor a click, so typing and clicks reach the window beneath. A
-retry shows no overlay.
+follows. With the live preview on, the pill grows into a card once the live server's first words arrive: up to three
+lines of live text, at most 720 px wide, stand above the bars, the newest at the bottom, the words two windows agreed on
+in white and the newest ones, which may still change, in grey. The live text stays until the dictation ends. The pill
+sinks out once the dictation ends: its text is on the way to the cursor, it held no speech, it is cancelled or it fails.
+It takes neither the keyboard focus nor a click, so typing and clicks reach the window beneath. A retry shows no
+overlay.
 
 The overlay is a process of its own, `copper-dictate overlay`, that the daemon starts with itself and feeds the events
 [docs/overlay-protocol.md](docs/overlay-protocol.md) describes on its standard input; it ends with the daemon. When it
@@ -264,14 +289,14 @@ overlay.
 `deploy/live-server/` runs a live server with Docker Compose:
 [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) v0.3.1 (Apache-2.0) serving
 [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (CC-BY-4.0, by NVIDIA) for German and English
-on its transcription endpoint. The client's live preview, which is to use it, is still planned. Compose builds the image
-on your machine from the Dockerfile beside it, which downloads NeMo-Speech.cpp's release archive and checks it against
-its sha256; the archive holds a ready build, so the build takes seconds plus the packages it installs. No model is in
-the image: at its first start the container downloads the model, a Q8_0 GGUF of about 714 MB, from Hugging Face at a
-pinned revision into the volume `model` and checks its sha256. A download that does not match is deleted and the
-container exits, and Docker starts it again, which downloads the model again, until `docker compose --profile cpu down`
-stops it. At every later start the model in the volume is checked again, and downloaded again when it does not match, as
-after a change of the pinned model.
+on its transcription endpoint, for the client's live preview. Compose builds the image on your machine from the
+Dockerfile beside it, which downloads NeMo-Speech.cpp's release archive and checks it against its sha256; the archive
+holds a ready build, so the build takes seconds plus the packages it installs. No model is in the image: at its first
+start the container downloads the model, a Q8_0 GGUF of about 714 MB, from Hugging Face at a pinned revision into the
+volume `model` and checks its sha256. A download that does not match is deleted and the container exits, and Docker
+starts it again, which downloads the model again, until `docker compose --profile cpu down` stops it. At every later
+start the model in the volume is checked again, and downloaded again when it does not match, as after a change of the
+pinned model.
 
 The default service, `live-server`, runs NeMo-Speech.cpp's Vulkan build on the GPU it gets as `/dev/dri`. To use it, the
 container joins the group that owns the GPU's render node, and that group's id differs from host to host; put it in a
@@ -292,8 +317,8 @@ names the group `render`. The live endpoint is `http://<host>:8080/v1/audio/tran
 
 The port is published on `127.0.0.1` only, so only this machine reaches it, and `LIVE_SERVER_PORT` in `.env` changes it.
 For a client on another machine, publish it on every network interface and give the server a key, which it then asks of
-every request to its API as `Authorization: Bearer <key>` (`/ready` needs none); the client's live preview will send it.
-The server still speaks plain HTTP, so the key and the audio cross the network unencrypted:
+every request to its API as `Authorization: Bearer <key>` (`/ready` needs none); the client's live preview sends it. The
+server still speaks plain HTTP, so the key and the audio cross the network unencrypted:
 
 ```sh
 echo "LIVE_SERVER_ADDRESS=0.0.0.0" >> .env
@@ -321,17 +346,17 @@ mise run gate    # most of CI's checks, run locally (the list: mise.toml)
 The client is one binary crate, its modules grouped by role. `src/session.rs` is the core, the platform-independent
 logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono), the speech
 detection that finds where to cut the silence, the WAV encoding and the file that keeps the recording of a dictation the
-final server failed, `src/servers/` the clients of the servers (today the final server's), `src/platform/` the platform
-parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal and its
-emulated keyboard, and which clipboard contents are kept and when they come back; the desktop notifications of failures
-and their Retry action; the overlay on KDE Plasma: the layer-shell surface it draws on, the reading of the daemon's
-events, the scene and its motion, and the painting of the pill and its text; and the setup `install-desktop` runs on KDE
-Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit), and `src/daemon.rs` the
-daemon, with the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing of the overlay's
-standard input, in `src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the
-overlay process it starts and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories
-(`xdg.rs`) and the log lines (`log.rs`) sit at the top. Beside the crate, `deploy/live-server/` holds the live server's
-reference deployment, which `tests/live_server.rs` tests.
+final server failed, `src/servers/` the clients of the servers (the final server's and the live server's, with the
+agreement of its windows), `src/platform/` the platform parts (today the insertion on KDE Plasma: the clipboard through
+`ext-data-control`, the remote-desktop portal and its emulated keyboard, and which clipboard contents are kept and when
+they come back; the desktop notifications of failures and their Retry action; the overlay on KDE Plasma: the layer-shell
+surface it draws on, the reading of the daemon's events, the scene and its motion, and the painting of the pill and its
+text; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the autostart's
+systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle`, `cancel` and
+`retry`, and the framing of the overlay's standard input, in `src/daemon/protocol.rs`, the client of those three
+commands in `src/daemon/client.rs` and the overlay process it starts and feeds in `src/daemon/overlay.rs`. The
+configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top. Beside the
+crate, `deploy/live-server/` holds the live server's reference deployment, which `tests/live_server.rs` tests.
 
 ## License
 

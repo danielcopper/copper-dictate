@@ -40,10 +40,17 @@ copper-dictate runs as a daemon under your user and records from the default mic
   stays, and the daemon says so. The request also carries the vocabulary prompt built from `terms`, when the
   configuration lists any. A recording that reaches `max_seconds` stops the microphone and waits in memory until the
   next `toggle` sends it or a `cancel` drops it.
-- **Network connections** go to that endpoint only: proxy variables are ignored, redirects are not followed, and there
-  is no telemetry. With an `http://` endpoint, the audio, the vocabulary prompt and the key travel unencrypted.
-- **The API key** is read from the file `api_key_file` names or from `COPPER_DICTATE_FINAL_API_KEY`, never from
-  `config.toml`, and is sent only as the `Authorization` header of that request.
+- **Live preview**, only with a `[live]` section that is not `enabled = false`: while the microphone records, the daemon
+  sends windows of the recording, up to 15 seconds of 16 kHz mono WAV each, about once every `interval_ms`, to the live
+  endpoint in your configuration, with its `model` and no term list. The live server's answers stay in the daemon's
+  memory for the dictation and are never inserted; the end of them goes to the overlay (see below). Without the section,
+  or with it turned off, no connection to a live server is opened.
+- **Network connections** go to the final endpoint and, with the live preview on, the live endpoint only: proxy
+  variables are ignored, redirects are not followed, and there is no telemetry. With an `http://` endpoint, the audio,
+  the vocabulary prompt and the key travel unencrypted.
+- **The API keys** are read from the file `api_key_file` names in their section, or from `COPPER_DICTATE_FINAL_API_KEY`
+  for the final server and `COPPER_DICTATE_LIVE_API_KEY` for the live server, never from `config.toml`, and each is sent
+  only as the `Authorization` header of its own server's requests.
 - **The socket** between `toggle`, `cancel`, `retry` and the daemon lies in `$XDG_RUNTIME_DIR/copper-dictate/`, a
   directory only your user can open. The final text, or the error that ended the dictation, goes to the `toggle` or
   `retry` that asked for it; when a `toggle` went away, the daemon keeps it only until the next `toggle` or a `retry`
@@ -67,9 +74,10 @@ copper-dictate runs as a daemon under your user and records from the default mic
   password managers are neither kept nor offered again.
 - **Overlay** (KDE Plasma on Wayland): the daemon runs `copper-dictate overlay` as its child and writes to its standard
   input, a pipe only the two share, which step a dictation is at and, about 30 times a second while the microphone
-  records, its loudness; no audio and no dictated text. The overlay shows them on a surface of the compositor's overlay
-  layer that takes no keyboard focus and no clicks. To draw its text it reads the font family from Plasma's `kdeglobals`
-  and runs `fc-match` to find the font file.
+  records, its loudness, and with the live preview on, the end of the live text: up to its last 400 characters of the
+  words agreed on and of the newest words after them. It gets no audio and never the final text. The overlay shows them
+  on a surface of the compositor's overlay layer that takes no keyboard focus and no clicks. To draw its text it reads
+  the font family from Plasma's `kdeglobals` and runs `fc-match` to find the font file.
 - **Retry from a notification**: since the click takes the focus, the notification's Retry action does not paste. It
   sets the final text, without its control characters, as the clipboard alone and leaves it there: the daemon keeps it
   in memory and any application on the desktop can read it until another application sets the clipboard. It carries no
