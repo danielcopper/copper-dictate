@@ -895,6 +895,41 @@ mod tests {
     }
 
     #[test]
+    fn the_first_window_waits_for_speech_and_holds_it_after_the_silence_before_it() {
+        let fake = FakeHttpServer::start(vec![answer(&[("Hallo", 0.2, 0.8)])]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND, 3 * SECOND]);
+
+        hearing(
+            live_server_config(&fake.url, None, INTERVAL),
+            &[(2000, 3000)],
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(pieces).collect::<Vec<_>>(),
+            [vec![(1800, 2999)]]
+        );
+    }
+
+    #[test]
+    fn no_window_goes_once_one_held_the_set_time_of_the_recording_after_the_last_speech() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.3, 0.9)]),
+            answer(&[("Hallo", 0.3, 0.9)]),
+            answer(&[("Hallo", 0.3, 0.9)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND, 3 * SECOND]);
+
+        hearing(live_server_config(&fake.url, None, INTERVAL), &[(0, 1000)]).follow(&recording);
+
+        assert_eq!(
+            requests(&fake).len(),
+            2,
+            "the second window held exactly a second after the speech"
+        );
+    }
+
+    #[test]
     fn the_time_after_the_last_word_counts_in_the_recording_not_in_the_shortened_window() {
         let fake = FakeHttpServer::start(vec![
             answer(&[("Hallo", 0.3, 0.9)]),
