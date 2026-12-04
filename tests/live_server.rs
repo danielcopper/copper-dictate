@@ -399,6 +399,25 @@ fn each_live_server_service_keeps_the_model_in_the_volume() {
 }
 
 #[test]
+fn each_live_server_service_keeps_the_shader_cache_in_the_volume() {
+    let dockerfile = dockerfile();
+    let cache = Path::new(value_after(&dockerfile, "XDG_CACHE_HOME="));
+    for (name, lines) in services(&compose_file()) {
+        let mount = entry_after(&lines, "volumes:");
+        let target = mount
+            .strip_prefix("- model:")
+            .unwrap_or_else(|| panic!("{name}: {mount}"));
+        assert!(
+            cache
+                .strip_prefix(target)
+                .is_ok_and(|dir| dir.file_name().is_some()),
+            "{name}: {} outside {target}",
+            cache.display()
+        );
+    }
+}
+
+#[test]
 fn the_vulkan_service_joins_the_render_group_whose_id_the_environment_gives() {
     let compose = compose_file();
     let services = services(&compose);

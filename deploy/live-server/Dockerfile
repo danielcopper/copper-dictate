@@ -25,7 +25,8 @@ COPY --chmod=0755 start.sh /usr/local/bin/start-live-server
 ENV PATH=/opt/nemo-speech/bin:$PATH \
     MODEL_URL=https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.q8_0.gguf \
     MODEL_SHA256=e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e \
-    MODEL_PATH=/models/parakeet-tdt-0.6b-v3.q8_0.gguf
+    MODEL_PATH=/models/parakeet-tdt-0.6b-v3.q8_0.gguf \
+    XDG_CACHE_HOME=/models/.cache
 
 USER 1000:1000
 EXPOSE 8080
