@@ -19,6 +19,7 @@ mod tests {
     use std::ops::Range;
 
     use super::EarshotDetector;
+    use crate::audio::microphone;
     use crate::session::{Recording, SpeechDetector};
     use crate::test_support::{DETECTION_SLACK as SLACK, quiet_noise, speech_clip};
 
@@ -80,16 +81,6 @@ mod tests {
         assert!(speech.end > recording.len() - SLACK, "{speech:?}");
     }
 
-    fn mean_level(samples: &[i16]) -> f64 {
-        let full_scale = f64::from(i16::MAX) + 1.0;
-        let power = samples
-            .iter()
-            .map(|sample| (f64::from(*sample) / full_scale).powi(2))
-            .sum::<f64>()
-            / f64::from(u32::try_from(samples.len()).unwrap());
-        10.0 * power.log10()
-    }
-
     /// The samples divided down to a mean level of at most `dbfs`.
     fn at_most(samples: &[i16], dbfs: f64) -> Vec<i16> {
         (1..=i16::MAX)
@@ -99,7 +90,7 @@ mod tests {
                     .map(|sample| sample / divisor)
                     .collect::<Vec<_>>()
             })
-            .find(|quieter| mean_level(quieter) <= dbfs)
+            .find(|quieter| microphone::dbfs(quieter).unwrap() <= dbfs)
             .unwrap()
     }
 
