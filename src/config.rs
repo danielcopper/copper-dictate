@@ -181,7 +181,7 @@ fn default_answer_timeout_seconds() -> u64 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveSection {
-    #[serde(default = "enabled")]
+    #[serde(default = "default_enabled")]
     enabled: bool,
     kind: LiveServerKind,
     endpoint: String,
@@ -191,7 +191,7 @@ struct LiveSection {
     interval_ms: u64,
 }
 
-fn enabled() -> bool {
+fn default_enabled() -> bool {
     true
 }
 
@@ -268,12 +268,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         ));
     }
 
-    let endpoint = parse_endpoint(&file.final_server.endpoint).ok_or_else(|| {
-        invalid(format!(
-            "endpoint in [final] must be an http or https URL with a host, not {:?}",
-            file.final_server.endpoint
-        ))
-    })?;
+    let endpoint = endpoint(&file.final_server.endpoint, "final").map_err(invalid)?;
     let live_server = match file.live_server {
         Some(live) => live_server(live, path, env)?,
         None => None,
@@ -337,12 +332,7 @@ fn live_server(
             "interval_ms in [live] must be at least 1".to_owned(),
         ));
     }
-    let endpoint = parse_endpoint(&live.endpoint).ok_or_else(|| {
-        invalid(format!(
-            "endpoint in [live] must be an http or https URL with a host, not {:?}",
-            live.endpoint
-        ))
-    })?;
+    let endpoint = endpoint(&live.endpoint, "live").map_err(invalid)?;
     if !live.enabled {
         return Ok(None);
     }
@@ -417,11 +407,18 @@ fn estimated_tokens(prompt: &str) -> usize {
     prompt.len().div_ceil(2)
 }
 
-fn parse_endpoint(text: &str) -> Option<Uri> {
-    let uri: Uri = text.parse().ok()?;
+fn endpoint(text: &str, section: &str) -> Result<Uri, String> {
+    let invalid = || {
+        format!("endpoint in [{section}] must be an http or https URL with a host, not {text:?}")
+    };
+    let uri: Uri = text.parse().map_err(|_| invalid())?;
     let web = matches!(uri.scheme_str(), Some("http" | "https"));
     let has_host = uri.host().is_some_and(|host| !host.is_empty());
-    (web && has_host).then_some(uri)
+    if web && has_host {
+        Ok(uri)
+    } else {
+        Err(invalid())
+    }
 }
 
 #[cfg(test)]
