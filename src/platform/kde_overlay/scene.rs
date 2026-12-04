@@ -95,7 +95,7 @@ pub(super) struct Span {
 pub(super) enum Typeface {
     /// The label beside the wave: medium, its hint regular.
     Label,
-    /// The live text above the wave: larger and regular, the tentative words as the hint.
+    /// The live text above the wave: larger and regular, the tentative text as the hint.
     Live,
 }
 

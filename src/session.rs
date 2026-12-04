@@ -171,18 +171,9 @@ pub(crate) trait Notifier: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OverlayEvent {
     Recording,
-    Level {
-        dbfs: f64,
-    },
-    /// The end of the live text: of each part the last [`SHOWN_LIVE_TEXT`] characters, from the
-    /// start of a word.
-    LiveText {
-        agreed: String,
-        tentative: String,
-    },
-    LimitNear {
-        seconds: u64,
-    },
+    Level { dbfs: f64 },
+    LiveText { agreed: String, tentative: String },
+    LimitNear { seconds: u64 },
     AtLimit,
     Transcribing,
     Done,
@@ -195,8 +186,6 @@ pub(crate) trait Overlay: Send + Sync {
     fn show(&self, event: OverlayEvent);
 }
 
-/// The live text of a dictation: the words its live server settled on, which stay, and the
-/// newest words after them, which may still change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LiveText {
     pub(crate) agreed: String,
@@ -223,8 +212,8 @@ pub(crate) trait LiveServer: Send + Sync {
     fn follow(&self, recording: &dyn LiveRecording);
 }
 
-/// The end of the text, at most `limit` characters from the start of a word, without control
-/// characters and with each run of whitespace one space.
+/// The end of the text, at most `limit` characters from the start of a word unless a single
+/// word is longer, without control characters and with each run of whitespace one space.
 fn shown_end(text: &str, limit: usize) -> String {
     let words: Vec<String> = text
         .split_whitespace()
@@ -3253,7 +3242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_longer_live_text_is_cut_to_its_end_from_the_start_of_a_word() {
+    fn a_longer_live_text_is_cut_to_its_end_from_the_start_of_a_word_unless_one_word_is_longer() {
         assert_eq!(shown_end("eins zwei drei", 8), "drei", "cut inside zwei");
         assert_eq!(
             shown_end("eins zwei drei", 9),

@@ -74,10 +74,10 @@ copper-dictate runs as a daemon under your user and records from the default mic
   password managers are neither kept nor offered again.
 - **Overlay** (KDE Plasma on Wayland): the daemon runs `copper-dictate overlay` as its child and writes to its standard
   input, a pipe only the two share, which step a dictation is at and, about 30 times a second while the microphone
-  records, its loudness, and with the live preview on, the end of the live text: up to its last 400 characters of the
-  words agreed on and of the newest words after them. It gets no audio and never the final text. The overlay shows them
-  on a surface of the compositor's overlay layer that takes no keyboard focus and no clicks. To draw its text it reads
-  the font family from Plasma's `kdeglobals` and runs `fc-match` to find the font file.
+  records, its loudness, and with the live preview on, the end of the live text: up to the last 400 characters of its
+  agreed text and of its tentative text. It gets no audio and never the final text. The overlay shows them on a surface
+  of the compositor's overlay layer that takes no keyboard focus and no clicks. To draw its text it reads the font
+  family from Plasma's `kdeglobals` and runs `fc-match` to find the font file.
 - **Retry from a notification**: since the click takes the focus, the notification's Retry action does not paste. It
   sets the final text, without its control characters, as the clipboard alone and leaves it there: the daemon keeps it
   in memory and any application on the desktop can read it until another application sets the clipboard. It carries no

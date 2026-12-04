@@ -30,9 +30,9 @@ table lists them. An overlay skips a line it cannot read and goes on with the ne
 and digital silence is -120. The protocol carries the measurement; how the overlay draws it is the overlay's own.
 
 `live_text` carries the whole live text as far as the overlay shows it, so each one replaces the one before: `agreed` is
-the end of the words the live server settled on, which stay, and `tentative` the newest words after them, which may
-still change. Each is at most its last 400 characters, cut at the start of a word, without control characters, and with
-every run of whitespace one space (#15, D10).
+the end of the agreed text, which stays, and `tentative` the tentative text after it, which may still change. Each is at
+most its last 400 characters, cut at the start of a word unless a single word is longer, without control characters, and
+with every run of whitespace one space (#15, D10).
 
 `limit_near` comes one minute before the recording limit, or halfway for a limit under two minutes (#14, D7); the
 overlay counts the time left down by itself from there.

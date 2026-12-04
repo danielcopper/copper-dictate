@@ -214,10 +214,10 @@ impl Agreement {
             .zip(&self.tentative)
             .take_while(|(word, before)| normalised(&word.text) == normalised(&before.text))
             .count();
-        let settled = common.min(heard.len().saturating_sub(1));
-        if settled > 0 {
-            self.agreed_until = heard[settled - 1].end;
-            self.agreed.extend(heard.drain(..settled));
+        let agreeing = common.min(heard.len().saturating_sub(1));
+        if agreeing > 0 {
+            self.agreed_until = heard[agreeing - 1].end;
+            self.agreed.extend(heard.drain(..agreeing));
         }
         self.tentative = heard;
         self.live_text()
