@@ -41,6 +41,12 @@ pub(crate) trait SpeechDetector: Send + Sync {
     /// The stretches of speech in the samples, in order.
     fn segments(&self, samples: &[i16]) -> Vec<Range<usize>>;
 
+    /// How far before the end of the samples the stretches it finds may still change once more
+    /// samples follow.
+    fn lag(&self) -> usize {
+        0
+    }
+
     /// The samples from the start of the recording's first speech to the end of its last, `None`
     /// when it holds none.
     fn speech(&self, recording: &Recording) -> Option<Range<usize>> {

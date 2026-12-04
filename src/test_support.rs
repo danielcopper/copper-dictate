@@ -590,6 +590,19 @@ pub(crate) fn speech_clip() -> Vec<i16> {
     decode(include_bytes!("../tests/data/librivox-the-raven.wav")).samples
 }
 
+/// The [`speech_clip`] divided down to the mean level of a quiet microphone, -41 dBFS.
+pub(crate) fn quiet_speech_clip() -> Vec<i16> {
+    let clip = speech_clip();
+    (1..=i16::MAX)
+        .map(|divisor| {
+            clip.iter()
+                .map(|sample| sample / divisor)
+                .collect::<Vec<_>>()
+        })
+        .find(|quieter| microphone::dbfs(quieter).unwrap() <= -41.0)
+        .unwrap()
+}
+
 /// 150 ms, by which earshot's segment edges miss the speech: the preroll moves the start earlier, the
 /// smoothing and the end delay move the end later.
 pub(crate) const DETECTION_SLACK: usize = 2400;

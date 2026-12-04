@@ -8,8 +8,6 @@ use crate::session::{Recording, SpeechDetector};
 /// The recorded sound a window keeps before and after each stretch of speech, so that a pause in
 /// it lasts at most twice as long.
 const PAD: usize = Recording::SAMPLE_RATE as usize / 5;
-/// How far before the end of the recording the speech detection may still change what it found.
-const DETECTION_LAG: usize = Recording::SAMPLE_RATE as usize / 2;
 
 /// The configuration's lengths in samples.
 pub(super) struct Lengths {
@@ -63,7 +61,7 @@ impl Speech {
             .map(|segment| from + segment.start..(from + segment.end).min(length))
             .filter(|segment| !segment.is_empty())
             .collect();
-        let settling = length.saturating_sub(DETECTION_LAG);
+        let settling = length.saturating_sub(detector.lag());
         let settled = found
             .iter()
             .take_while(|segment| segment.end <= settling)
@@ -240,9 +238,34 @@ fn sample_at(seconds: f64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::Window;
+    use super::{Speech, Window};
+    use crate::audio::speech::EarshotDetector;
+    use crate::session::SpeechDetector;
+    use crate::test_support::{DETECTION_SLACK as SLACK, quiet_noise, quiet_speech_clip};
 
     const SECOND: usize = 16_000;
+
+    #[test]
+    fn the_speech_found_a_second_at_a_time_is_the_speech_found_at_once() {
+        let clip = quiet_speech_clip();
+        let recording = [clip.clone(), quiet_noise(2), clip].concat();
+        let mut speech = Speech::default();
+
+        for second in recording.chunks(SECOND) {
+            speech.take(second.to_vec(), &EarshotDetector);
+        }
+
+        let found: Vec<_> = speech.settled.iter().chain(&speech.recent).collect();
+        let at_once = EarshotDetector.segments(&recording);
+        assert_eq!(found.len(), at_once.len(), "{found:?} {at_once:?}");
+        assert!(
+            found.iter().zip(&at_once).all(|(found, at_once)| {
+                found.start.abs_diff(at_once.start) <= SLACK
+                    && found.end.abs_diff(at_once.end) <= SLACK
+            }),
+            "{found:?} {at_once:?}"
+        );
+    }
 
     #[test]
     fn a_time_in_the_window_lies_where_its_piece_lies_in_the_recording() {

@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use earshot::{SegmenterOptions, segments};
 
-use crate::session::SpeechDetector;
+use crate::session::{Recording, SpeechDetector};
 
 pub(crate) struct EarshotDetector;
 
@@ -12,6 +12,10 @@ impl SpeechDetector for EarshotDetector {
             .map(|segment| segment.as_sample_range())
             .collect()
     }
+
+    fn lag(&self) -> usize {
+        Recording::SAMPLE_RATE as usize / 2
+    }
 }
 
 #[cfg(test)]
@@ -19,12 +23,10 @@ mod tests {
     use std::ops::Range;
 
     use super::EarshotDetector;
-    use crate::audio::microphone;
     use crate::session::{Recording, SpeechDetector};
-    use crate::test_support::{DETECTION_SLACK as SLACK, quiet_noise, speech_clip};
-
-    /// The mean level of a quiet microphone in dBFS.
-    const QUIET_MICROPHONE: f64 = -41.0;
+    use crate::test_support::{
+        DETECTION_SLACK as SLACK, quiet_noise, quiet_speech_clip, speech_clip,
+    };
 
     fn speech_in(samples: Vec<i16>) -> Option<Range<usize>> {
         EarshotDetector.speech(&Recording { samples })
@@ -81,22 +83,9 @@ mod tests {
         assert!(speech.end > recording.len() - SLACK, "{speech:?}");
     }
 
-    /// The samples divided down to a mean level of at most `dbfs`.
-    fn at_most(samples: &[i16], dbfs: f64) -> Vec<i16> {
-        (1..=i16::MAX)
-            .map(|divisor| {
-                samples
-                    .iter()
-                    .map(|sample| sample / divisor)
-                    .collect::<Vec<_>>()
-            })
-            .find(|quieter| microphone::dbfs(quieter).unwrap() <= dbfs)
-            .unwrap()
-    }
-
     #[test]
     fn the_speech_of_a_quiet_microphone_is_found_on_both_sides_of_a_pause_and_not_in_it() {
-        let clip = at_most(&speech_clip(), QUIET_MICROPHONE);
+        let clip = quiet_speech_clip();
         let pause = quiet_noise(2);
         let recording = [clip.clone(), pause.clone(), clip.clone()].concat();
 
