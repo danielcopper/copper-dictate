@@ -20,6 +20,9 @@ const LONGEST_WINDOW: f64 = 15.0;
 /// A window's first word that repeats the last agreed one and starts this soon after the agreed
 /// text's end is that word heard again.
 const SEAM: f64 = 0.5;
+/// How much of the newer window must follow a last word both windows heard before it is agreed
+/// on, so that a word the speaker may still be saying stays tentative.
+const AFTER_LAST_WORD: f64 = 1.0;
 
 struct Timeouts {
     connect: Duration,
@@ -120,7 +123,7 @@ impl LiveServer for WindowedLiveServer {
             }
             match self.transcribe(window, seconds(start)) {
                 Ok(words) => {
-                    let live_text = agreement.agree(words);
+                    let live_text = agreement.agree(words, end);
                     if live_text != shown {
                         recording.show(&live_text);
                         shown = live_text;
@@ -197,9 +200,10 @@ impl Agreement {
         self.window_start().max(end - LONGEST_WINDOW)
     }
 
-    /// Takes a window's words: those that both it and the last window heard after the agreed
-    /// text, but its last word, are agreed on.
-    fn agree(&mut self, words: Vec<Word>) -> LiveText {
+    /// Takes the words of a window ending at `end`: those that both it and the last window heard
+    /// after the agreed text are agreed on, its last word only once a second of the window
+    /// follows it.
+    fn agree(&mut self, words: Vec<Word>, end: f64) -> LiveText {
         let mut heard: Vec<Word> = words
             .into_iter()
             .filter(|word| f64::midpoint(word.start, word.end) >= self.agreed_until)
@@ -215,7 +219,14 @@ impl Agreement {
             .zip(&self.tentative)
             .take_while(|(word, before)| normalised(&word.text) == normalised(&before.text))
             .count();
-        let agreeing = common.min(heard.len().saturating_sub(1));
+        let agreeing = if heard
+            .last()
+            .is_some_and(|last| end - last.end >= AFTER_LAST_WORD)
+        {
+            common
+        } else {
+            common.min(heard.len().saturating_sub(1))
+        };
         if agreeing > 0 {
             self.agreed_until = heard[agreeing - 1].end;
             self.agreed.extend(heard.drain(..agreeing));
@@ -482,10 +493,10 @@ mod tests {
     #[test]
     fn a_live_text_that_did_not_change_is_not_shown_again() {
         let fake = FakeHttpServer::start(vec![
-            answer(&[("Hallo", 0.1, 0.4)]),
-            answer(&[("Hallo", 0.1, 0.4)]),
+            answer(&[("Hallo", 0.6, 0.9)]),
+            answer(&[("Hallo", 0.6, 0.9)]),
         ]);
-        let recording = Growing::new(&[SECOND, 2 * SECOND]);
+        let recording = Growing::new(&[SECOND, SECOND + SECOND / 2]);
 
         live_server(&fake.url, &Log::default()).follow(&recording);
 
@@ -527,6 +538,43 @@ mod tests {
 
         assert_eq!(log.lines(), Vec::<String>::new());
         assert_eq!(recording.shown(), [live_text("", "Hallo")]);
+    }
+
+    #[test]
+    fn a_last_word_a_second_of_two_agreeing_windows_follows_is_agreed_on() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.1, 0.4), ("Welt.", 0.5, 0.9)]),
+            answer(&[("Hallo", 0.1, 0.4), ("Welt.", 0.5, 0.9)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND]);
+
+        live_server(&fake.url, &Log::default()).follow(&recording);
+
+        assert_eq!(
+            recording.shown(),
+            [live_text("", "Hallo Welt."), live_text("Hallo Welt.", "")]
+        );
+    }
+
+    #[test]
+    fn a_last_word_agreed_on_after_a_silence_stays_when_a_later_window_hears_other_words() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("es.", 0.2, 0.5)]),
+            answer(&[("es.", 0.2, 0.5)]),
+            answer(&[("yes.", 0.2, 0.5), ("Okay.", 2.2, 2.6)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND, 3 * SECOND]);
+
+        live_server(&fake.url, &Log::default()).follow(&recording);
+
+        assert_eq!(
+            recording.shown(),
+            [
+                live_text("", "es."),
+                live_text("es.", ""),
+                live_text("es.", "Okay.")
+            ]
+        );
     }
 
     #[test]
@@ -700,11 +748,11 @@ mod tests {
     }
 
     #[test]
-    fn the_last_word_of_a_window_is_never_agreed_on() {
+    fn a_last_word_less_than_a_second_before_the_end_of_the_window_stays_tentative() {
         let mut agreement = Agreement::default();
-        agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)]);
+        agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.0);
 
-        let agreed = agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)]);
+        let agreed = agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.9);
 
         assert_eq!(agreed, live_text("eins", "zwei"));
     }
@@ -712,19 +760,25 @@ mod tests {
     #[test]
     fn windows_agree_up_to_their_first_difference() {
         let mut agreement = Agreement::default();
-        agreement.agree(vec![
-            word("eins", 0.0, 0.5),
-            word("zwei", 0.6, 1.0),
-            word("drei", 1.1, 1.5),
-            word("vier", 1.6, 2.0),
-        ]);
+        agreement.agree(
+            vec![
+                word("eins", 0.0, 0.5),
+                word("zwei", 0.6, 1.0),
+                word("drei", 1.1, 1.5),
+                word("vier", 1.6, 2.0),
+            ],
+            2.0,
+        );
 
-        let agreed = agreement.agree(vec![
-            word("eins", 0.0, 0.5),
-            word("zwo", 0.6, 1.0),
-            word("drei", 1.1, 1.5),
-            word("vier", 1.6, 2.0),
-        ]);
+        let agreed = agreement.agree(
+            vec![
+                word("eins", 0.0, 0.5),
+                word("zwo", 0.6, 1.0),
+                word("drei", 1.1, 1.5),
+                word("vier", 1.6, 2.0),
+            ],
+            2.0,
+        );
 
         assert_eq!(agreed, live_text("eins", "zwo drei vier"));
     }
@@ -742,22 +796,31 @@ mod tests {
     #[test]
     fn a_word_heard_again_at_the_seam_of_the_agreed_text_is_dropped() {
         let mut agreement = Agreement::default();
-        agreement.agree(vec![
-            word("eins", 0.0, 0.5),
-            word("zwei", 0.6, 1.0),
-            word("x", 1.2, 1.3),
-        ]);
-        agreement.agree(vec![
-            word("eins", 0.0, 0.5),
-            word("zwei", 0.6, 1.0),
-            word("x", 1.2, 1.3),
-        ]);
+        agreement.agree(
+            vec![
+                word("eins", 0.0, 0.5),
+                word("zwei", 0.6, 1.0),
+                word("x", 1.2, 1.3),
+            ],
+            1.5,
+        );
+        agreement.agree(
+            vec![
+                word("eins", 0.0, 0.5),
+                word("zwei", 0.6, 1.0),
+                word("x", 1.2, 1.3),
+            ],
+            1.5,
+        );
 
-        let agreed = agreement.agree(vec![
-            word("zwei", 1.1, 1.4),
-            word("drei", 1.6, 1.8),
-            word("vier", 1.9, 2.2),
-        ]);
+        let agreed = agreement.agree(
+            vec![
+                word("zwei", 1.1, 1.4),
+                word("drei", 1.6, 1.8),
+                word("vier", 1.9, 2.2),
+            ],
+            2.2,
+        );
 
         assert_eq!(agreed, live_text("eins zwei", "drei vier"));
     }
@@ -765,10 +828,10 @@ mod tests {
     #[test]
     fn a_word_whose_middle_lies_in_the_agreed_text_is_left_out() {
         let mut agreement = Agreement::default();
-        agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)]);
-        agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)]);
+        agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.5);
+        agreement.agree(vec![word("eins", 0.0, 0.5), word("zwei", 0.6, 1.0)], 1.5);
 
-        let agreed = agreement.agree(vec![word("ein", 0.1, 0.7), word("drei", 0.8, 1.0)]);
+        let agreed = agreement.agree(vec![word("ein", 0.1, 0.7), word("drei", 0.8, 1.0)], 1.5);
 
         assert_eq!(agreed, live_text("eins", "drei"));
     }
