@@ -4,14 +4,15 @@ ARG NEMO_SPEECH_BUILD=vulkan
 
 RUN set -eu; \
     case "$NEMO_SPEECH_BUILD" in \
-        vulkan) sha256=8a115b509211dddd23d1fea56cb01c1cb6a869d1f4e198ba67bc8ac3d547d0d6 drivers="mesa-vulkan-drivers libvulkan1" ;; \
-        cpu) sha256=3613e32436ed8a760b6faafdb70121c53fe2a39341df33182fd946685d712e68 drivers="" ;; \
+        vulkan) sha256=8a115b509211dddd23d1fea56cb01c1cb6a869d1f4e198ba67bc8ac3d547d0d6; set -- mesa-vulkan-drivers libvulkan1 ;; \
+        cpu) sha256=3613e32436ed8a760b6faafdb70121c53fe2a39341df33182fd946685d712e68; set -- ;; \
         *) echo "NEMO_SPEECH_BUILD is vulkan or cpu, not $NEMO_SPEECH_BUILD" >&2; exit 1 ;; \
     esac; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates curl $drivers; \
+    DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates curl "$@"; \
     rm -rf /var/lib/apt/lists/*; \
-    curl --fail --location --proto '=https' --proto-redir '=https' --silent --show-error --output /tmp/nemo-speech.tar.gz \
+    curl --fail --location --proto '=https' --proto-redir '=https' --silent --show-error \
+        --output /tmp/nemo-speech.tar.gz \
         "https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.1/nemo-speech-0.3.1-linux-x86_64-$NEMO_SPEECH_BUILD.tar.gz"; \
     echo "$sha256  /tmp/nemo-speech.tar.gz" | sha256sum --check -; \
     mkdir /opt/nemo-speech; \

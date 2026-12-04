@@ -211,7 +211,7 @@ fn the_live_server_image_pins_its_base_image_nemo_speech_and_the_model_each_with
         format!("nemo-speech-{version}-linux-x86_64-$NEMO_SPEECH_BUILD.tar.gz\";")
     );
     for build in ["vulkan", "cpu"] {
-        let sha256 = value_after(&dockerfile, &format!("{build}) sha256="));
+        let sha256 = value_after(&dockerfile, &format!("{build}) sha256=")).trim_end_matches(';');
         assert!(is_hex(sha256, 64), "{build}: {sha256}");
     }
     assert!(
