@@ -1,7 +1,6 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use super::agreement::Agreement;
 use crate::config::LiveServerConfig;
 use crate::session::{Recording, SpeechDetector};
 
@@ -115,24 +114,17 @@ impl Speech {
         spans
     }
 
-    /// The speech from `context` of it before the end of the agreed text to its end, at most
-    /// `longest_window` of it; the tentative words a longer one would hold are agreed on as they
-    /// stand.
-    pub(super) fn window(
-        &mut self,
-        agreement: &mut Agreement,
-        lengths: &Lengths,
-    ) -> Option<Window> {
+    /// The speech from `context` of it before `agreed_until`, the end of the agreed text in
+    /// seconds, to its end, at most `longest_window` of it; the tentative words a longer one would
+    /// hold are agreed on as they stand.
+    pub(super) fn window(&mut self, agreed_until: f64, lengths: &Lengths) -> Option<Window> {
         let spans = self.spans();
         let end = spans.last()?.end;
         let longest = back(&spans, end, lengths.longest_window);
-        let context_start = |agreement: &Agreement| {
-            back(&spans, sample_at(agreement.agreed_until), lengths.context)
-        };
-        if speech_between(&spans, context_start(agreement)..longest) > 0 {
-            agreement.leave_out(seconds(forward(&spans, longest, lengths.context)));
-        }
-        let start = context_start(agreement).max(longest).max(self.kept_from);
+        let context_start = back(&spans, sample_at(agreed_until), lengths.context);
+        let leaves_out = (speech_between(&spans, context_start..longest) > 0)
+            .then(|| seconds(forward(&spans, longest, lengths.context)));
+        let start = context_start.max(longest).max(self.kept_from);
         let pieces: Vec<Range<usize>> = spans
             .iter()
             .map(|span| span.start.max(start)..span.end)
@@ -152,6 +144,7 @@ impl Speech {
             samples,
             pieces,
             end: self.len(),
+            leaves_out,
         })
     }
 }
@@ -202,6 +195,8 @@ pub(super) struct Window {
     pieces: Vec<Range<usize>>,
     /// The recording's length when the window was cut.
     pub(super) end: usize,
+    /// Where in the recording, in seconds, the tentative words the window has no room for end.
+    pub(super) leaves_out: Option<f64>,
 }
 
 impl Window {
@@ -273,6 +268,7 @@ mod tests {
             samples: Vec::new(),
             pieces: vec![0..SECOND, 5 * SECOND..6 * SECOND],
             end: 6 * SECOND,
+            leaves_out: None,
         };
 
         assert!((window.in_recording(0.5) - 0.5).abs() < 1e-9);

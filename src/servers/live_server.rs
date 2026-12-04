@@ -125,9 +125,12 @@ impl LiveServer for WindowedLiveServer {
             if !answered.wants_window(last_speech, lengths.settled_after) {
                 continue;
             }
-            let Some(window) = speech.window(&mut agreement, &lengths) else {
+            let Some(window) = speech.window(agreement.agreed_until(), &lengths) else {
                 continue;
             };
+            if let Some(until) = window.leaves_out {
+                agreement.leave_out(until);
+            }
             match self.transcribe(&window) {
                 Ok(words) => {
                     answered = Answered {

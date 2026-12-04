@@ -18,7 +18,7 @@ pub(super) struct Agreement {
     agreed: Vec<Word>,
     /// The end of the last agreed word, or the point up to which a long window agreed on the
     /// words as they stood.
-    pub(super) agreed_until: f64,
+    agreed_until: f64,
     /// The words of the last window after the agreed ones.
     tentative: Vec<Word>,
     /// How much of the recording must follow the last word two windows in a row heard before it
@@ -86,7 +86,11 @@ impl Agreement {
         self.live_text()
     }
 
-    pub(super) fn live_text(&self) -> LiveText {
+    pub(super) fn agreed_until(&self) -> f64 {
+        self.agreed_until
+    }
+
+    fn live_text(&self) -> LiveText {
         let joined = |words: &[Word]| {
             words
                 .iter()
