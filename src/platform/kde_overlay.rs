@@ -28,8 +28,10 @@ use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, EventQueue, QueueHandle};
 
 use self::lines::Lines;
-use self::paint::{Canvas, Mask, Painter, ROOM_BESIDE, SURFACE_HEIGHT};
-use self::scene::{GAP, PADDING, PADDING_BESIDE_TEXT, Scene, Span, WAVE_WIDTH};
+use self::paint::{Canvas, Mask, Masks, Painter, ROOM_BESIDE, SURFACE_HEIGHT};
+use self::scene::{
+    CARD_ROOM, CARD_WIDTH, GAP, PADDING, PADDING_BESIDE_TEXT, Scene, Span, Typeface, WAVE_WIDTH,
+};
 use self::text::Fonts;
 use crate::log;
 use crate::platform;
@@ -148,6 +150,8 @@ struct Surface {
     frame_pending: bool,
     /// The label's text as last drawn, at the scale it was drawn at.
     mask: Option<(Vec<Span>, u32, Mask)>,
+    /// The live text's lines as last drawn, at the scale they were drawn at.
+    live_mask: Option<(Vec<Vec<Span>>, u32, Mask)>,
 }
 
 struct OverlayWindow {
@@ -160,7 +164,7 @@ struct OverlayWindow {
     scene: Scene,
     painter: Painter,
     fonts: Option<Fonts>,
-    /// The surface's width in logical pixels, room for the widest pill and its shadow.
+    /// The surface's width in logical pixels, room for the widest pill or card and its shadow.
     width: u32,
     surface: Option<Surface>,
     /// When to draw again while no frame is pending and nothing moves.
@@ -173,18 +177,21 @@ impl OverlayWindow {
         let widest = self.fonts.as_mut().map_or(0.0, |fonts| {
             scene::widest_labels(Instant::now())
                 .iter()
-                .map(|spans| fonts.width(spans))
+                .map(|spans| fonts.width(Typeface::Label, spans))
                 .fold(0.0, f64::max)
         });
         let pill = PADDING + WAVE_WIDTH + GAP + widest + PADDING_BESIDE_TEXT;
-        logical(pill * OVERSHOOT_ROOM + 2.0 * ROOM_BESIDE)
+        logical((pill * OVERSHOOT_ROOM).max(CARD_WIDTH) + 2.0 * ROOM_BESIDE)
     }
 
     fn apply(&mut self, event: OverlayEvent, handle: &QueueHandle<Self>) {
         let fonts = &mut self.fonts;
-        self.scene.apply(event, Instant::now(), &mut |spans| {
-            fonts.as_mut().map_or(0.0, |fonts| fonts.width(spans))
-        });
+        self.scene
+            .apply(event, Instant::now(), &mut |typeface, spans| {
+                fonts
+                    .as_mut()
+                    .map_or(0.0, |fonts| fonts.width(typeface, spans))
+            });
         if self.scene.shown() && self.surface.is_none() {
             self.surface = self.create_surface(handle);
         }
@@ -213,7 +220,7 @@ impl OverlayWindow {
         layer.set_anchor(Anchor::BOTTOM);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_exclusive_zone(0);
-        layer.set_size(self.width, logical(SURFACE_HEIGHT));
+        layer.set_size(self.width, logical(SURFACE_HEIGHT + CARD_ROOM));
         layer.commit();
         Some(Surface {
             layer,
@@ -221,6 +228,7 @@ impl OverlayWindow {
             configured: false,
             frame_pending: false,
             mask: None,
+            live_mask: None,
         })
     }
 
@@ -238,8 +246,10 @@ impl OverlayWindow {
             return;
         }
         let fonts = &mut self.fonts;
-        let look = self.scene.look(now, &mut |spans| {
-            fonts.as_mut().map_or(0.0, |fonts| fonts.width(spans))
+        let look = self.scene.look(now, &mut |typeface, spans| {
+            fonts
+                .as_mut()
+                .map_or(0.0, |fonts| fonts.width(typeface, spans))
         });
         let scale = surface.scale;
         let label = look.label.as_ref().map(|label| label.spans.clone());
@@ -254,8 +264,19 @@ impl OverlayWindow {
             let mask = fonts.mask(&wanted, scale);
             surface.mask = Some((wanted, scale, mask));
         }
+        let live = look.live.as_ref().map(|live| &live.lines);
+        let redraw_live = live.is_some_and(|wanted| {
+            surface
+                .live_mask
+                .as_ref()
+                .is_none_or(|(drawn, drawn_scale, _)| drawn != wanted || *drawn_scale != scale)
+        });
+        if redraw_live && let (Some(wanted), Some(fonts)) = (live, self.fonts.as_mut()) {
+            let mask = fonts.live_mask(wanted, scale);
+            surface.live_mask = Some((wanted.clone(), scale, mask));
+        }
         let width = self.width * scale;
-        let height = logical(SURFACE_HEIGHT) * scale;
+        let height = logical(SURFACE_HEIGHT + CARD_ROOM) * scale;
         let (Ok(buffer_width), Ok(buffer_height), Ok(stride)) = (
             i32::try_from(width),
             i32::try_from(height),
@@ -277,7 +298,14 @@ impl OverlayWindow {
         };
         self.painter.paint(
             &look,
-            surface.mask.as_ref().map(|(_, _, mask)| mask),
+            Masks {
+                label: surface.mask.as_ref().map(|(_, _, mask)| mask),
+                live: look
+                    .live
+                    .as_ref()
+                    .and(surface.live_mask.as_ref())
+                    .map(|(_, _, mask)| mask),
+            },
             &mut Canvas {
                 width,
                 height,

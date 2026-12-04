@@ -1,6 +1,9 @@
+use std::ops::Range;
+
 use super::motion::Blend;
 use super::scene::{
-    BAR_PITCH, BAR_WIDTH, GAP, HEIGHT, HINT, LOWEST_BAR, LabelLook, Look, PADDING, Rgb, WAVE_WIDTH,
+    BAR_PITCH, BAR_WIDTH, CARD_PADDING, CARD_RADIUS, CARD_TOP, GAP, HEIGHT, HINT, LINE_HEIGHT,
+    LOWEST_BAR, LabelLook, LiveLook, Look, PADDING, Rgb, WAVE_WIDTH, WHITE,
 };
 use super::{count, whole};
 
@@ -24,6 +27,8 @@ const SHADOW_DROP: f64 = 6.0;
 /// The standard deviation of the shadow's blur, half its blur radius.
 const SHADOW_SIGMA: f64 = 9.0;
 const LABEL_LEFT: f64 = PADDING + WAVE_WIDTH + GAP;
+/// How far beyond the pill or card its shadow reaches.
+const SHADOW_ROOM: f64 = 40.0;
 
 /// A buffer of premultiplied ARGB pixels, little-endian, `scale` device pixels to a logical one.
 pub(super) struct Canvas<'a> {
@@ -33,8 +38,8 @@ pub(super) struct Canvas<'a> {
     pub(super) pixels: &'a mut [u8],
 }
 
-/// The label's text as coverage, one byte a device pixel for the text and one for the hint,
-/// its top edge `top` logical pixels below the pill's, its left edge at the label's.
+/// Text as coverage, one byte a device pixel for the text and one for the hint, its top edge
+/// `top` logical pixels below the top of what it is placed in.
 pub(super) struct Mask {
     pub(super) width: usize,
     pub(super) height: usize,
@@ -44,6 +49,16 @@ pub(super) struct Mask {
 }
 
 impl Mask {
+    pub(super) fn new(width: usize, height: usize, top: f64) -> Self {
+        Self {
+            width,
+            height,
+            top,
+            text: vec![0; width * height],
+            hint: vec![0; width * height],
+        }
+    }
+
     fn sample(&self, x: f64, y: f64) -> (f64, f64) {
         let (x, y) = (x - 0.5, y - 0.5);
         let (left, top) = (x.floor(), y.floor());
@@ -146,12 +161,13 @@ impl Premultiplied {
     }
 }
 
-/// Where the pill stands on the canvas, and how a device pixel maps into it.
+/// Where the pill or card stands on the canvas, and how a device pixel maps into it.
 struct Placement {
     scale: f64,
-    /// The pill's centre on the surface, in logical pixels, before the sink moves it.
+    /// The centre on the surface, in logical pixels, before the sink moves it.
     centre: (f64, f64),
     width: f64,
+    height: f64,
     sink: f64,
     size: f64,
 }
@@ -163,8 +179,12 @@ impl Placement {
         let surface_height = f64::from(canvas.height) / scale;
         Self {
             scale,
-            centre: (surface_width / 2.0, surface_height - ABOVE_PANEL - RADIUS),
+            centre: (
+                surface_width / 2.0,
+                surface_height - ABOVE_PANEL - look.height / 2.0,
+            ),
             width: look.width,
+            height: look.height,
             sink: SINK * (1.0 - look.lift),
             size: SUNK_SCALE + (1.0 - SUNK_SCALE) * look.lift,
         }
@@ -178,7 +198,26 @@ impl Placement {
         let unscaled_y = self.centre.1 + (surface_y - self.centre.1 - self.sink) / self.size;
         (
             unscaled_x - (self.centre.0 - self.width / 2.0),
-            unscaled_y - (self.centre.1 - RADIUS),
+            unscaled_y - (self.centre.1 - self.height / 2.0),
+        )
+    }
+
+    /// The device pixels the pill or card and its shadow can reach, as columns and rows.
+    fn reach(&self, canvas_width: u32, canvas_height: u32) -> (Range<u32>, Range<u32>) {
+        let half_width = (self.width / 2.0 * self.size + SHADOW_ROOM) * self.scale;
+        let half_height = (self.height / 2.0 * self.size + SHADOW_ROOM) * self.scale;
+        let centre_x = self.centre.0 * self.scale;
+        let centre_y = (self.centre.1 + self.sink) * self.scale;
+        let span = |from: f64, to: f64, limit: u32| {
+            device(from.floor()).min(limit)..device(to.ceil()).min(limit)
+        };
+        (
+            span(centre_x - half_width, centre_x + half_width, canvas_width),
+            span(
+                centre_y - half_height,
+                centre_y + half_height,
+                canvas_height,
+            ),
         )
     }
 
@@ -191,14 +230,21 @@ impl Placement {
 /// Paints looks, keeping the pill and its shadow while they do not change.
 #[derive(Default)]
 pub(super) struct Painter {
-    background: Option<([u64; 6], Vec<u8>)>,
+    background: Option<([u64; 7], Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Masks<'a> {
+    pub(super) label: Option<&'a Mask>,
+    pub(super) live: Option<&'a Mask>,
 }
 
 impl Painter {
-    pub(super) fn paint(&mut self, look: &Look, mask: Option<&Mask>, canvas: &mut Canvas<'_>) {
+    pub(super) fn paint(&mut self, look: &Look, masks: Masks<'_>, canvas: &mut Canvas<'_>) {
         let placement = Placement::new(look, canvas);
         let key = [
             look.width.to_bits(),
+            look.height.to_bits(),
             look.lift.to_bits(),
             look.opacity.to_bits(),
             u64::from(canvas.width),
@@ -211,7 +257,7 @@ impl Painter {
             .is_none_or(|(cached, _)| *cached != key)
         {
             let mut pixels = vec![0; canvas.pixels.len()];
-            paint_background(look, &placement, canvas.width, &mut pixels);
+            paint_background(look, &placement, (canvas.width, canvas.height), &mut pixels);
             self.background = Some((key, pixels));
         }
         if let Some((_, background)) = &self.background {
@@ -220,22 +266,17 @@ impl Painter {
         if look.opacity <= 0.0 {
             return;
         }
-        for (pixel, (x, y)) in canvas
-            .pixels
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(positions(canvas.width))
-        {
+        let pixels = canvas.pixels.as_chunks_mut::<4>().0;
+        for (x, y) in reached(&placement, canvas.width, canvas.height) {
             let (pill_x, pill_y) = placement.in_pill(x, y);
-            if pill_x < PADDING - 1.0
-                || pill_x > look.width
-                || !(-1.0..=HEIGHT + 1.0).contains(&pill_y)
+            if !(-1.0..=look.width + 1.0).contains(&pill_x)
+                || !(-1.0..=look.height + 1.0).contains(&pill_y)
             {
                 continue;
             }
-            let content = content_at(look, mask, &placement, pill_x, pill_y);
+            let content = content_at(look, masks, &placement, pill_x, pill_y);
             if content.alpha > 0.0 {
+                let pixel = &mut pixels[index(x, y, canvas.width)];
                 content
                     .faded_over(Premultiplied::read(*pixel), look.opacity)
                     .write(pixel);
@@ -244,30 +285,53 @@ impl Painter {
     }
 }
 
-fn positions(width: u32) -> impl Iterator<Item = (u32, u32)> {
-    (0..).flat_map(move |y| (0..width).map(move |x| (x, y)))
+fn reached(placement: &Placement, width: u32, height: u32) -> impl Iterator<Item = (u32, u32)> {
+    let (columns, rows) = placement.reach(width, height);
+    rows.flat_map(move |y| columns.clone().map(move |x| (x, y)))
 }
 
-fn paint_background(look: &Look, placement: &Placement, width: u32, pixels: &mut [u8]) {
+fn index(x: u32, y: u32, width: u32) -> usize {
+    usize::try_from(u64::from(y) * u64::from(width) + u64::from(x)).unwrap_or(usize::MAX)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to 0 and a whole number of device pixels on a canvas"
+)]
+fn device(value: f64) -> u32 {
+    value.clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+/// The corner radius: the pill's, turning into the card's as the live text makes it taller.
+fn radius(height: f64) -> f64 {
+    let grown = ((height - HEIGHT) / (CARD_TOP + LINE_HEIGHT)).clamp(0.0, 1.0);
+    RADIUS.blend(CARD_RADIUS, grown)
+}
+
+fn paint_background(
+    look: &Look,
+    placement: &Placement,
+    (width, height): (u32, u32),
+    pixels: &mut [u8],
+) {
     if look.opacity <= 0.0 {
         return;
     }
     let pixel = placement.pixel();
-    let half = (look.width / 2.0, RADIUS);
-    for (bytes, (x, y)) in pixels
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(positions(width))
-    {
+    let half = (look.width / 2.0, look.height / 2.0);
+    let radius = radius(look.height);
+    let pixels = pixels.as_chunks_mut::<4>().0;
+    for (x, y) in reached(placement, width, height) {
+        let bytes = &mut pixels[index(x, y, width)];
         let (pill_x, pill_y) = placement.in_pill(x, y);
-        let edge = rounded_box((pill_x - half.0, pill_y - half.1), half, RADIUS);
+        let edge = rounded_box((pill_x - half.0, pill_y - half.1), half, radius);
         let inside = coverage(edge, pixel);
         let outside = 1.0 - inside;
         let shadow_edge = rounded_box(
             (pill_x - half.0, pill_y - half.1 - SHADOW_DROP),
             half,
-            RADIUS,
+            radius,
         );
         let shadow =
             SHADOW_ALPHA * 0.5 * erfc(shadow_edge / (SHADOW_SIGMA * std::f64::consts::SQRT_2));
@@ -281,13 +345,61 @@ fn paint_background(look: &Look, placement: &Placement, width: u32, pixels: &mut
     }
 }
 
+/// What the pill or card shows at a point from its top left corner: the row of the wave and
+/// the label at the bottom, centred, and the live text above it.
 fn content_at(
+    look: &Look,
+    masks: Masks<'_>,
+    placement: &Placement,
+    x: f64,
+    y: f64,
+) -> Premultiplied {
+    let row_left = ((look.width - look.row) / 2.0).round();
+    let mut painted = row_at(
+        look,
+        masks.label,
+        placement,
+        x - row_left,
+        y - (look.height - HEIGHT),
+    );
+    if let (Some(live), Some(mask)) = (&look.live, masks.live) {
+        painted = painted.under(live_at(live, mask, look, placement, x, y));
+    }
+    painted
+}
+
+fn live_at(
+    live: &LiveLook,
+    mask: &Mask,
+    look: &Look,
+    placement: &Placement,
+    x: f64,
+    y: f64,
+) -> Premultiplied {
+    if x < CARD_PADDING || x > look.width - CARD_PADDING || y < CARD_TOP / 2.0 {
+        return Premultiplied::CLEAR;
+    }
+    let scale = placement.scale;
+    let left = look.width / 2.0 - (count(mask.width) / 2.0).round() / scale;
+    let above_bottom = HEIGHT + LINE_HEIGHT * count(live.lines.len()) - mask.top;
+    let top = look.height - (above_bottom * scale).round() / scale;
+    let (text, hint) = mask.sample((x - left) * scale, (y - top) * scale);
+    Premultiplied::of(HINT, hint)
+        .under(Premultiplied::of(WHITE, text))
+        .times(live.opacity)
+}
+
+/// The wave and the label at a point from the row's top left corner.
+fn row_at(
     look: &Look,
     mask: Option<&Mask>,
     placement: &Placement,
     x: f64,
     y: f64,
 ) -> Premultiplied {
+    if x < PADDING - 1.0 || !(-1.0..=HEIGHT + 1.0).contains(&y) {
+        return Premultiplied::CLEAR;
+    }
     let pixel = placement.pixel();
     let mut painted = Premultiplied::CLEAR;
     let nearest = ((x - PADDING) / BAR_PITCH).floor();
@@ -386,36 +498,51 @@ fn byte(share: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ABOVE_PANEL, Canvas, FILL, FILL_ALPHA, LABEL_LEFT, Mask, Painter, SURFACE_HEIGHT, byte,
-        erfc, whole,
+        ABOVE_PANEL, Canvas, FILL, FILL_ALPHA, LABEL_LEFT, Mask, Masks, Painter, byte, erfc, whole,
     };
     use crate::platform::kde_overlay::scene::{
-        BARS, BLUE, Bar, HINT, LOWEST_BAR, LabelLook, Look, ORANGE, RED, Rgb, Span, TALLEST_BAR,
-        WHITE,
+        BARS, BLUE, Bar, HINT, LOWEST_BAR, LabelLook, LiveLook, Look, ORANGE, RED, Rgb, Span,
+        TALLEST_BAR, WHITE,
     };
 
     const WIDTH: u32 = 400;
+    /// Room for the card with three lines of live text.
+    const HEIGHT: u32 = 166;
 
     fn look(heights: [f64; BARS]) -> Look {
         Look {
             opacity: 1.0,
             lift: 1.0,
             width: 126.0,
+            height: 44.0,
+            row: 126.0,
             bars: heights.map(|height| Bar {
                 height,
                 colour: WHITE,
                 joined: 0.0,
             }),
             label: None,
+            live: None,
         }
     }
 
     fn paint(look: &Look, mask: Option<&Mask>, scale: u32) -> Vec<u8> {
-        let height = 84 * scale;
+        paint_with(
+            look,
+            Masks {
+                label: mask,
+                live: None,
+            },
+            scale,
+        )
+    }
+
+    fn paint_with(look: &Look, masks: Masks<'_>, scale: u32) -> Vec<u8> {
+        let height = HEIGHT * scale;
         let mut pixels = vec![0; usize::try_from(WIDTH * scale * height * 4).unwrap()];
         Painter::default().paint(
             look,
-            mask,
+            masks,
             &mut Canvas {
                 width: WIDTH * scale,
                 height,
@@ -426,10 +553,10 @@ mod tests {
         pixels
     }
 
-    /// The pixel at a point of the pill, from its top left corner, in logical pixels.
+    /// The pixel at a point of the pill or card, from its top left corner, in logical pixels.
     fn pixel(pixels: &[u8], look: &Look, scale: u32, x: f64, y: f64) -> [u8; 4] {
         let left = (f64::from(WIDTH) - look.width) / 2.0;
-        let top = SURFACE_HEIGHT - ABOVE_PANEL - 44.0;
+        let top = f64::from(HEIGHT) - ABOVE_PANEL - look.height;
         let to_device = |value: f64| whole((value * f64::from(scale)).floor());
         let at = (to_device(top + y) * usize::try_from(WIDTH * scale).unwrap()
             + to_device(left + x))
@@ -609,6 +736,7 @@ mod tests {
     fn the_label_paints_its_text_in_its_colour_and_the_hint_in_grey() {
         let mut look = look([LOWEST_BAR; BARS]);
         look.width = 300.0;
+        look.row = 300.0;
         look.label = Some(LabelLook {
             spans: vec![Span {
                 text: "x".to_owned(),
@@ -646,6 +774,7 @@ mod tests {
     fn the_label_shows_only_as_much_as_its_room() {
         let mut look = look([LOWEST_BAR; BARS]);
         look.width = 300.0;
+        look.row = 300.0;
         look.label = Some(LabelLook {
             spans: Vec::new(),
             colour: WHITE,
@@ -685,6 +814,80 @@ mod tests {
         assert_eq!(pixel(&sunk, &look, 1, 63.5, 30.5), bgra(FILL, FILL_ALPHA));
         assert!(pixel(&risen, &look, 1, 63.5, 46.5)[3] < 100);
         assert_eq!(pixel(&sunk, &look, 1, 63.5, 46.5), bgra(FILL, FILL_ALPHA));
+    }
+
+    fn card(lines: usize) -> Look {
+        let mut look = look([LOWEST_BAR; BARS]);
+        look.width = 300.0;
+        look.height = 44.0 + 12.0 + 23.2 * f64::from(u32::try_from(lines).unwrap());
+        look.live = Some(LiveLook {
+            lines: vec![Vec::new(); lines],
+            opacity: 1.0,
+        });
+        look
+    }
+
+    #[test]
+    fn a_card_keeps_the_wave_centred_in_its_bottom_row() {
+        let mut look = card(1);
+        look.bars[0].height = TALLEST_BAR;
+        let pixels = paint(&look, None, 1);
+        let row_left = (300.0 - 126.0) / 2.0;
+        let row_top = 12.0 + 23.2;
+
+        assert_eq!(
+            pixel(&pixels, &look, 1, row_left + 16.5, row_top + 22.5),
+            bgra(WHITE, 1.0)
+        );
+        assert_eq!(
+            pixel(&pixels, &look, 1, row_left + 16.5, row_top - 2.5),
+            bgra(FILL, FILL_ALPHA)
+        );
+        assert_eq!(pixel(&pixels, &look, 1, 150.5, 5.5), bgra(FILL, FILL_ALPHA));
+    }
+
+    #[test]
+    fn a_card_has_tighter_corners_than_the_pills_round_ends() {
+        let pill = look([LOWEST_BAR; BARS]);
+        let card = card(3);
+
+        let pill_corner = pixel(&paint(&pill, None, 1), &pill, 1, 6.5, 6.5);
+        let card_corner = pixel(&paint(&card, None, 1), &card, 1, 6.5, 6.5);
+
+        assert!(pill_corner[3] < byte(FILL_ALPHA), "{pill_corner:?}");
+        assert_eq!(card_corner, bgra(FILL, FILL_ALPHA));
+    }
+
+    #[test]
+    fn the_live_text_stands_centred_above_the_row_its_agreed_words_white_the_rest_grey() {
+        let look = card(1);
+        let mask = Mask {
+            width: 4,
+            height: 2,
+            top: 5.0,
+            text: vec![255, 255, 0, 0, 255, 255, 0, 0],
+            hint: vec![0, 0, 255, 255, 0, 0, 255, 255],
+        };
+
+        let pixels = paint_with(
+            &look,
+            Masks {
+                label: None,
+                live: Some(&mask),
+            },
+            1,
+        );
+
+        assert_eq!(pixel(&pixels, &look, 1, 148.5, 17.5), bgra(WHITE, 1.0));
+        assert_eq!(pixel(&pixels, &look, 1, 151.5, 18.5), bgra(HINT, 1.0));
+        assert_eq!(
+            pixel(&pixels, &look, 1, 152.5, 17.5),
+            bgra(FILL, FILL_ALPHA)
+        );
+        assert_eq!(
+            pixel(&pixels, &look, 1, 147.5, 17.5),
+            bgra(FILL, FILL_ALPHA)
+        );
     }
 
     #[test]

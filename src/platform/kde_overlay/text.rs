@@ -7,7 +7,7 @@ use swash::zeno::{Format, Vector};
 use swash::{FontRef, GlyphId};
 
 use super::paint::Mask;
-use super::scene::{HEIGHT, Span};
+use super::scene::{HEIGHT, LINE_HEIGHT, Span, Typeface};
 use super::{count, whole};
 use crate::platform;
 use crate::xdg::{self, Env};
@@ -15,6 +15,7 @@ use crate::xdg::{self, Env};
 /// Plasma's UI font when kdeglobals names none.
 const DEFAULT_FAMILY: &str = "Noto Sans";
 const SIZE: f64 = 15.0;
+const LIVE_SIZE: f64 = 16.0;
 const MEDIUM: f32 = 500.0;
 const REGULAR: f32 = 400.0;
 
@@ -57,6 +58,20 @@ struct Placed {
     id: GlyphId,
     x: f64,
     hint: bool,
+    regular: bool,
+}
+
+impl Typeface {
+    fn size(self) -> f64 {
+        match self {
+            Self::Label => SIZE,
+            Self::Live => LIVE_SIZE,
+        }
+    }
+
+    fn regular(self, span: &Span) -> bool {
+        span.hint || self == Self::Live
+    }
 }
 
 impl Fonts {
@@ -74,28 +89,66 @@ impl Fonts {
     }
 
     /// The spans' width in logical pixels.
-    pub(super) fn width(&mut self, spans: &[Span]) -> f64 {
-        self.shape(spans, 1).1
+    pub(super) fn width(&mut self, typeface: Typeface, spans: &[Span]) -> f64 {
+        self.shape(spans, 1, typeface).1
     }
 
+    /// The label's text, its top relative to the pill's.
     pub(super) fn mask(&mut self, spans: &[Span], scale: u32) -> Mask {
-        let size = SIZE * f64::from(scale);
-        let (placed, width) = self.shape(spans, scale);
-        let (ascent, descent) = self.metrics();
+        let (placed, width) = self.shape(spans, scale, Typeface::Label);
+        let (ascent, descent) = self.metrics(Typeface::Label);
         let above = (ascent * f64::from(scale)).ceil() + 1.0;
         let below = (descent * f64::from(scale)).ceil() + 1.0;
-        let mut mask = Mask {
-            width: whole(width.ceil() + 2.0),
-            height: whole(above + below),
-            top: (HEIGHT + ascent - descent) / 2.0 - above / f64::from(scale),
-            text: Vec::new(),
-            hint: Vec::new(),
-        };
-        let length = mask.width * mask.height;
-        mask.text = vec![0; length];
-        mask.hint = vec![0; length];
+        let mut mask = Mask::new(
+            whole(width.ceil() + 2.0),
+            whole(above + below),
+            (HEIGHT + ascent - descent) / 2.0 - above / f64::from(scale),
+        );
+        self.render(&placed, Typeface::Label, scale, (0.0, above), &mut mask);
+        mask
+    }
+
+    /// The lines of the live text, each centred, its top relative to the first line's.
+    pub(super) fn live_mask(&mut self, lines: &[Vec<Span>], scale: u32) -> Mask {
+        let scale_by = f64::from(scale);
+        let shaped: Vec<(Vec<Placed>, f64)> = lines
+            .iter()
+            .map(|spans| self.shape(spans, scale, Typeface::Live))
+            .collect();
+        let widest = shaped.iter().map(|(_, width)| *width).fold(0.0, f64::max);
+        let (ascent, descent) = self.metrics(Typeface::Live);
+        let mut mask = Mask::new(
+            whole(widest.ceil() + 2.0),
+            whole((LINE_HEIGHT * count(lines.len()) * scale_by).ceil() + 2.0),
+            -1.0 / scale_by,
+        );
+        for (line, (placed, width)) in shaped.iter().enumerate() {
+            let left = ((widest - width) / 2.0).round();
+            let baseline = 1.0
+                + (LINE_HEIGHT * count(line) + (LINE_HEIGHT + ascent - descent) / 2.0) * scale_by;
+            self.render(
+                placed,
+                Typeface::Live,
+                scale,
+                (left, baseline.round()),
+                &mut mask,
+            );
+        }
+        mask
+    }
+
+    /// Draws the glyphs into the mask, the text's start and baseline at `origin` in device pixels.
+    fn render(
+        &mut self,
+        placed: &[Placed],
+        typeface: Typeface,
+        scale: u32,
+        origin: (f64, f64),
+        mask: &mut Mask,
+    ) {
+        let size = typeface.size() * f64::from(scale);
         for glyph in placed {
-            let face = if glyph.hint {
+            let face = if glyph.regular {
                 &self.regular
             } else {
                 &self.medium
@@ -118,8 +171,8 @@ impl Fonts {
                 continue;
             };
             let placement = image.placement;
-            let origin_x = left + f64::from(placement.left);
-            let origin_y = above - f64::from(placement.top);
+            let origin_x = origin.0 + left + f64::from(placement.left);
+            let origin_y = origin.1 - f64::from(placement.top);
             for (row, line) in image
                 .data
                 .chunks_exact(usize::try_from(placement.width).unwrap_or(1).max(1))
@@ -139,27 +192,28 @@ impl Fonts {
                 }
             }
         }
-        mask
     }
 
-    /// Ascent and descent of the medium face at the label's size, in logical pixels.
-    fn metrics(&self) -> (f64, f64) {
-        self.medium.font().map_or((SIZE, 0.0), |font| {
-            let metrics = font.metrics(&[]).scale(narrow(SIZE));
+    /// Ascent and descent of the typeface's text face at its size, in logical pixels.
+    fn metrics(&self, typeface: Typeface) -> (f64, f64) {
+        let face = match typeface {
+            Typeface::Label => &self.medium,
+            Typeface::Live => &self.regular,
+        };
+        let size = typeface.size();
+        face.font().map_or((size, 0.0), |font| {
+            let metrics = font.metrics(&[]).scale(narrow(size));
             (f64::from(metrics.ascent), f64::from(metrics.descent.abs()))
         })
     }
 
-    fn shape(&mut self, spans: &[Span], scale: u32) -> (Vec<Placed>, f64) {
-        let size = SIZE * f64::from(scale);
+    fn shape(&mut self, spans: &[Span], scale: u32, typeface: Typeface) -> (Vec<Placed>, f64) {
+        let size = typeface.size() * f64::from(scale);
         let mut placed = Vec::new();
         let mut pen = 0.0;
         for span in spans {
-            let face = if span.hint {
-                &self.regular
-            } else {
-                &self.medium
-            };
+            let regular = typeface.regular(span);
+            let face = if regular { &self.regular } else { &self.medium };
             let Some(font) = face.font() else {
                 continue;
             };
@@ -176,6 +230,7 @@ impl Fonts {
                         id: glyph.id,
                         x: pen + f64::from(glyph.x),
                         hint: span.hint,
+                        regular,
                     });
                     pen += f64::from(glyph.advance);
                 }
@@ -242,8 +297,31 @@ fn narrow(value: f64) -> f32 {
 mod tests {
     use std::path::PathBuf;
 
-    use super::super::scene::Span;
+    use super::super::scene::{LINE_HEIGHT, Span, Typeface};
     use super::{Fonts, located, pattern, ui_family};
+
+    fn span(text: &str, hint: bool) -> Span {
+        Span {
+            text: text.to_owned(),
+            hint,
+        }
+    }
+
+    /// The columns and rows a coverage has any text in.
+    fn extent(coverage: &[u8], width: usize) -> Option<((usize, usize), (usize, usize))> {
+        let inked: Vec<(usize, usize)> = coverage
+            .iter()
+            .enumerate()
+            .filter(|(_, coverage)| **coverage > 0)
+            .map(|(at, _)| (at % width, at / width))
+            .collect();
+        let columns = inked.iter().map(|(x, _)| *x);
+        let rows = inked.iter().map(|(_, y)| *y);
+        Some((
+            (columns.clone().min()?, columns.max()?),
+            (rows.clone().min()?, rows.max()?),
+        ))
+    }
 
     #[test]
     fn the_label_reaches_past_its_logical_width_at_twice_the_scale() {
@@ -258,7 +336,7 @@ mod tests {
                 hint: true,
             },
         ];
-        let logical = fonts.width(&spans);
+        let logical = fonts.width(Typeface::Label, &spans);
 
         let mask = fonts.mask(&spans, 2);
 
@@ -272,6 +350,49 @@ mod tests {
             f64::from(u32::try_from(rightmost).unwrap()) > 2.0 * logical - 8.0,
             "the hint ends at {rightmost} of {} device pixels",
             2.0 * logical
+        );
+    }
+
+    #[test]
+    fn the_live_text_is_regular_and_larger_than_the_labels_hint_by_16_to_15() {
+        let mut fonts = Fonts::load(&|_| None).unwrap();
+        let hint = [span("Bitte schau dir das an", true)];
+        let agreed = [span("Bitte schau dir das an", false)];
+
+        let label = fonts.width(Typeface::Label, &hint);
+        let live = fonts.width(Typeface::Live, &hint);
+
+        assert!((live / label - 16.0 / 15.0).abs() < 0.02, "{live} {label}");
+        assert!((fonts.width(Typeface::Live, &agreed) - live).abs() < 1e-9);
+    }
+
+    #[test]
+    fn each_line_of_live_text_stands_centred_below_the_one_before() {
+        let mut fonts = Fonts::load(&|_| None).unwrap();
+        let lines = [
+            vec![span("Hallo", false)],
+            vec![span("und noch etwas mehr Text", true)],
+        ];
+
+        let mask = fonts.live_mask(&lines, 2);
+
+        let ((left, right), (top, bottom)) = extent(&mask.text, mask.width).unwrap();
+        let (_, (hint_top, hint_bottom)) = extent(&mask.hint, mask.width).unwrap();
+        let line = 2.0 * LINE_HEIGHT;
+        let middle = f64::from(u32::try_from(left + right).unwrap()) / 2.0;
+        let centre = f64::from(u32::try_from(mask.width).unwrap()) / 2.0;
+        assert!((middle - centre).abs() < 4.0, "{middle} {centre}");
+        assert!(
+            f64::from(u32::try_from(bottom).unwrap()) < line,
+            "{top} {bottom}"
+        );
+        assert!(
+            f64::from(u32::try_from(hint_top).unwrap()) > line,
+            "{hint_top}"
+        );
+        assert!(
+            f64::from(u32::try_from(hint_bottom).unwrap()) < 2.0 * line,
+            "{hint_bottom}"
         );
     }
 

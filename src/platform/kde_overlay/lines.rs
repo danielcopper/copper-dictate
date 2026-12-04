@@ -33,6 +33,9 @@ fn event(message: OverlayMessage) -> OverlayEvent {
     match message {
         OverlayMessage::Recording => OverlayEvent::Recording,
         OverlayMessage::Level { dbfs } => OverlayEvent::Level { dbfs },
+        OverlayMessage::LiveText { agreed, tentative } => {
+            OverlayEvent::LiveText { agreed, tentative }
+        }
         OverlayMessage::LimitNear { seconds } => OverlayEvent::LimitNear { seconds },
         OverlayMessage::AtLimit => OverlayEvent::AtLimit,
         OverlayMessage::Transcribing => OverlayEvent::Transcribing,

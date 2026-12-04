@@ -52,11 +52,12 @@ pub(crate) enum Reply {
 }
 
 /// What the daemon writes the overlay on its standard input.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(crate) enum OverlayMessage {
     Recording,
     Level { dbfs: f64 },
+    LiveText { agreed: String, tentative: String },
     LimitNear { seconds: u64 },
     AtLimit,
     Transcribing,

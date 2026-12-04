@@ -12,6 +12,8 @@ use crate::session::Replacement;
 use crate::xdg::{self, Env};
 
 const API_KEY_VARIABLE: &str = "COPPER_DICTATE_FINAL_API_KEY";
+const LIVE_API_KEY_VARIABLE: &str = "COPPER_DICTATE_LIVE_API_KEY";
+const DEFAULT_LIVE_INTERVAL_MS: u64 = 1000;
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
 const DEFAULT_ANSWER_TIMEOUT_SECONDS: u64 = 30;
@@ -21,6 +23,8 @@ const PROMPT_TOKEN_LIMIT: usize = 223;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) final_server: FinalServerConfig,
+    /// `None` while the live preview is off.
+    pub(crate) live_server: Option<LiveServerConfig>,
     pub(crate) replacements: Vec<Replacement>,
     pub(crate) max_recording: Duration,
     pub(crate) insertion: InsertionConfig,
@@ -46,6 +50,23 @@ pub(crate) struct FinalServerConfig {
     pub(crate) vocabulary_prompt: Option<String>,
     /// How long the final server may take to answer beyond the recording's length.
     pub(crate) answer_timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveServerConfig {
+    pub(crate) kind: LiveServerKind,
+    pub(crate) endpoint: Uri,
+    pub(crate) model: String,
+    pub(crate) api_key: Option<ApiKey>,
+    /// How often the live text is brought up to date.
+    pub(crate) interval: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LiveServerKind {
+    /// A transcription endpoint the client sends windows of the recording to.
+    Transcription,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -108,6 +129,8 @@ pub(crate) enum ConfigError {
     },
     #[error("the environment variable {API_KEY_VARIABLE} {0}")]
     KeyVariable(KeyError),
+    #[error("the environment variable {LIVE_API_KEY_VARIABLE} {0}")]
+    LiveKeyVariable(KeyError),
 }
 
 #[derive(Deserialize)]
@@ -115,6 +138,8 @@ pub(crate) enum ConfigError {
 struct File {
     #[serde(rename = "final")]
     final_server: FinalSection,
+    #[serde(rename = "live")]
+    live_server: Option<LiveSection>,
     #[serde(default)]
     recording: RecordingSection,
     #[serde(default)]
@@ -151,6 +176,27 @@ struct FinalSection {
 
 fn default_answer_timeout_seconds() -> u64 {
     DEFAULT_ANSWER_TIMEOUT_SECONDS
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveSection {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    kind: LiveServerKind,
+    endpoint: String,
+    model: String,
+    api_key_file: Option<PathBuf>,
+    #[serde(default = "default_live_interval_ms")]
+    interval_ms: u64,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn default_live_interval_ms() -> u64 {
+    DEFAULT_LIVE_INTERVAL_MS
 }
 
 #[derive(Deserialize)]
@@ -228,6 +274,10 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             file.final_server.endpoint
         ))
     })?;
+    let live_server = match file.live_server {
+        Some(live) => live_server(live, path, env)?,
+        None => None,
+    };
 
     let vocabulary_prompt = vocabulary_prompt(&file.final_server.terms).map_err(invalid)?;
     let replacements = file
@@ -245,27 +295,16 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let api_key = match file.final_server.api_key_file {
-        Some(key_file) => {
-            let key_file = path.parent().unwrap_or(Path::new("")).join(key_file);
-            let key = fs::read(&key_file)
-                .map_err(KeyError::Read)
-                .and_then(|raw| ApiKey::parse(&raw));
-            Some(key.map_err(|problem| ConfigError::KeyFile {
-                path: key_file,
-                config: path.to_owned(),
-                problem,
-            })?)
-        }
-        None => match env(API_KEY_VARIABLE) {
-            Some(value) if !value.is_empty() => {
-                Some(ApiKey::parse(value.as_encoded_bytes()).map_err(ConfigError::KeyVariable)?)
-            }
-            _ => None,
-        },
-    };
+    let api_key = api_key(
+        file.final_server.api_key_file,
+        API_KEY_VARIABLE,
+        ConfigError::KeyVariable,
+        path,
+        env,
+    )?;
 
     Ok(Config {
+        live_server,
         final_server: FinalServerConfig {
             endpoint,
             model: file.final_server.model,
@@ -282,6 +321,72 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             enabled: file.notifications.enabled,
         },
     })
+}
+
+fn live_server(
+    live: LiveSection,
+    path: &Path,
+    env: Env<'_>,
+) -> Result<Option<LiveServerConfig>, ConfigError> {
+    let invalid = |message: String| ConfigError::Invalid {
+        path: path.to_owned(),
+        message,
+    };
+    if live.interval_ms == 0 {
+        return Err(invalid(
+            "interval_ms in [live] must be at least 1".to_owned(),
+        ));
+    }
+    let endpoint = parse_endpoint(&live.endpoint).ok_or_else(|| {
+        invalid(format!(
+            "endpoint in [live] must be an http or https URL with a host, not {:?}",
+            live.endpoint
+        ))
+    })?;
+    if !live.enabled {
+        return Ok(None);
+    }
+    Ok(Some(LiveServerConfig {
+        kind: live.kind,
+        endpoint,
+        model: live.model,
+        api_key: api_key(
+            live.api_key_file,
+            LIVE_API_KEY_VARIABLE,
+            ConfigError::LiveKeyVariable,
+            path,
+            env,
+        )?,
+        interval: Duration::from_millis(live.interval_ms),
+    }))
+}
+
+fn api_key(
+    key_file: Option<PathBuf>,
+    variable: &str,
+    variable_error: fn(KeyError) -> ConfigError,
+    path: &Path,
+    env: Env<'_>,
+) -> Result<Option<ApiKey>, ConfigError> {
+    match key_file {
+        Some(key_file) => {
+            let key_file = path.parent().unwrap_or(Path::new("")).join(key_file);
+            let key = fs::read(&key_file)
+                .map_err(KeyError::Read)
+                .and_then(|raw| ApiKey::parse(&raw));
+            Ok(Some(key.map_err(|problem| ConfigError::KeyFile {
+                path: key_file,
+                config: path.to_owned(),
+                problem,
+            })?))
+        }
+        None => match env(variable) {
+            Some(value) if !value.is_empty() => Ok(Some(
+                ApiKey::parse(value.as_encoded_bytes()).map_err(variable_error)?,
+            )),
+            _ => Ok(None),
+        },
+    }
 }
 
 fn vocabulary_prompt(terms: &[String]) -> Result<Option<String>, String> {
@@ -329,7 +434,7 @@ mod tests {
 
     use super::{
         ApiKey, Config, ConfigError, FinalServerConfig, InsertionConfig, KeyError,
-        NotificationConfig, estimated_tokens, load, path,
+        LiveServerConfig, LiveServerKind, NotificationConfig, estimated_tokens, load, path,
     };
     use crate::session::Replacement;
     use crate::test_support::TempDir;
@@ -439,6 +544,7 @@ mod tests {
                     vocabulary_prompt: None,
                     answer_timeout: Duration::from_secs(30),
                 },
+                live_server: None,
                 replacements: Vec::new(),
                 max_recording: Duration::from_mins(15),
                 insertion: InsertionConfig {
@@ -447,6 +553,198 @@ mod tests {
                 notifications: NotificationConfig { enabled: true },
             }
         );
+    }
+
+    const LIVE: &str = r#"
+        [live]
+        kind = "transcription"
+        endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
+        model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
+    "#;
+
+    fn live_config(live: &str, pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &format!("{MINIMAL}{live}"));
+        load(&config_path, &env(pairs))
+    }
+
+    fn live_invalid(live: &str) -> String {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &format!("{MINIMAL}{live}"));
+        invalid_message(load(&config_path, &env(&[])), &config_path)
+    }
+
+    #[test]
+    fn a_live_section_gives_its_kind_endpoint_and_model_and_a_one_second_interval() {
+        let config = live_config(LIVE, &[]).unwrap();
+
+        assert_eq!(
+            config.live_server,
+            Some(LiveServerConfig {
+                kind: LiveServerKind::Transcription,
+                endpoint: "http://127.0.0.1:8080/v1/audio/transcriptions"
+                    .parse()
+                    .unwrap(),
+                model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
+                api_key: None,
+                interval: Duration::from_secs(1),
+            })
+        );
+    }
+
+    #[test]
+    fn the_live_interval_is_configurable() {
+        let config = live_config(
+            &format!(
+                "{LIVE}interval_ms = 500
+"
+            ),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.live_server.unwrap().interval,
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn a_zero_live_interval_is_refused() {
+        assert_eq!(
+            live_invalid(&format!(
+                "{LIVE}interval_ms = 0
+"
+            )),
+            "interval_ms in [live] must be at least 1"
+        );
+    }
+
+    #[test]
+    fn the_live_preview_can_be_turned_off_and_its_key_is_then_not_read() {
+        let config = live_config(
+            &format!(
+                "{LIVE}enabled = false
+api_key_file = \"absent.key\"
+"
+            ),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(config.live_server, None);
+    }
+
+    #[test]
+    fn a_live_section_turned_on_explicitly_is_the_same_as_one_without_the_switch() {
+        assert_eq!(
+            live_config(
+                &format!(
+                    "{LIVE}enabled = true
+"
+                ),
+                &[]
+            )
+            .unwrap(),
+            live_config(LIVE, &[]).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_unknown_kind_of_live_server_is_refused_naming_the_known_one() {
+        let message = live_invalid(&LIVE.replace("\"transcription\"", "\"realtime\""));
+
+        assert!(message.contains("unknown variant `realtime`"), "{message}");
+        assert!(message.contains("`transcription`"), "{message}");
+    }
+
+    #[test]
+    fn a_live_section_without_a_kind_endpoint_or_model_is_refused() {
+        for field in ["kind", "endpoint", "model"] {
+            let live = LIVE
+                .lines()
+                .filter(|line| !line.trim_start().starts_with(field))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let message = live_invalid(&live);
+
+            assert!(
+                message.contains(&format!("missing field `{field}`")),
+                "{field}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_live_endpoint_must_be_an_http_or_https_url_with_a_host() {
+        let live = LIVE.replace("http://127.0.0.1:8080", "ftp://127.0.0.1:8080");
+
+        let message = live_invalid(&live);
+
+        assert!(
+            message.starts_with("endpoint in [live] must be an http or https URL"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_live_key_comes_from_its_own_environment_variable_and_not_the_final_ones() {
+        let config = live_config(
+            LIVE,
+            &[
+                ("COPPER_DICTATE_FINAL_API_KEY", "final-key"),
+                ("COPPER_DICTATE_LIVE_API_KEY", "live-key"),
+            ],
+        )
+        .unwrap();
+        let only_final =
+            live_config(LIVE, &[("COPPER_DICTATE_FINAL_API_KEY", "final-key")]).unwrap();
+
+        assert_eq!(config.live_server.unwrap().api_key, Some(key("live-key")));
+        assert_eq!(config.final_server.api_key, Some(key("final-key")));
+        assert_eq!(only_final.live_server.unwrap().api_key, None);
+    }
+
+    #[test]
+    fn the_live_key_file_is_read_from_the_configuration_files_directory() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("live.key"), "sk-live\n").unwrap();
+        let config_path = write_config(
+            &dir,
+            &format!("{MINIMAL}{LIVE}api_key_file = \"live.key\"\n"),
+        );
+
+        let config = load(
+            &config_path,
+            &env(&[("COPPER_DICTATE_LIVE_API_KEY", "env-key")]),
+        )
+        .unwrap();
+
+        assert_eq!(config.live_server.unwrap().api_key, Some(key("sk-live")));
+    }
+
+    #[test]
+    fn an_invalid_live_key_variable_stops_the_start_and_names_the_variable() {
+        let error = live_config(LIVE, &[("COPPER_DICTATE_LIVE_API_KEY", "two words")]).unwrap_err();
+
+        assert!(
+            matches!(error, ConfigError::LiveKeyVariable(KeyError::Invalid)),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().starts_with(
+                "the environment variable COPPER_DICTATE_LIVE_API_KEY holds no valid key"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_live_section_cannot_hold_a_key() {
+        let message = live_invalid(&format!("{LIVE}api_key = \"secret\"\n"));
+
+        assert!(message.contains("unknown field `api_key`"), "{message}");
     }
 
     #[test]

@@ -266,6 +266,15 @@ impl Capture for FakeCapture {
         microphone::level(&self.stopped.recording.samples)
     }
 
+    fn recorded(&self, from: usize) -> Vec<i16> {
+        self.stopped
+            .recording
+            .samples
+            .get(from..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
         self.events.send("stop")?;
         Ok(self.stopped)
@@ -283,6 +292,10 @@ impl AudioSource for MicrophoneThatStops {
 impl Capture for MicrophoneThatStops {
     fn level(&self) -> Option<f64> {
         None
+    }
+
+    fn recorded(&self, _: usize) -> Vec<i16> {
+        Vec::new()
     }
 
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
@@ -494,7 +507,7 @@ impl FakeOverlay {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, event)| *event)
+            .map(|(_, event)| event.clone())
             .collect()
     }
 }
@@ -505,10 +518,14 @@ impl Overlay for FakeOverlay {
     }
 }
 
-pub(crate) fn every_overlay_event() -> [OverlayEvent; 8] {
+pub(crate) fn every_overlay_event() -> [OverlayEvent; 9] {
     [
         OverlayEvent::Recording,
         OverlayEvent::Level { dbfs: -23.5 },
+        OverlayEvent::LiveText {
+            agreed: "Please look at the rebase onto main and".to_owned(),
+            tentative: "check whether".to_owned(),
+        },
         OverlayEvent::LimitNear { seconds: 60 },
         OverlayEvent::AtLimit,
         OverlayEvent::Transcribing,
@@ -694,6 +711,7 @@ pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServ
         audio,
         speech_detector: Box::new(FakeSpeechDetector),
         final_server,
+        live_server: None,
         insertion: Box::new(FakeInsertion::default()),
         copying: Box::new(FakeInsertion::default()),
         kept: Box::new(FakeKeptRecording::default()),

@@ -85,6 +85,10 @@ impl Captured {
         level(&self.samples)
     }
 
+    fn recorded(&self, from: usize) -> Vec<i16> {
+        self.samples.get(from..).unwrap_or_default().to_vec()
+    }
+
     fn take(&mut self) -> Result<Stopped, BoxError> {
         match self.failure.take() {
             Some(error) => {
@@ -137,6 +141,10 @@ impl AudioSource for Microphone {
 impl Capture for MicrophoneCapture {
     fn level(&self) -> Option<f64> {
         lock(&self.captured).level()
+    }
+
+    fn recorded(&self, from: usize) -> Vec<i16> {
+        lock(&self.captured).recorded(from)
     }
 
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
@@ -389,6 +397,16 @@ mod tests {
     fn silence_has_the_lowest_level_and_no_samples_none() {
         assert_eq!(level(&[0; 600]), Some(SILENCE_DBFS));
         assert_eq!(level(&[]), None);
+    }
+
+    #[test]
+    fn a_capture_hands_out_what_it_collected_from_a_sample_on() {
+        let mut captured = Captured::new(16_000, 1);
+        captured.push([0.0, 0.5, -0.5]);
+
+        assert_eq!(captured.recorded(1), [16_384, -16_384]);
+        assert_eq!(captured.recorded(3), Vec::<i16>::new());
+        assert_eq!(captured.recorded(4), Vec::<i16>::new(), "beyond the end");
     }
 
     #[test]

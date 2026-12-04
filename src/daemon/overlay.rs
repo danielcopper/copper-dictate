@@ -129,16 +129,16 @@ struct Feeder {
 impl Feeder {
     fn run(mut self) {
         while let Some(event) = self.shared.next() {
-            self.deliver(event);
+            self.deliver(&event);
         }
     }
 
     /// Writes the event to the overlay; a dictation's start that finds it gone starts it
     /// again, even when the write is what finds it gone.
-    fn deliver(&mut self, event: OverlayEvent) {
+    fn deliver(&mut self, event: &OverlayEvent) {
         for _ in 0..2 {
             if self.input.is_none() {
-                if event != OverlayEvent::Recording {
+                if *event != OverlayEvent::Recording {
                     return;
                 }
                 self.input = self.spawn();
@@ -218,11 +218,15 @@ fn writable(input: &ChildStdin) -> io::Result<()> {
     Ok(())
 }
 
-fn message(event: OverlayEvent) -> OverlayMessage {
+fn message(event: &OverlayEvent) -> OverlayMessage {
     match event {
         OverlayEvent::Recording => OverlayMessage::Recording,
-        OverlayEvent::Level { dbfs } => OverlayMessage::Level { dbfs },
-        OverlayEvent::LimitNear { seconds } => OverlayMessage::LimitNear { seconds },
+        OverlayEvent::Level { dbfs } => OverlayMessage::Level { dbfs: *dbfs },
+        OverlayEvent::LiveText { agreed, tentative } => OverlayMessage::LiveText {
+            agreed: agreed.clone(),
+            tentative: tentative.clone(),
+        },
+        OverlayEvent::LimitNear { seconds } => OverlayMessage::LimitNear { seconds: *seconds },
         OverlayEvent::AtLimit => OverlayMessage::AtLimit,
         OverlayEvent::Transcribing => OverlayMessage::Transcribing,
         OverlayEvent::Done => OverlayMessage::Done,
@@ -250,7 +254,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{OverlayProcess, QUEUED, WRITE_DEADLINE, message};
-    use crate::session::{Overlay, OverlayEvent};
+    use crate::daemon::protocol::write_message;
+    use crate::session::{Overlay, OverlayEvent, SHOWN_LIVE_TEXT};
     use crate::test_support::{TempDir, documented_overlay_lines, every_overlay_event, wait_until};
 
     fn shell(script: &str, file: &Path) -> impl Fn() -> Command + Send + 'static {
@@ -371,6 +376,8 @@ mod tests {
     const PIPE: usize = 64 * 1024;
     /// poll(2) reports a pipe full once its last page is in use.
     const PAGE: usize = 4096;
+    /// Linux's `PIPE_BUF`, below which a write to a pipe is never split.
+    const PIPE_BUF: usize = 4096;
 
     #[test]
     fn an_overlay_whose_full_input_stays_unread_for_two_seconds_is_ended_and_started_again() {
@@ -440,7 +447,7 @@ mod tests {
         let filling = Instant::now();
         while filling.elapsed() < Duration::from_millis(500) {
             for _ in 0..50 {
-                show(level);
+                show(level.clone());
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -448,14 +455,14 @@ mod tests {
         show(OverlayEvent::Done);
         show(OverlayEvent::Recording);
         for _ in 0..1000 {
-            show(level);
+            show(level.clone());
         }
         show(OverlayEvent::Cancelled);
 
         assert!(slowest < Duration::from_millis(500), "{slowest:?}");
         wait_until(|| written(&file).ends_with("{\"event\":\"cancelled\"}\n"));
         let written = written(&file);
-        let level_line = serde_json::to_string(&message(level)).unwrap();
+        let level_line = serde_json::to_string(&message(&level)).unwrap();
         let (levels, states): (Vec<&str>, Vec<&str>) =
             written.lines().partition(|line| *line == level_line);
         assert_eq!(
@@ -479,10 +486,24 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_live_text_event_fits_in_one_write_to_the_overlay() {
+        let widest = "\u{1d11e}".repeat(SHOWN_LIVE_TEXT);
+        let event = OverlayEvent::LiveText {
+            agreed: widest.clone(),
+            tentative: widest,
+        };
+
+        let mut line = Vec::new();
+        write_message(&mut line, &message(&event)).unwrap();
+
+        assert!(line.len() < PIPE_BUF, "{} bytes", line.len());
+    }
+
+    #[test]
     fn the_protocol_document_lists_every_event_as_it_is_written() {
         let written: Vec<String> = every_overlay_event()
             .iter()
-            .map(|event| serde_json::to_string(&message(*event)).unwrap())
+            .map(|event| serde_json::to_string(&message(event)).unwrap())
             .collect();
 
         assert_eq!(documented_overlay_lines(), written);

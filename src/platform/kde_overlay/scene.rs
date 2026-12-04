@@ -31,6 +31,21 @@ pub(super) const BLUE: Rgb = Rgb::new(61.0, 174.0, 233.0);
 pub(super) const RED: Rgb = Rgb::new(218.0, 68.0, 83.0);
 pub(super) const HINT: Rgb = Rgb::new(160.0, 164.0, 168.0);
 
+/// The widest the card grows, its padding included.
+pub(super) const CARD_WIDTH: f64 = 720.0;
+/// The room beside the live text.
+pub(super) const CARD_PADDING: f64 = 18.0;
+/// The room above the live text.
+pub(super) const CARD_TOP: f64 = 12.0;
+pub(super) const CARD_RADIUS: f64 = 18.0;
+/// 1.45 times the live text's size.
+pub(super) const LINE_HEIGHT: f64 = 23.2;
+/// The lines of live text the card shows at most.
+pub(super) const LINES: usize = 3;
+/// The height the live text adds to the pill at most.
+pub(super) const CARD_ROOM: f64 = CARD_TOP + 3.0 * LINE_HEIGHT;
+const TEXT_WIDTH: f64 = CARD_WIDTH - 2.0 * CARD_PADDING;
+
 const HEIGHT_MOTION: Timing = Timing::new(120, EASE_OUT);
 const COLOUR_MOTION: Timing = Timing::new(450, EASE);
 /// When the outermost bars' colour and line start to change after the middle ones'.
@@ -40,6 +55,7 @@ const WIDTH_MOTION: Timing = Timing::new(400, OVERSHOOT);
 const PADDING_MOTION: Timing = Timing::new(250, EASE);
 const OPACITY_MOTION: Timing = Timing::new(300, EASE);
 const LIFT_MOTION: Timing = Timing::new(350, SPRING);
+const CARD_MOTION: Timing = Timing::new(250, EASE);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Rgb {
@@ -68,11 +84,19 @@ impl Blend for Rgb {
     }
 }
 
-/// A stretch of the label in one style: the hint's is lighter and regular, the rest medium.
+/// A stretch of text in one style: the hint's is grey and regular; the rest is the typeface's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Span {
     pub(super) text: String,
     pub(super) hint: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Typeface {
+    /// The label beside the wave: medium, its hint regular.
+    Label,
+    /// The live text above the wave: larger and regular, the tentative words as the hint.
+    Live,
 }
 
 impl Span {
@@ -90,9 +114,21 @@ pub(super) struct Look {
     pub(super) opacity: f64,
     /// From 0, sunk in, to 1, risen.
     pub(super) lift: f64,
+    /// The pill's width, or the card's once live text shows.
     pub(super) width: f64,
+    pub(super) height: f64,
+    /// The width of the row of the wave and the label, at the bottom.
+    pub(super) row: f64,
     pub(super) bars: [Bar; BARS],
     pub(super) label: Option<LabelLook>,
+    pub(super) live: Option<LiveLook>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LiveLook {
+    /// The newest line at the bottom, each in the live typeface.
+    pub(super) lines: Vec<Vec<Span>>,
+    pub(super) opacity: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,7 +266,12 @@ impl Label {
         }
     }
 
-    fn set(&mut self, content: Content, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
+    fn set(
+        &mut self,
+        content: Content,
+        now: Instant,
+        measure: &mut dyn FnMut(Typeface, &[Span]) -> f64,
+    ) {
         self.next = None;
         let showing = self.content != Content::Nothing && self.opacity.target() > 0.0;
         if content == Content::Nothing {
@@ -245,15 +286,21 @@ impl Label {
         }
     }
 
-    fn show(&mut self, content: Content, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
+    fn show(
+        &mut self,
+        content: Content,
+        now: Instant,
+        measure: &mut dyn FnMut(Typeface, &[Span]) -> f64,
+    ) {
         self.content = content;
         self.opacity.to(1.0, now);
-        self.room.to(GAP + measure(&content.spans(now)), now);
+        self.room
+            .to(GAP + measure(Typeface::Label, &content.spans(now)), now);
         self.padding.to(PADDING_BESIDE_TEXT, now);
         self.colour.to(content.colour(), now);
     }
 
-    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
+    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(Typeface, &[Span]) -> f64) {
         if let Some((content, at)) = self.next
             && now >= at
         {
@@ -261,7 +308,10 @@ impl Label {
             self.show(content, at, measure);
         }
         if self.content != Content::Nothing && self.opacity.target() > 0.0 {
-            self.room.to(GAP + measure(&self.content.spans(now)), now);
+            self.room.to(
+                GAP + measure(Typeface::Label, &self.content.spans(now)),
+                now,
+            );
         }
     }
 
@@ -296,6 +346,189 @@ impl Label {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct Word {
+    text: String,
+    tentative: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    words: Vec<Word>,
+    width: f64,
+}
+
+impl Line {
+    /// The words as spans: the tentative ones as the hint, a space before each but the first.
+    fn spans(words: &[Word]) -> Vec<Span> {
+        let mut spans: Vec<Span> = Vec::new();
+        for word in words {
+            match spans.last_mut() {
+                Some(last) if last.hint == word.tentative => {
+                    last.text.push(' ');
+                    last.text.push_str(&word.text);
+                }
+                last => {
+                    if let Some(last) = last {
+                        last.text.push(' ');
+                    }
+                    spans.push(Span {
+                        text: word.text.clone(),
+                        hint: word.tentative,
+                    });
+                }
+            }
+        }
+        spans
+    }
+}
+
+/// The live text in lines as wide as the card's text, each filled with as many words as fit.
+struct Live {
+    /// The full lines of agreed words before the last line, which later words no longer change.
+    settled: Vec<Line>,
+    /// The newest at the bottom.
+    shown: Vec<Line>,
+    width: Tween<f64>,
+    /// What the lines add to the pill's height.
+    height: Tween<f64>,
+    opacity: Tween<f64>,
+}
+
+impl Live {
+    fn new(now: Instant) -> Self {
+        Self {
+            settled: Vec::new(),
+            shown: Vec::new(),
+            width: Tween::still(0.0, CARD_MOTION, now),
+            height: Tween::still(0.0, CARD_MOTION, now),
+            opacity: Tween::still(0.0, FADE, now),
+        }
+    }
+
+    fn set(
+        &mut self,
+        agreed: &str,
+        tentative: &str,
+        now: Instant,
+        measure: &mut dyn FnMut(Typeface, &[Span]) -> f64,
+    ) {
+        let agreed: Vec<&str> = agreed.split_whitespace().collect();
+        let after_settled = self.after_settled(&agreed);
+        let words = agreed[after_settled..]
+            .iter()
+            .map(|text| Word {
+                text: (*text).to_owned(),
+                tentative: false,
+            })
+            .chain(tentative.split_whitespace().map(|text| Word {
+                text: text.to_owned(),
+                tentative: true,
+            }));
+        let lines = wrap(words, measure);
+        let settling = lines[..lines.len().saturating_sub(1)]
+            .iter()
+            .take_while(|line| line.words.iter().all(|word| !word.tentative))
+            .count();
+        self.settled.extend_from_slice(&lines[..settling]);
+        let kept = self.settled.len().saturating_sub(LINES);
+        self.settled.drain(..kept);
+        let mut shown: Vec<Line> = self.settled.clone();
+        shown.extend_from_slice(&lines[settling..]);
+        let hidden = shown.len().saturating_sub(LINES);
+        shown.drain(..hidden);
+        self.shown = shown;
+        let widest = self
+            .shown
+            .iter()
+            .map(|line| line.width)
+            .fold(0.0, f64::max)
+            .min(TEXT_WIDTH);
+        self.width.to(widest, now);
+        self.height.to(
+            if self.shown.is_empty() {
+                0.0
+            } else {
+                CARD_TOP + LINE_HEIGHT * count(self.shown.len())
+            },
+            now,
+        );
+        self.opacity
+            .to(if self.shown.is_empty() { 0.0 } else { 1.0 }, now);
+    }
+
+    /// Where the agreed words after the settled lines begin. The agreed text may start inside
+    /// the settled lines, its front cut off; when it does not overlap them, nothing stays settled.
+    fn after_settled(&mut self, agreed: &[&str]) -> usize {
+        let settled: Vec<&str> = self
+            .settled
+            .iter()
+            .flat_map(|line| line.words.iter().map(|word| word.text.as_str()))
+            .collect();
+        if settled.is_empty() {
+            return 0;
+        }
+        let found = (1..=agreed.len()).rev().find(|&end| {
+            let overlap = settled.len().min(end);
+            agreed[end - overlap..end] == settled[settled.len() - overlap..]
+        });
+        if found.is_none() {
+            self.settled.clear();
+        }
+        found.unwrap_or(0)
+    }
+
+    fn settled_at(&self, now: Instant) -> bool {
+        self.width.settled(now) && self.height.settled(now) && self.opacity.settled(now)
+    }
+
+    fn look(&self, now: Instant) -> Option<LiveLook> {
+        (!self.shown.is_empty()).then(|| LiveLook {
+            lines: self
+                .shown
+                .iter()
+                .map(|line| Line::spans(&line.words))
+                .collect(),
+            opacity: self.opacity.value(now),
+        })
+    }
+}
+
+fn wrap(
+    words: impl IntoIterator<Item = Word>,
+    measure: &mut dyn FnMut(Typeface, &[Span]) -> f64,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut line = Line {
+        words: Vec::new(),
+        width: 0.0,
+    };
+    for word in words {
+        let mut longer = line.words.clone();
+        longer.push(word.clone());
+        let width = measure(Typeface::Live, &Line::spans(&longer));
+        if width <= TEXT_WIDTH || line.words.is_empty() {
+            line = Line {
+                words: longer,
+                width,
+            };
+        } else {
+            let width = measure(Typeface::Live, &Line::spans(std::slice::from_ref(&word)));
+            lines.push(std::mem::replace(
+                &mut line,
+                Line {
+                    words: vec![word],
+                    width,
+                },
+            ));
+        }
+    }
+    if !line.words.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 /// The overlay's state: which events came, and how far each transition has moved.
 pub(super) struct Scene {
     shown: bool,
@@ -308,6 +541,7 @@ pub(super) struct Scene {
     heights: [Tween<f64>; BARS],
     strokes: [Tween<Stroke>; BARS],
     label: Label,
+    live: Live,
 }
 
 impl Scene {
@@ -328,6 +562,7 @@ impl Scene {
                 )
             }),
             label: Label::new(now),
+            live: Live::new(now),
         }
     }
 
@@ -335,7 +570,7 @@ impl Scene {
         &mut self,
         event: OverlayEvent,
         now: Instant,
-        measure: &mut dyn FnMut(&[Span]) -> f64,
+        measure: &mut dyn FnMut(Typeface, &[Span]) -> f64,
     ) {
         self.advance(now, measure);
         let (mode, colour, content) = match event {
@@ -345,13 +580,20 @@ impl Scene {
                 }
                 return;
             }
+            OverlayEvent::LiveText { agreed, tentative } => {
+                self.live.set(&agreed, &tentative, now, measure);
+                return;
+            }
             OverlayEvent::Done | OverlayEvent::Cancelled | OverlayEvent::Failed => {
                 self.shown = false;
                 self.opacity.to(0.0, now);
                 self.lift.to(0.0, now);
                 return;
             }
-            OverlayEvent::Recording => (Mode::Voice, WHITE, Content::Nothing),
+            OverlayEvent::Recording => {
+                self.live.set("", "", now, measure);
+                (Mode::Voice, WHITE, Content::Nothing)
+            }
             OverlayEvent::LimitNear { seconds } => (
                 Mode::Voice,
                 ORANGE,
@@ -379,14 +621,21 @@ impl Scene {
         self.label.set(content, now, measure);
     }
 
-    pub(super) fn look(&mut self, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) -> Look {
+    pub(super) fn look(
+        &mut self,
+        now: Instant,
+        measure: &mut dyn FnMut(Typeface, &[Span]) -> f64,
+    ) -> Look {
         self.advance(now, measure);
         let label = self.label.look(now);
         let room = self.label.room.value(now);
+        let row = PADDING + WAVE_WIDTH + room + self.label.padding.value(now);
         Look {
             opacity: self.opacity.value(now),
             lift: self.lift.value(now),
-            width: PADDING + WAVE_WIDTH + room + self.label.padding.value(now),
+            width: row.max(self.live.width.value(now) + 2.0 * CARD_PADDING),
+            height: HEIGHT + self.live.height.value(now),
+            row,
             bars: std::array::from_fn(|bar| {
                 let stroke = self.strokes[bar].value(now);
                 Bar {
@@ -396,6 +645,7 @@ impl Scene {
                 }
             }),
             label,
+            live: self.live.look(now),
         }
     }
 
@@ -413,6 +663,7 @@ impl Scene {
             || !self.lift.settled(now)
             || self.heights.iter().any(|height| !height.settled(now))
             || self.strokes.iter().any(|stroke| !stroke.settled(now))
+            || !self.live.settled_at(now)
             || self.ticks();
         if moving {
             return Some(now);
@@ -438,6 +689,7 @@ impl Scene {
                 stroke.jump(Stroke::OPEN_WHITE, now);
             }
             self.label = Label::new(now);
+            self.live = Live::new(now);
             self.mode = Mode::Voice;
         }
         self.shown = true;
@@ -445,7 +697,7 @@ impl Scene {
         self.lift.to(1.0, now);
     }
 
-    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(&[Span]) -> f64) {
+    fn advance(&mut self, now: Instant, measure: &mut dyn FnMut(Typeface, &[Span]) -> f64) {
         self.label.advance(now, measure);
         if self.mode == Mode::Voice {
             return;
@@ -524,16 +776,48 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        BARS, BLUE, LOWEST_BAR, Look, ORANGE, RED, Rgb, Scene, Span, TALLEST_BAR, WHITE, share_of,
-        time_left,
+        BARS, BLUE, CARD_WIDTH, LOWEST_BAR, Look, ORANGE, RED, Rgb, Scene, Span, TALLEST_BAR,
+        Typeface, WHITE, share_of, time_left,
     };
     use crate::session::OverlayEvent;
 
-    fn measure(spans: &[Span]) -> f64 {
+    /// 7 logical pixels a character of the label, 10 of the live text.
+    fn measure(typeface: Typeface, spans: &[Span]) -> f64 {
+        let pitch = match typeface {
+            Typeface::Label => 7.0,
+            Typeface::Live => 10.0,
+        };
         spans
             .iter()
-            .map(|span| 7.0 * f64::from(u32::try_from(span.text.chars().count()).unwrap()))
+            .map(|span| pitch * f64::from(u32::try_from(span.text.chars().count()).unwrap()))
             .sum()
+    }
+
+    fn live(agreed: &str, tentative: &str) -> OverlayEvent {
+        OverlayEvent::LiveText {
+            agreed: agreed.to_owned(),
+            tentative: tentative.to_owned(),
+        }
+    }
+
+    /// The words `w00` up to but without `w{to}`; 17 of them fill a line of live text.
+    fn words(from: usize, to: usize) -> String {
+        (from..to)
+            .map(|word| format!("w{word:02}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn lines(look: &Look) -> Vec<String> {
+        look.live
+            .iter()
+            .flat_map(|live| &live.lines)
+            .map(|line| line.iter().map(|span| span.text.as_str()).collect())
+            .collect()
+    }
+
+    fn near(value: f64, wanted: f64) -> bool {
+        (value - wanted).abs() < 1e-9
     }
 
     fn ms(milliseconds: u64) -> Duration {
@@ -980,5 +1264,125 @@ mod tests {
 
         assert_eq!(watched.next_change(2500), Some(3000));
         assert_eq!(watched.next_change(3000), Some(4000));
+    }
+
+    #[test]
+    fn a_recording_stays_a_pill_until_the_first_live_words_arrive() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(500, live("", ""));
+
+        let pill = watched.look(1000);
+        watched.at(1000, live("", "Hallo"));
+        let card = watched.look(2000);
+
+        assert_eq!(pill.live, None);
+        assert!(near(pill.height, 44.0), "{}", pill.height);
+        assert!(near(card.height, 44.0 + 12.0 + 23.2), "{}", card.height);
+        assert_eq!(lines(&card), ["Hallo"]);
+        assert!(near(card.live.unwrap().opacity, 1.0));
+    }
+
+    #[test]
+    fn agreed_words_are_white_and_the_newest_ones_not_yet_agreed_grey() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(500, live("Bitte schau", "dir das an"));
+
+        let look = watched.look(1000);
+
+        assert_eq!(
+            look.live.unwrap().lines,
+            [vec![
+                Span {
+                    text: "Bitte schau ".to_owned(),
+                    hint: false,
+                },
+                Span {
+                    text: "dir das an".to_owned(),
+                    hint: true,
+                },
+            ]]
+        );
+    }
+
+    #[test]
+    fn the_card_shows_the_newest_three_lines_with_the_newest_at_the_bottom() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(500, live(&words(0, 80), ""));
+
+        let look = watched.look(1500);
+
+        assert_eq!(lines(&look), [words(34, 51), words(51, 68), words(68, 80)]);
+        assert!(
+            near(look.height, 44.0 + 12.0 + 3.0 * 23.2),
+            "{}",
+            look.height
+        );
+    }
+
+    #[test]
+    fn the_card_grows_with_its_text_to_at_most_720_pixels() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        let pill = watched.look(500).width;
+
+        watched.at(500, live("", "kurz"));
+        let short = watched.look(1000);
+        watched.at(1000, live("", &"x".repeat(30)));
+        let wider = watched.look(1500);
+        watched.at(1500, live("", &"x".repeat(100)));
+        let widest = watched.look(2000);
+
+        assert!(near(short.width, pill), "{} {pill}", short.width);
+        assert!(near(wider.width, 300.0 + 2.0 * 18.0), "{}", wider.width);
+        assert!(near(widest.width, CARD_WIDTH), "{}", widest.width);
+        assert!(near(widest.row, pill), "{} {pill}", widest.row);
+    }
+
+    #[test]
+    fn earlier_lines_keep_their_words_when_the_front_of_the_agreed_text_is_cut() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(500, live(&words(0, 40), ""));
+
+        watched.at(1000, live(&words(5, 45), ""));
+
+        assert_eq!(
+            lines(&watched.look(1500)),
+            [words(0, 17), words(17, 34), words(34, 45)]
+        );
+    }
+
+    #[test]
+    fn the_live_text_stays_until_the_dictation_ends_and_the_next_one_starts_without_it() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        watched.at(500, live("Hallo", "Welt"));
+        watched.at(1000, OverlayEvent::LimitNear { seconds: 60 });
+        watched.at(1500, OverlayEvent::AtLimit);
+        watched.at(2000, OverlayEvent::Transcribing);
+
+        let transcribing = watched.look(2500);
+        watched.at(2500, OverlayEvent::Done);
+        watched.at(2600, OverlayEvent::Recording);
+        let next = watched.look(3600);
+
+        assert_eq!(lines(&transcribing), ["Hallo Welt"]);
+        assert_eq!(next.live, None);
+        assert!(near(next.height, 44.0), "{}", next.height);
+    }
+
+    #[test]
+    fn a_card_that_grows_moves_until_it_settles() {
+        let mut watched = Watched::new();
+        watched.at(0, OverlayEvent::Recording);
+        assert_eq!(watched.next_change(1000), None);
+
+        watched.at(1000, live("", "Hallo"));
+
+        assert_eq!(watched.next_change(1100), Some(1100));
+        assert_eq!(watched.next_change(1500), None);
     }
 }

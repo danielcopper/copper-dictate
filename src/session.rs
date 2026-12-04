@@ -32,6 +32,8 @@ pub(crate) struct Stopped {
 pub(crate) trait Capture: Send {
     /// The loudness of the last stretch of samples in dBFS; `None` before the first samples.
     fn level(&self) -> Option<f64>;
+    /// The samples recorded so far from `from` on.
+    fn recorded(&self, from: usize) -> Vec<i16>;
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError>;
 }
 
@@ -166,11 +168,21 @@ pub(crate) trait Notifier: Send + Sync {
 }
 
 /// What the overlay shows of a dictation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OverlayEvent {
     Recording,
-    Level { dbfs: f64 },
-    LimitNear { seconds: u64 },
+    Level {
+        dbfs: f64,
+    },
+    /// The end of the live text: of each part the last [`SHOWN_LIVE_TEXT`] characters, from the
+    /// start of a word.
+    LiveText {
+        agreed: String,
+        tentative: String,
+    },
+    LimitNear {
+        seconds: u64,
+    },
     AtLimit,
     Transcribing,
     Done,
@@ -181,6 +193,54 @@ pub(crate) enum OverlayEvent {
 /// Takes the overlay's events and returns at once.
 pub(crate) trait Overlay: Send + Sync {
     fn show(&self, event: OverlayEvent);
+}
+
+/// The live text of a dictation: the words its live server settled on, which stay, and the
+/// newest words after them, which may still change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LiveText {
+    pub(crate) agreed: String,
+    pub(crate) tentative: String,
+}
+
+/// Keeps an overlay event short enough for one write to the overlay's standard input.
+pub(crate) const SHOWN_LIVE_TEXT: usize = 400;
+
+/// The recording of a dictation as its live server follows it.
+pub(crate) trait LiveRecording {
+    /// The samples recorded so far from `from` on; `None` once the microphone stopped.
+    fn recorded(&self, from: usize) -> Option<Vec<i16>>;
+    /// Waits until `until` unless the microphone stops first; whether it still records.
+    fn records_until(&self, until: Instant) -> bool;
+    /// Shows the live text in the overlay while the microphone records.
+    fn show(&self, live_text: &LiveText);
+}
+
+/// Turns the recording into live text while the microphone records.
+pub(crate) trait LiveServer: Send + Sync {
+    /// Follows the recording of one dictation on a thread of its own, and returns once its
+    /// microphone stopped.
+    fn follow(&self, recording: &dyn LiveRecording);
+}
+
+/// The end of the text, at most `limit` characters from the start of a word, without control
+/// characters and with each run of whitespace one space.
+fn shown_end(text: &str, limit: usize) -> String {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| word.chars().filter(|char| !char.is_control()).collect())
+        .filter(|word: &String| !word.is_empty())
+        .collect();
+    let joined = words.join(" ");
+    let length = joined.chars().count();
+    let Some((cut, _)) = joined.char_indices().nth(length.saturating_sub(limit)) else {
+        return joined;
+    };
+    let end = &joined[cut..];
+    if cut == 0 || joined[..cut].ends_with(' ') {
+        return end.to_owned();
+    }
+    end.split_once(' ').map_or(end, |(_, rest)| rest).to_owned()
 }
 
 pub(crate) const LEVEL_INTERVAL: Duration = Duration::from_millis(33);
@@ -424,6 +484,8 @@ pub(crate) struct Parts {
     pub(crate) audio: Box<dyn AudioSource>,
     pub(crate) speech_detector: Box<dyn SpeechDetector>,
     pub(crate) final_server: Box<dyn FinalServer>,
+    /// `None` turns the live preview off.
+    pub(crate) live_server: Option<Box<dyn LiveServer>>,
     pub(crate) insertion: Box<dyn Insertion>,
     pub(crate) copying: Box<dyn Copying>,
     pub(crate) kept: Box<dyn KeptRecording>,
@@ -635,6 +697,17 @@ impl Session {
                 drop(shared);
                 let session = Arc::clone(self);
                 thread::spawn(move || session.watch_recording(id));
+                if self.parts.live_server.is_some() {
+                    let session = Arc::clone(self);
+                    thread::spawn(move || {
+                        if let Some(live_server) = &session.parts.live_server {
+                            live_server.follow(&Followed {
+                                session: &session,
+                                id,
+                            });
+                        }
+                    });
+                }
                 Outcome::Started
             }
             Err(error) => {
@@ -707,6 +780,8 @@ impl Session {
                     stopped: stop(capture),
                 };
                 self.parts.overlay.show(OverlayEvent::AtLimit);
+                drop(shared);
+                self.changed.notify_all();
             }
             other => shared.state = other,
         }
@@ -811,6 +886,49 @@ impl Session {
     }
 }
 
+/// The recording of one dictation, as long as its microphone records.
+struct Followed<'a> {
+    session: &'a Session,
+    id: u64,
+}
+
+impl Followed<'_> {
+    fn records(&self, shared: &Shared) -> bool {
+        shared.recording_id() == Some(self.id)
+    }
+}
+
+impl LiveRecording for Followed<'_> {
+    fn recorded(&self, from: usize) -> Option<Vec<i16>> {
+        match &self.session.lock().state {
+            State::Recording { id, capture } if *id == self.id => Some(capture.recorded(from)),
+            _ => None,
+        }
+    }
+
+    fn records_until(&self, until: Instant) -> bool {
+        let shared = self.session.lock();
+        let timeout = until.saturating_duration_since(Instant::now());
+        let shared = self
+            .session
+            .changed
+            .wait_timeout_while(shared, timeout, |shared| self.records(shared))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        self.records(&shared)
+    }
+
+    fn show(&self, live_text: &LiveText) {
+        let shared = self.session.lock();
+        if self.records(&shared) {
+            self.session.parts.overlay.show(OverlayEvent::LiveText {
+                agreed: shown_end(&live_text.agreed, SHOWN_LIVE_TEXT),
+                tentative: shown_end(&live_text.tentative, SHOWN_LIVE_TEXT),
+            });
+        }
+    }
+}
+
 enum Unanswered {
     NoText(NoText),
     /// The final server failed on the recording it was sent.
@@ -827,16 +945,17 @@ fn stop(capture: Box<dyn Capture>) -> Result<Stopped, Failure> {
 mod tests {
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{
         AudioSource, Busy, Cancelled, Copying, Failure, FinalServer, FinalText, KeptRecording,
-        NoText, NotTranscribed, Outcome, OverlayEvent, Parts, Recording, Refusal, Replacement,
-        RetryBy, SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Transcript, countdown,
-        insertable, replaced, without_repeated_last_sentence,
+        LiveRecording, LiveServer, LiveText, NoText, NotTranscribed, Outcome, OverlayEvent, Parts,
+        Recording, Refusal, Replacement, RetryBy, SHOWN_LIVE_TEXT, SPEECH_MARGIN, ServerFailure,
+        Session, SpeechDetector, Transcript, countdown, insertable, replaced, shown_end,
+        without_repeated_last_sentence,
     };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
@@ -2871,7 +2990,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter(|(_, event)| matches!(event, OverlayEvent::Level { .. }))
-                .copied()
+                .cloned()
                 .collect()
         };
 
@@ -2937,6 +3056,228 @@ mod tests {
             events[at_limit..],
             [OverlayEvent::AtLimit, OverlayEvent::Transcribing],
             "{events:?}"
+        );
+    }
+
+    struct FollowingWith<F>(F);
+
+    impl<F: Fn(&dyn LiveRecording) + Send + Sync> LiveServer for FollowingWith<F> {
+        fn follow(&self, recording: &dyn LiveRecording) {
+            (self.0)(recording);
+        }
+    }
+
+    fn followed(
+        follow: impl Fn(&dyn LiveRecording) + Send + Sync + 'static,
+        samples: Vec<i16>,
+        max_recording: Duration,
+    ) -> (Arc<Session>, FakeOverlay, Receiver<&'static str>) {
+        let (microphone, events) = FakeMicrophone::new(samples);
+        let overlay = FakeOverlay::default();
+        let session = Session::new(
+            Parts {
+                live_server: Some(Box::new(FollowingWith(follow))),
+                overlay: Box::new(overlay.clone()),
+                ..parts(
+                    Box::new(microphone),
+                    Box::new(FakeFinalServer::answering(&[Ok("final")])),
+                )
+            },
+            Vec::new(),
+            max_recording,
+        );
+        (session, overlay, events)
+    }
+
+    fn live_text(agreed: &str, tentative: &str) -> LiveText {
+        LiveText {
+            agreed: agreed.to_owned(),
+            tentative: tentative.to_owned(),
+        }
+    }
+
+    fn shown_live_text(agreed: &str, tentative: &str) -> OverlayEvent {
+        OverlayEvent::LiveText {
+            agreed: agreed.to_owned(),
+            tentative: tentative.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_live_server_follows_the_recording_and_the_overlay_shows_its_live_text() {
+        let (sender, heard) = mpsc::channel();
+        let (session, overlay, _events) = followed(
+            move |recording| {
+                sender
+                    .send(format!(
+                        "{:?} {:?}",
+                        recording.recorded(0),
+                        recording.recorded(2)
+                    ))
+                    .unwrap();
+                recording.show(&live_text("Hallo", "Welt"));
+                sender.send("shown".to_owned()).unwrap();
+                while recording.records_until(Instant::now() + NO_LIMIT) {}
+                sender
+                    .send(format!("ended {:?}", recording.recorded(0)))
+                    .unwrap();
+            },
+            vec![1, 2, 3],
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        assert_eq!(
+            heard.recv_timeout(WAIT).unwrap(),
+            "Some([1, 2, 3]) Some([3])"
+        );
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "shown");
+        assert_eq!(session.toggle(), text("final"));
+
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "ended None");
+        assert_eq!(
+            states(&overlay),
+            [
+                OverlayEvent::Recording,
+                shown_live_text("Hallo", "Welt"),
+                OverlayEvent::Transcribing,
+                OverlayEvent::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn the_live_server_stops_following_when_the_microphone_stops() {
+        type Stop = fn(&Arc<Session>);
+        let stops: [(&str, Stop); 3] = [
+            ("toggle", |session| {
+                session.toggle();
+            }),
+            ("cancel", |session| {
+                session.cancel();
+            }),
+            ("limit", |_| {}),
+        ];
+        for (stop, stopping) in stops {
+            let (sender, ended) = mpsc::channel();
+            let limit = if stop == "limit" {
+                Duration::from_millis(200)
+            } else {
+                NO_LIMIT
+            };
+            let (session, _overlay, _events) = followed(
+                move |recording| {
+                    let mut waits = 0;
+                    while recording.records_until(Instant::now() + NO_LIMIT) {
+                        waits += 1;
+                    }
+                    sender.send(waits).unwrap();
+                },
+                vec![1],
+                limit,
+            );
+            session.toggle();
+
+            stopping(&session);
+
+            assert_eq!(ended.recv_timeout(WAIT), Ok(0), "{stop}");
+        }
+    }
+
+    #[test]
+    fn a_live_text_after_the_microphone_stopped_does_not_reach_the_overlay() {
+        let (sender, ended) = mpsc::channel();
+        let (session, overlay, _events) = followed(
+            move |recording| {
+                while recording.records_until(Instant::now() + NO_LIMIT) {}
+                recording.show(&live_text("too", "late"));
+                sender.send(()).unwrap();
+            },
+            vec![1],
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        session.toggle();
+        ended.recv_timeout(WAIT).unwrap();
+
+        assert_eq!(
+            states(&overlay),
+            [
+                OverlayEvent::Recording,
+                OverlayEvent::Transcribing,
+                OverlayEvent::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn the_overlay_gets_the_end_of_each_part_of_a_long_live_text_from_the_start_of_a_word() {
+        let agreed = format!(
+            "{} {}",
+            "Wort ".repeat(100),
+            "ein Satz aus Wörtern".repeat(20)
+        );
+        let tentative = "x".repeat(SHOWN_LIVE_TEXT + 1);
+        let (sender, shown) = mpsc::channel();
+        let sent = live_text(&agreed, &tentative);
+        let (session, overlay, _events) = followed(
+            move |recording| {
+                recording.show(&sent);
+                sender.send(()).unwrap();
+            },
+            vec![1],
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        shown.recv_timeout(WAIT).unwrap();
+        session.cancel();
+
+        assert_eq!(
+            states(&overlay)[1],
+            shown_live_text(
+                &shown_end(&agreed, SHOWN_LIVE_TEXT),
+                &shown_end(&tentative, SHOWN_LIVE_TEXT)
+            )
+        );
+    }
+
+    #[test]
+    fn a_live_text_is_shown_whole_up_to_four_hundred_characters() {
+        let fitting = "ab ".repeat(133) + "c";
+        assert_eq!(fitting.chars().count(), 400);
+
+        assert_eq!(shown_end(&fitting, SHOWN_LIVE_TEXT), fitting);
+        assert_eq!(shown_end("", SHOWN_LIVE_TEXT), "");
+    }
+
+    #[test]
+    fn a_longer_live_text_is_cut_to_its_end_from_the_start_of_a_word() {
+        assert_eq!(shown_end("eins zwei drei", 8), "drei", "cut inside zwei");
+        assert_eq!(
+            shown_end("eins zwei drei", 9),
+            "zwei drei",
+            "cut before zwei"
+        );
+        assert_eq!(
+            shown_end("eins zwei drei", 10),
+            "zwei drei",
+            "cut at the space"
+        );
+        assert_eq!(shown_end("Grüße über", 6), "über", "counted in characters");
+        assert_eq!(
+            shown_end("einlangeswort", 4),
+            "wort",
+            "a word longer than the end"
+        );
+    }
+
+    #[test]
+    fn a_live_text_reaches_the_overlay_without_control_characters_and_line_breaks() {
+        assert_eq!(
+            shown_end("  Hallo\n\tWelt\u{7}!\r\n wie \u{1b}[0m", SHOWN_LIVE_TEXT),
+            "Hallo Welt! wie [0m"
         );
     }
 
