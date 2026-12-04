@@ -16,9 +16,11 @@ pub(super) struct Word {
 #[derive(Debug)]
 pub(super) struct Agreement {
     agreed: Vec<Word>,
-    /// The end of the last agreed word, or the point up to which a long window agreed on the
-    /// words as they stood.
+    /// The end of the last agreed word, or how far a window that left out tentative words agreed
+    /// on the recording as the last answered window heard it.
     agreed_until: f64,
+    /// The recording's length in seconds when the last answered window was cut.
+    heard_until: f64,
     /// The words of the last window after the agreed ones.
     tentative: Vec<Word>,
     /// How much of the recording must follow the last word two windows in a row heard before it
@@ -31,12 +33,14 @@ impl Agreement {
         Self {
             agreed: Vec::new(),
             agreed_until: 0.0,
+            heard_until: 0.0,
             tentative: Vec::new(),
             settled_after,
         }
     }
 
-    /// Agrees on the recording up to `until` and on the tentative words in it as they stand.
+    /// Agrees on the recording up to `until` as the last answered window heard it, but not past
+    /// where that window ended.
     pub(super) fn leave_out(&mut self, until: f64) {
         let left_out = self
             .tentative
@@ -46,7 +50,8 @@ impl Agreement {
         let agreed_until = self
             .tentative
             .get(left_out.wrapping_sub(1))
-            .map_or(until, |word| word.end);
+            .map_or(0.0, |word| word.end)
+            .max(until.min(self.heard_until));
         self.agreed.extend(self.tentative.drain(..left_out));
         self.agreed_until = self.agreed_until.max(agreed_until);
     }
@@ -83,6 +88,7 @@ impl Agreement {
             self.agreed.extend(heard.drain(..agreeing));
         }
         self.tentative = heard;
+        self.heard_until = end;
         self.live_text()
     }
 

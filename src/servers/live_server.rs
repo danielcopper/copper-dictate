@@ -654,6 +654,23 @@ mod tests {
     }
 
     #[test]
+    fn the_first_answer_after_a_long_unanswered_stretch_shows_all_its_words() {
+        let fake = FakeHttpServer::start(vec![
+            (503, "loading".to_owned()),
+            answer(&[("eins", 1.0, 1.5), ("zwei", 6.0, 6.5), ("drei", 12.0, 12.5)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 20 * SECOND]);
+
+        live_server(&fake.url, &Log::default()).follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(window).collect::<Vec<_>>(),
+            [(0, 999), (5000, 19999)]
+        );
+        assert_eq!(recording.shown(), [live_text("", "eins zwei drei")]);
+    }
+
+    #[test]
     fn the_key_goes_with_every_request() {
         let fake = FakeHttpServer::start(vec![answer(&[("Hallo", 0.1, 0.4)])]);
         let recording = Growing::new(&[SECOND]);
