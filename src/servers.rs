@@ -1,1 +1,129 @@
 pub(crate) mod final_server;
+
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::{Agent, Body};
+
+const ERROR_ANSWER_LIMIT: usize = 1000;
+
+/// The timeouts that end a connection that does not open, a server that stops reading the
+/// request and an answer body that stops coming.
+pub(crate) struct AgentTimeouts {
+    pub(crate) connect: Duration,
+    pub(crate) write: Duration,
+    pub(crate) body: Duration,
+}
+
+pub(crate) fn agent(timeouts: &AgentTimeouts) -> Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .build();
+    // No proxy from the environment and no redirects: the client connects to the
+    // configured endpoint only.
+    Agent::config_builder()
+        .tls_config(tls)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(timeouts.connect))
+        .timeout_per_write(Some(timeouts.write))
+        .timeout_recv_body(Some(timeouts.body))
+        .build()
+        .new_agent()
+}
+
+pub(crate) fn error_answer(body: &mut Body) -> String {
+    let mut bytes = Vec::new();
+    let mut reader = body.as_reader().take(ERROR_ANSWER_LIMIT as u64 + 1);
+    if let Err(error) = reader.read_to_end(&mut bytes) {
+        return format!("(the answer cannot be read: {error})");
+    }
+    let cut = bytes.len() > ERROR_ANSWER_LIMIT;
+    bytes.truncate(ERROR_ANSWER_LIMIT);
+    let mut answer = String::from_utf8_lossy(&bytes).into_owned();
+    if cut {
+        answer.push('…');
+    }
+    answer
+}
+
+pub(crate) fn multipart(fields: &[(&str, &str)], wav: &[u8]) -> (String, Vec<u8>) {
+    let mut contents: Vec<&[u8]> = fields.iter().map(|(_, value)| value.as_bytes()).collect();
+    contents.push(wav);
+    let boundary = boundary_absent_from(&contents);
+    let mut body = Vec::with_capacity(wav.len() + 1024);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"{name}\"\r\n\r\n\
+                 {value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn boundary_absent_from(contents: &[&[u8]]) -> String {
+    let mut attempt = 0u64;
+    loop {
+        let boundary = format!("copper-dictate-{attempt:016x}");
+        if !contents.iter().any(|data| {
+            data.windows(boundary.len())
+                .any(|window| window == boundary.as_bytes())
+        }) {
+            return boundary;
+        }
+        attempt += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{boundary_absent_from, multipart};
+
+    #[test]
+    fn the_boundary_never_occurs_in_the_audio() {
+        let data = b"xx copper-dictate-0000000000000000 copper-dictate-0000000000000001 yy";
+
+        assert_eq!(
+            boundary_absent_from(&[data]),
+            "copper-dictate-0000000000000002"
+        );
+    }
+
+    #[test]
+    fn the_boundary_never_occurs_in_a_field() {
+        let (content_type, _) = multipart(
+            &[
+                ("model", "copper-dictate-0000000000000000"),
+                (
+                    "prompt",
+                    "This dictation may mention copper-dictate-0000000000000001.",
+                ),
+            ],
+            b"wav",
+        );
+
+        assert_eq!(
+            content_type,
+            "multipart/form-data; boundary=copper-dictate-0000000000000002"
+        );
+    }
+}

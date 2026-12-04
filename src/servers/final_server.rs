@@ -1,13 +1,11 @@
-use std::io::Read;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::{Agent, Body};
+use ureq::Agent;
 
 use crate::audio::wav;
 use crate::config::FinalServerConfig;
+use crate::servers::{self, AgentTimeouts};
 use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
@@ -39,8 +37,6 @@ const TIMEOUTS: Timeouts = Timeouts {
     answer_second: Duration::from_secs(1),
 };
 
-const ERROR_ANSWER_LIMIT: usize = 1000;
-
 #[derive(Deserialize)]
 struct Transcription {
     text: String,
@@ -52,23 +48,11 @@ impl HttpFinalServer {
     }
 
     fn with_timeouts(config: FinalServerConfig, timeouts: &Timeouts) -> Self {
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .build();
-        // No proxy from the environment and no redirects: the client connects to the
-        // configured endpoint only.
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_connect(Some(timeouts.connect))
-            .timeout_per_write(Some(timeouts.write))
-            .timeout_recv_body(Some(timeouts.body))
-            .build()
-            .new_agent();
+        let agent = servers::agent(&AgentTimeouts {
+            connect: timeouts.connect,
+            write: timeouts.write,
+            body: timeouts.body,
+        });
         Self {
             agent,
             config,
@@ -92,11 +76,14 @@ impl FinalServer for HttpFinalServer {
     fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
         let wav = wav::encode(&recording.samples)
             .map_err(|error| NotTranscribed::NotSent(error.to_string()))?;
-        let (content_type, body) = multipart(
-            &self.config.model,
-            self.config.vocabulary_prompt.as_deref(),
-            &wav,
+        let mut fields = vec![("model", self.config.model.as_str())];
+        fields.extend(
+            self.config
+                .vocabulary_prompt
+                .as_deref()
+                .map(|prompt| ("prompt", prompt)),
         );
+        let (content_type, body) = servers::multipart(&fields, &wav);
         let mut request = self
             .agent
             .post(self.config.endpoint.clone())
@@ -119,7 +106,7 @@ impl FinalServer for HttpFinalServer {
         if !status.is_success() {
             return Err(ServerFailure::Status {
                 status: status.as_u16(),
-                answer: error_answer(response.body_mut()),
+                answer: servers::error_answer(response.body_mut()),
             }
             .into());
         }
@@ -129,65 +116,6 @@ impl FinalServer for HttpFinalServer {
         let transcription: Transcription = serde_json::from_str(&answer)
             .map_err(|error| ServerFailure::NoText(error.to_string()))?;
         Ok(transcription.text)
-    }
-}
-
-fn error_answer(body: &mut Body) -> String {
-    let mut bytes = Vec::new();
-    let mut reader = body.as_reader().take(ERROR_ANSWER_LIMIT as u64 + 1);
-    if let Err(error) = reader.read_to_end(&mut bytes) {
-        return format!("(the answer cannot be read: {error})");
-    }
-    let cut = bytes.len() > ERROR_ANSWER_LIMIT;
-    bytes.truncate(ERROR_ANSWER_LIMIT);
-    let mut answer = String::from_utf8_lossy(&bytes).into_owned();
-    if cut {
-        answer.push('…');
-    }
-    answer
-}
-
-fn multipart(model: &str, prompt: Option<&str>, wav: &[u8]) -> (String, Vec<u8>) {
-    let mut fields = vec![("model", model)];
-    fields.extend(prompt.map(|prompt| ("prompt", prompt)));
-    let mut contents: Vec<&[u8]> = fields.iter().map(|(_, value)| value.as_bytes()).collect();
-    contents.push(wav);
-    let boundary = boundary_absent_from(&contents);
-    let mut body = Vec::with_capacity(wav.len() + 1024);
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\n\
-                 Content-Disposition: form-data; name=\"{name}\"\r\n\r\n\
-                 {value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\n\
-             Content-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n\
-             Content-Type: audio/wav\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(wav);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (format!("multipart/form-data; boundary={boundary}"), body)
-}
-
-fn boundary_absent_from(contents: &[&[u8]]) -> String {
-    let mut attempt = 0u64;
-    loop {
-        let boundary = format!("copper-dictate-{attempt:016x}");
-        if !contents.iter().any(|data| {
-            data.windows(boundary.len())
-                .any(|window| window == boundary.as_bytes())
-        }) {
-            return boundary;
-        }
-        attempt += 1;
     }
 }
 
@@ -202,9 +130,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{
-        HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds, boundary_absent_from, multipart,
-    };
+    use super::{HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds};
     use crate::config;
     use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
     use crate::test_support::{
@@ -573,30 +499,6 @@ mod tests {
                     if reason.starts_with("the answer cannot be read: ") && reason.contains("timeout")
             ),
             "{result:?}"
-        );
-    }
-
-    #[test]
-    fn the_boundary_never_occurs_in_the_audio() {
-        let data = b"xx copper-dictate-0000000000000000 copper-dictate-0000000000000001 yy";
-
-        assert_eq!(
-            boundary_absent_from(&[data]),
-            "copper-dictate-0000000000000002"
-        );
-    }
-
-    #[test]
-    fn the_boundary_never_occurs_in_the_model_or_the_prompt() {
-        let (content_type, _) = multipart(
-            "copper-dictate-0000000000000000",
-            Some("This dictation may mention copper-dictate-0000000000000001."),
-            b"wav",
-        );
-
-        assert_eq!(
-            content_type,
-            "multipart/form-data; boundary=copper-dictate-0000000000000002"
         );
     }
 
