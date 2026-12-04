@@ -56,9 +56,6 @@ impl Agreement {
         self.agreed_until = self.agreed_until.max(agreed_until);
     }
 
-    /// Takes the words of a window cut when the recording reached `end`: those that both it and
-    /// the last window heard after the agreed text are agreed on, its last word only once
-    /// `settled_after` of the recording follows it.
     pub(super) fn agree(&mut self, words: Vec<Word>, end: f64) -> LiveText {
         let mut heard: Vec<Word> = words
             .into_iter()

@@ -52,10 +52,11 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   dictation
 - **Live preview** — with a self-hosted live server configured (Parakeet TDT v3 on NeMo-Speech.cpp, see
   [Live server](#live-server)), the client sends it a window of the recording's speech, its pauses shortened, at the set
-  interval (`interval_ms`, one second by default) while you speak, and the overlay shows the agreed text, the words two
-  windows agree on or that no longer fit in a window, in white and the tentative text, the newest words, in grey, up to
-  three lines above the wave; the live text is never inserted, and while the live server fails or cannot be reached, the
-  overlay keeps the live text it shows, or shows the recording alone before the first words
+  interval (`interval_ms`, one second by default) while you speak and until it has answered for your last words, and the
+  overlay shows the agreed text, the words two windows agree on and the oldest words of a tentative text that grew too
+  long for one window, in white and the tentative text, the newest words, in grey, up to three lines above the wave; the
+  live text is never inserted, and while the live server fails or cannot be reached, the overlay keeps the live text it
+  shows, or shows the recording alone before the first words
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -100,8 +101,8 @@ enabled = true # a desktop notification for every failed dictation; true when le
 # model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # api_key_file = "/home/me/.config/copper-dictate/live.key"
 # interval_ms = 1000 # how often a window goes to the live server; 1000 when left out
-# context_ms = 10000 # the speech before the end of the agreed text a window holds; 10000 when left out
-# window_ms = 15000 # the most speech a window holds, more than context_ms; 15000 when left out
+# context_ms = 10000 # the shortened speech a window reaches back before the end of the agreed text; 10000 when left out
+# window_ms = 15000 # the most shortened speech a window holds, more than context_ms; 15000 when left out
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out
 # enabled = true # false turns the live preview off and keeps the section; true when left out
 ```
@@ -116,15 +117,16 @@ at start.
 an OpenAI-compatible transcription endpoint that answers with the times of its words (`response_format=verbose_json`
 with `timestamp_granularities[]=word`), such as the one under [Live server](#live-server). Every `interval_ms` the
 client sends it a window of the recording, unless the last request is still open: the window holds only the speech the
-client detects, each pause in it shortened to 0.4 seconds of the recorded sound, reaches back `context_ms` of speech
-before the end of the agreed text and holds at most `window_ms` of it; the tentative words a window can no longer hold
-are agreed on as they stand. A window goes out only while new speech came since the last one, and once more until one
-has held the last speech with `settled_after_ms` of the recording after it; then the client waits for new speech, so a
-pause costs no request. The last word two windows in a row agree on is agreed on once `settled_after_ms` of the
-recording follows it. The defaults suit Parakeet TDT v3, and the live server gets no term list. Its key comes from its
-own `api_key_file` or from `COPPER_DICTATE_LIVE_API_KEY`, never from the final server's, and is not read while
-`enabled = false`. A live server that fails or cannot be reached costs one line on stderr per dictation; the dictation
-and its final text go on as without it.
+client detects, each pause in it shortened to 0.4 seconds of the recorded sound, reaches back `context_ms` before the
+end of the agreed text and holds at most `window_ms`, both counted in this shortened speech. When both do not fit, the
+context gives way, down to two seconds; only the tentative words that would leave it less are agreed on as they stand. A
+window goes out only while new speech came since the last window the live server answered, and once more until an
+answered one has held the last speech with `settled_after_ms` of the recording after it; then the client waits for new
+speech, so a pause costs no request once the live server has answered. The last word two windows in a row agree on is
+agreed on once `settled_after_ms` of the recording follows it. The defaults suit Parakeet TDT v3, and the live server
+gets no term list. Its key comes from its own `api_key_file` or from `COPPER_DICTATE_LIVE_API_KEY`, never from the final
+server's, and is not read while `enabled = false`. A live server that fails or cannot be reached costs one line on
+stderr per dictation; the dictation and its final text go on as without it.
 
 `terms` is the term list. With it, every request carries a vocabulary prompt, the sentence
 `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them come back

@@ -18,7 +18,8 @@ _Avoid_: partial result, interim text
 
 **Agreed text**:\
 The front of the live text that no longer changes: with a transcription endpoint as the live server, the words two
-windows of the recording in a row agree on, and, as they stand, the words that no longer fit in a window.\
+windows of the recording in a row agree on, and, as they stand, the oldest words of a tentative text that grew too long
+for one window.\
 _Avoid_: settled text, stable text
 
 **Tentative text**:\

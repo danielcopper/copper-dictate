@@ -29,8 +29,9 @@ const TIMEOUTS: Timeouts = Timeouts {
 };
 
 /// A transcription endpoint the client sends windows of the recording's speech to, at the interval,
-/// one at a time, and only while speech comes or the last of it has yet to settle; the agreed text
-/// holds the words two windows in a row agree on and those that no longer fit in a window.
+/// one at a time, and only while speech comes or no answered window has yet held the last of it with
+/// `settled_after` after it; the agreed text holds the words two windows in a row agree on and the
+/// oldest words of a tentative text that grew too long for one window.
 pub(crate) struct WindowedLiveServer {
     agent: Agent,
     config: LiveServerConfig,
@@ -180,8 +181,6 @@ struct Answered {
 }
 
 impl Answered {
-    /// Whether speech came since this window, or it did not yet hold the last speech with
-    /// `settled_after` of the recording after it.
     fn wants_window(&self, last_speech: usize, settled_after: usize) -> bool {
         last_speech > self.speech || self.end < last_speech + settled_after
     }

@@ -63,11 +63,11 @@ pub(crate) struct LiveServerConfig {
     pub(crate) api_key: Option<ApiKey>,
     /// How often the live text is brought up to date.
     pub(crate) interval: Duration,
-    /// How much speech before the end of the agreed text a window holds.
+    /// How much speech, its pauses shortened, a window reaches back before the end of the agreed
+    /// text.
     pub(crate) context: Duration,
     pub(crate) longest_window: Duration,
-    /// How much of the recording must follow the last word of two agreeing windows before it is
-    /// agreed on.
+    /// The recording after a last word before it is agreed on.
     pub(crate) settled_after: Duration,
 }
 
