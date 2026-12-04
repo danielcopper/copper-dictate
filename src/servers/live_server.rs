@@ -654,6 +654,46 @@ mod tests {
     }
 
     #[test]
+    fn a_window_too_short_for_the_context_shortens_it_down_to_two_seconds_before_agreeing_on_words_as_they_stand()
+     {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[
+                ("eins", 0.5, 1.0),
+                ("zwei", 1.5, 2.0),
+                ("drei", 3.5, 4.0),
+                ("vier", 5.0, 5.5),
+            ]),
+            answer(&[
+                ("zwei", 0.5, 1.0),
+                ("frei", 2.5, 3.0),
+                ("vier", 4.0, 4.5),
+                ("fünf", 5.0, 5.5),
+            ]),
+        ]);
+        let recording = Growing::new(&[8 * SECOND, 9 * SECOND]);
+
+        following(
+            with_lengths(&fake.url, Duration::from_secs(4), Duration::from_secs(6)),
+            Box::new(FakeSpeechDetector),
+            &Log::default(),
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(window).collect::<Vec<_>>(),
+            [(2000, 7999), (3000, 8999)]
+        );
+        assert_eq!(
+            recording.shown(),
+            [
+                live_text("", "eins zwei drei vier"),
+                live_text("eins zwei", "frei vier fünf"),
+            ],
+            "only the words in the window's first two seconds are agreed on as they stand"
+        );
+    }
+
+    #[test]
     fn the_first_answer_after_a_long_unanswered_stretch_shows_all_its_words() {
         let fake = FakeHttpServer::start(vec![
             (503, "loading".to_owned()),

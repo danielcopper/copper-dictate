@@ -7,6 +7,8 @@ use crate::session::{Recording, SpeechDetector};
 /// The recorded sound a window keeps before and after each stretch of speech, so that a pause in
 /// it lasts at most twice as long.
 const PAD: usize = Recording::SAMPLE_RATE as usize / 5;
+/// The least of the context a window keeps when the context and the longest window do not both fit.
+const SHORTEST_CONTEXT: usize = 2 * Recording::SAMPLE_RATE as usize;
 
 /// The configuration's lengths in samples.
 pub(super) struct Lengths {
@@ -114,16 +116,20 @@ impl Speech {
         spans
     }
 
-    /// The speech from `context` of it before `agreed_until`, the end of the agreed text in
-    /// seconds, to its end, at most `longest_window` of it; the tentative words a longer one would
-    /// hold are agreed on as they stand.
+    /// The speech up to its end, its pauses shortened, from `context` of it before `agreed_until`
+    /// (the end of the agreed text, in seconds) but at most `longest_window` of it; when both do
+    /// not fit, the context shrinks down to [`SHORTEST_CONTEXT`], and the window leaves out the
+    /// tentative words that would leave it less.
     pub(super) fn window(&mut self, agreed_until: f64, lengths: &Lengths) -> Option<Window> {
         let spans = self.spans();
         let end = spans.last()?.end;
         let longest = back(&spans, end, lengths.longest_window);
-        let context_start = back(&spans, sample_at(agreed_until), lengths.context);
-        let leaves_out = (speech_between(&spans, context_start..longest) > 0)
-            .then(|| seconds(forward(&spans, longest, lengths.context)));
+        let agreed_until = sample_at(agreed_until);
+        let context_start = back(&spans, agreed_until, lengths.context);
+        let shortest_context = lengths.context.min(SHORTEST_CONTEXT);
+        let leaves_out = (speech_between(&spans, 0..longest) > 0
+            && speech_between(&spans, longest..agreed_until) < shortest_context)
+            .then(|| seconds(forward(&spans, longest, shortest_context)));
         let start = context_start.max(longest).max(self.kept_from);
         let pieces: Vec<Range<usize>> = spans
             .iter()
