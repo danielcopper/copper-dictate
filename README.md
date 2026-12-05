@@ -54,9 +54,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   [Live server](#live-server)), the client sends it a window of the recording's speech, its pauses shortened, at the set
   interval (`interval_ms`, one second by default) while you speak and until it has answered for your last words, and the
   overlay shows the agreed text, the words two windows agree on and the oldest words of a tentative text that, with two
-  seconds before it, no longer fits in one window, in white and the tentative text, the newest words, in grey, up to
-  three lines above the wave; the live text is never inserted, and while the live server fails or cannot be reached, the
-  overlay keeps the live text it shows, or shows the recording alone before the first words
+  seconds before it, or `context_ms` when that is shorter, no longer fits in one window, in white and the tentative
+  text, the newest words, in grey, up to three lines above the wave; the live text is never inserted, and while the live
+  server fails or cannot be reached, the overlay keeps the live text it shows, or shows the recording alone before the
+  first words
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -118,9 +119,10 @@ an OpenAI-compatible transcription endpoint that answers with the times of its w
 with `timestamp_granularities[]=word`), such as the one under [Live server](#live-server). Every `interval_ms` the
 client sends it a window of the recording, unless the last request is still open: the window holds only the speech the
 client detects, each pause in it shortened to 0.4 seconds of the recorded sound, reaches back `context_ms` before the
-end of the agreed text and holds at most `window_ms`, both counted in this shortened speech. When both do not fit, the
-context gives way, down to two seconds; only the tentative words that would leave it less are agreed on as they stand. A
-window goes out only while new speech came since the last window the live server answered, and once more until an
+end of the agreed text and holds at most `window_ms`, both counted in this shortened speech; a `context_ms` of 0, or one
+not less than `window_ms`, stops the daemon at start. When both do not fit, the context gives way, down to two seconds,
+or to `context_ms` when that is shorter; only the tentative words that would leave it less are agreed on as they stand.
+A window goes out only while new speech came since the last window the live server answered, and once more until an
 answered one has held the last speech with `settled_after_ms` of the recording after it; then the client waits for new
 speech, so a pause costs no request once the live server has answered. The last word two windows in a row agree on is
 agreed on once `settled_after_ms` of the recording follows it. The defaults suit Parakeet TDT v3, and the live server

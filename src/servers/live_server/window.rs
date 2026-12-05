@@ -118,8 +118,9 @@ impl Speech {
 
     /// The speech up to its end, its pauses shortened, from `context` of it before `agreed_until`
     /// (the end of the agreed text, in seconds) but at most `longest_window` of it; when both do
-    /// not fit, the context shrinks down to [`SHORTEST_CONTEXT`], and the window leaves out the
-    /// tentative words that, with that much before them, no longer fit in it.
+    /// not fit, the context shrinks down to [`SHORTEST_CONTEXT`], or to all of `context` when that
+    /// is shorter, and the window leaves out the tentative words that, with that much before them,
+    /// no longer fit in it.
     pub(super) fn window(&mut self, agreed_until: f64, lengths: &Lengths) -> Option<Window> {
         let spans = self.spans();
         let end = spans.last()?.end;
@@ -202,7 +203,7 @@ pub(super) struct Window {
     /// The recording's length when the window was cut.
     pub(super) end: usize,
     /// Where in the recording, in seconds, the tentative words end that must be agreed on for the
-    /// window to keep [`SHORTEST_CONTEXT`] of context.
+    /// window to keep [`SHORTEST_CONTEXT`] of context, or all of the context when that is shorter.
     pub(super) leaves_out: Option<f64>,
 }
 
