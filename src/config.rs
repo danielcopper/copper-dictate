@@ -364,6 +364,11 @@ fn live_server(
             "context_ms in [live] must be less than window_ms".to_owned(),
         ));
     }
+    if live.context_ms == 0 {
+        return Err(invalid(
+            "context_ms in [live] must be at least 1".to_owned(),
+        ));
+    }
     let endpoint = endpoint(&live.endpoint, "live").map_err(invalid)?;
     if !live.enabled {
         return Ok(None);
@@ -673,6 +678,14 @@ mod tests {
         assert_eq!(
             live_invalid(&format!("{LIVE}context_ms = 0\nwindow_ms = 0\n")),
             "context_ms in [live] must be less than window_ms"
+        );
+    }
+
+    #[test]
+    fn a_zero_context_is_refused() {
+        assert_eq!(
+            live_invalid(&format!("{LIVE}context_ms = 0\n")),
+            "context_ms in [live] must be at least 1"
         );
     }
 
