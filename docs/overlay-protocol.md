@@ -14,26 +14,32 @@ table lists them. An overlay skips a line it cannot read and goes on with the ne
 
 ## Events
 
-| Event          | Fields                  | When the daemon sends it                                                                                          |
-| -------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `recording`    | none                    | A dictation starts: the microphone records.                                                                       |
-| `level`        | `dbfs`: number          | About 30 times a second while the microphone records (`recording`, `limit_near`).                                 |
-| `limit_near`   | `seconds`: whole number | The recording limit is near; `seconds` is the time left, rounded up.                                              |
-| `at_limit`     | none                    | The microphone stopped at the recording limit; the dictation waits for a `toggle` or a `cancel`.                  |
-| `transcribing` | none                    | A `toggle` ended the recording or its wait at the limit; its final text is on the way, unless it holds no speech. |
-| `done`         | none                    | The dictation ended: its final text went to the insertion, or it held no speech.                                  |
-| `cancelled`    | none                    | A `cancel` discarded the dictation.                                                                               |
-| `failed`       | none                    | The dictation failed: the recording, or the final server.                                                         |
+| Event          | Fields                        | When the daemon sends it                                                                                          |
+| -------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `recording`    | none                          | A dictation starts: the microphone records.                                                                       |
+| `level`        | `dbfs`: number                | About 30 times a second while the microphone records (`recording`, `limit_near`).                                 |
+| `live_text`    | `agreed`, `tentative`: string | The live text changed while the microphone records; only with the live preview on.                                |
+| `limit_near`   | `seconds`: whole number       | The recording limit is near; `seconds` is the time left, rounded up.                                              |
+| `at_limit`     | none                          | The microphone stopped at the recording limit; the dictation waits for a `toggle` or a `cancel`.                  |
+| `transcribing` | none                          | A `toggle` ended the recording or its wait at the limit; its final text is on the way, unless it holds no speech. |
+| `done`         | none                          | The dictation ended: its final text went to the insertion, or it held no speech.                                  |
+| `cancelled`    | none                          | A `cancel` discarded the dictation.                                                                               |
+| `failed`       | none                          | The dictation failed: the recording, or the final server.                                                         |
 
 `dbfs` is the RMS loudness of the last 33 ms of the recording in dBFS, rounded to a tenth of a decibel: 0 is full scale,
 and digital silence is -120. The protocol carries the measurement; how the overlay draws it is the overlay's own.
+
+`live_text` carries the whole live text as far as the overlay shows it, so each one replaces the one before: `agreed` is
+the end of the agreed text, which stays, and `tentative` the tentative text after it, which may still change. Each is at
+most its last 400 characters, cut at the start of a word unless a single word is longer, without control characters, and
+with every run of whitespace one space (#15, D10).
 
 `limit_near` comes one minute before the recording limit, or halfway for a limit under two minutes (#14, D7); the
 overlay counts the time left down by itself from there.
 
 ## Order
 
-A dictation's events come in this order, `level` between the others while the microphone records:
+A dictation's events come in this order, `level` and `live_text` between the others while the microphone records:
 
 1. `recording`
 2. `limit_near`, when the recording gets near the limit
@@ -41,8 +47,9 @@ A dictation's events come in this order, `level` between the others while the mi
 4. `transcribing`, after the `toggle` that stops the dictation
 5. one of `done`, `cancelled` and `failed`, which ends the dictation; the overlay hides
 
-A `cancel` ends a dictation at any of these steps with `cancelled`. No `level` comes after `at_limit` or `transcribing`.
-A retry (`copper-dictate retry` or the notification's Retry action) is no dictation and sends no events (#14, D8).
+A `cancel` ends a dictation at any of these steps with `cancelled`. No `level` or `live_text` comes after `at_limit` or
+`transcribing`. A retry (`copper-dictate retry` or the notification's Retry action) is no dictation and sends no events
+(#14, D8).
 
 When the overlay does not take its events in time, the daemon queues events for it; beyond 64 waiting events each new
 event displaces the oldest waiting `level`, and no other event is ever dropped, so a dictation never waits for its
@@ -56,6 +63,7 @@ One line of each event, as the daemon writes it:
 ```text
 {"event":"recording"}
 {"event":"level","dbfs":-23.5}
+{"event":"live_text","agreed":"Please look at the rebase onto main and","tentative":"check whether"}
 {"event":"limit_near","seconds":60}
 {"event":"at_limit"}
 {"event":"transcribing"}

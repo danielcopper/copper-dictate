@@ -7,11 +7,14 @@ use crate::session::{Recording, SpeechDetector};
 pub(crate) struct EarshotDetector;
 
 impl SpeechDetector for EarshotDetector {
-    fn speech(&self, recording: &Recording) -> Option<Range<usize>> {
-        let mut segments = segments(recording.samples.as_slice(), &SegmenterOptions::default());
-        let first = segments.next()?;
-        let last = segments.last().unwrap_or(first);
-        Some(first.start_sample()..last.end_sample())
+    fn segments(&self, samples: &[i16]) -> Vec<Range<usize>> {
+        segments(samples, &SegmenterOptions::default())
+            .map(|segment| segment.as_sample_range())
+            .collect()
+    }
+
+    fn lag(&self) -> usize {
+        Recording::SAMPLE_RATE as usize / 2
     }
 }
 
@@ -21,7 +24,9 @@ mod tests {
 
     use super::EarshotDetector;
     use crate::session::{Recording, SpeechDetector};
-    use crate::test_support::{DETECTION_SLACK as SLACK, quiet_noise, speech_clip};
+    use crate::test_support::{
+        DETECTION_SLACK as SLACK, quiet_noise, quiet_speech_clip, speech_clip,
+    };
 
     fn speech_in(samples: Vec<i16>) -> Option<Range<usize>> {
         EarshotDetector.speech(&Recording { samples })
@@ -76,6 +81,28 @@ mod tests {
 
         assert!(speech.start < SLACK, "{speech:?}");
         assert!(speech.end > recording.len() - SLACK, "{speech:?}");
+    }
+
+    #[test]
+    fn the_speech_of_a_quiet_microphone_is_found_on_both_sides_of_a_pause_and_not_in_it() {
+        let clip = quiet_speech_clip();
+        let pause = quiet_noise(2);
+        let recording = [clip.clone(), pause.clone(), clip.clone()].concat();
+
+        let segments = EarshotDetector.segments(&recording);
+
+        assert!(segments.first().unwrap().start < SLACK, "{segments:?}");
+        assert!(
+            segments.last().unwrap().end > recording.len() - SLACK,
+            "{segments:?}"
+        );
+        assert!(
+            segments
+                .iter()
+                .all(|segment| segment.end <= clip.len() + SLACK
+                    || segment.start >= clip.len() + pause.len() - SLACK),
+            "{segments:?}"
+        );
     }
 
     #[test]

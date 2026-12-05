@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use std::{fs, process};
 
 use crate::audio::microphone;
-use crate::config::{ApiKey, FinalServerConfig};
+use crate::config::{ApiKey, FinalServerConfig, LiveServerConfig, LiveServerKind};
 use crate::session::{
     AudioSource, BoxError, Capture, Copying, Failure, FinalServer, Insertion, KeptRecording,
     NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
@@ -266,6 +266,15 @@ impl Capture for FakeCapture {
         microphone::level(&self.stopped.recording.samples)
     }
 
+    fn recorded(&self, from: usize) -> Vec<i16> {
+        self.stopped
+            .recording
+            .samples
+            .get(from..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
         self.events.send("stop")?;
         Ok(self.stopped)
@@ -283,6 +292,10 @@ impl AudioSource for MicrophoneThatStops {
 impl Capture for MicrophoneThatStops {
     fn level(&self) -> Option<f64> {
         None
+    }
+
+    fn recorded(&self, _: usize) -> Vec<i16> {
+        Vec::new()
     }
 
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
@@ -305,6 +318,23 @@ pub(crate) fn final_server_config(url: &str, api_key: Option<&str>) -> FinalServ
         api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
         vocabulary_prompt: None,
         answer_timeout: Duration::from_secs(30),
+    }
+}
+
+pub(crate) fn live_server_config(
+    url: &str,
+    api_key: Option<&str>,
+    interval: Duration,
+) -> LiveServerConfig {
+    LiveServerConfig {
+        kind: LiveServerKind::Transcription,
+        endpoint: url.parse().unwrap(),
+        model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
+        api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
+        interval,
+        context: Duration::from_secs(10),
+        longest_window: Duration::from_secs(15),
+        settled_after: Duration::from_secs(1),
     }
 }
 
@@ -494,7 +524,7 @@ impl FakeOverlay {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, event)| *event)
+            .map(|(_, event)| event.clone())
             .collect()
     }
 }
@@ -505,10 +535,14 @@ impl Overlay for FakeOverlay {
     }
 }
 
-pub(crate) fn every_overlay_event() -> [OverlayEvent; 8] {
+pub(crate) fn every_overlay_event() -> [OverlayEvent; 9] {
     [
         OverlayEvent::Recording,
         OverlayEvent::Level { dbfs: -23.5 },
+        OverlayEvent::LiveText {
+            agreed: "Please look at the rebase onto main and".to_owned(),
+            tentative: "check whether".to_owned(),
+        },
         OverlayEvent::LimitNear { seconds: 60 },
         OverlayEvent::AtLimit,
         OverlayEvent::Transcribing,
@@ -532,17 +566,41 @@ pub(crate) fn documented_overlay_lines() -> Vec<String> {
 pub(crate) struct FakeSpeechDetector;
 
 impl SpeechDetector for FakeSpeechDetector {
-    fn speech(&self, recording: &Recording) -> Option<Range<usize>> {
-        let samples = &recording.samples;
-        let start = samples.iter().position(|&sample| sample != 0)?;
-        let end = samples.iter().rposition(|&sample| sample != 0)? + 1;
-        Some(start..end)
+    fn segments(&self, samples: &[i16]) -> Vec<Range<usize>> {
+        runs(samples, |sample| sample != 0)
     }
+}
+
+pub(crate) fn runs(samples: &[i16], test: impl Fn(i16) -> bool) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for (index, &sample) in samples.iter().enumerate() {
+        if !test(sample) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.end == index => run.end += 1,
+            _ => runs.push(index..index + 1),
+        }
+    }
+    runs
 }
 
 /// A few seconds of a public-domain audiobook, 16 kHz mono, its speech reaching both ends.
 pub(crate) fn speech_clip() -> Vec<i16> {
     decode(include_bytes!("../tests/data/librivox-the-raven.wav")).samples
+}
+
+/// The [`speech_clip`] divided down to the mean level of a quiet microphone, -41 dBFS.
+pub(crate) fn quiet_speech_clip() -> Vec<i16> {
+    let clip = speech_clip();
+    (1..=i16::MAX)
+        .map(|divisor| {
+            clip.iter()
+                .map(|sample| sample / divisor)
+                .collect::<Vec<_>>()
+        })
+        .find(|quieter| microphone::dbfs(quieter).unwrap() <= -41.0)
+        .unwrap()
 }
 
 /// 150 ms, by which earshot's segment edges miss the speech: the preroll moves the start earlier, the
@@ -694,6 +752,7 @@ pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServ
         audio,
         speech_detector: Box::new(FakeSpeechDetector),
         final_server,
+        live_server: None,
         insertion: Box::new(FakeInsertion::default()),
         copying: Box::new(FakeInsertion::default()),
         kept: Box::new(FakeKeptRecording::default()),

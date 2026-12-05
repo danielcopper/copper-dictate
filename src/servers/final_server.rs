@@ -1,13 +1,11 @@
-use std::io::Read;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::{Agent, Body};
+use ureq::Agent;
 
 use crate::audio::wav;
 use crate::config::FinalServerConfig;
+use crate::servers::{self, AgentTimeouts, PostFailure};
 use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
@@ -22,9 +20,7 @@ pub(crate) struct HttpFinalServer {
 }
 
 struct Timeouts {
-    connect: Duration,
-    write: Duration,
-    body: Duration,
+    agent: AgentTimeouts,
     /// The unit of the answer bound; tests shorten it.
     answer_second: Duration,
 }
@@ -33,13 +29,13 @@ struct Timeouts {
 // an answer body that takes longer than a minute; the wait for the answer, which a slow
 // server spends transcribing, grows with the recording instead (`answer_seconds`).
 const TIMEOUTS: Timeouts = Timeouts {
-    connect: Duration::from_secs(10),
-    write: Duration::from_secs(60),
-    body: Duration::from_secs(60),
+    agent: AgentTimeouts {
+        connect: Duration::from_secs(10),
+        write: Duration::from_secs(60),
+        body: Duration::from_secs(60),
+    },
     answer_second: Duration::from_secs(1),
 };
-
-const ERROR_ANSWER_LIMIT: usize = 1000;
 
 #[derive(Deserialize)]
 struct Transcription {
@@ -52,25 +48,8 @@ impl HttpFinalServer {
     }
 
     fn with_timeouts(config: FinalServerConfig, timeouts: &Timeouts) -> Self {
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .build();
-        // No proxy from the environment and no redirects: the client connects to the
-        // configured endpoint only.
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_connect(Some(timeouts.connect))
-            .timeout_per_write(Some(timeouts.write))
-            .timeout_recv_body(Some(timeouts.body))
-            .build()
-            .new_agent();
         Self {
-            agent,
+            agent: servers::agent(&timeouts.agent),
             config,
             answer_second: timeouts.answer_second,
         }
@@ -92,102 +71,38 @@ impl FinalServer for HttpFinalServer {
     fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
         let wav = wav::encode(&recording.samples)
             .map_err(|error| NotTranscribed::NotSent(error.to_string()))?;
-        let (content_type, body) = multipart(
-            &self.config.model,
-            self.config.vocabulary_prompt.as_deref(),
-            &wav,
+        let mut fields = vec![("model", self.config.model.as_str())];
+        fields.extend(
+            self.config
+                .vocabulary_prompt
+                .as_deref()
+                .map(|prompt| ("prompt", prompt)),
         );
-        let mut request = self
-            .agent
-            .post(self.config.endpoint.clone())
-            .header("Content-Type", content_type);
-        if let Some(key) = &self.config.api_key {
-            request = request.header("Authorization", key.bearer());
-        }
         let seconds = answer_seconds(self.config.answer_timeout, recording.samples.len());
         let bound = self
             .answer_second
             .saturating_mul(u32::try_from(seconds).unwrap_or(u32::MAX));
-        let request = request.config().timeout_recv_response(Some(bound)).build();
-        let mut response = match request.send(&body[..]) {
-            Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse)) => {
-                return Err(ServerFailure::NoAnswer { seconds }.into());
+        let answer = servers::post_recording(
+            &self.agent,
+            &self.config.endpoint,
+            self.config.api_key.as_ref(),
+            &fields,
+            &wav,
+            |config| config.timeout_recv_response(Some(bound)),
+        )
+        .map_err(|failure| match failure {
+            PostFailure::Send(ureq::Error::Timeout(ureq::Timeout::RecvResponse)) => {
+                ServerFailure::NoAnswer { seconds }
             }
-            result => result.map_err(|error| unreachable(&error))?,
-        };
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ServerFailure::Status {
-                status: status.as_u16(),
-                answer: error_answer(response.body_mut()),
+            PostFailure::Send(error) => unreachable(&error),
+            PostFailure::Status { status, answer } => ServerFailure::Status { status, answer },
+            PostFailure::Read(error) => {
+                ServerFailure::NoText(format!("the answer cannot be read: {error}"))
             }
-            .into());
-        }
-        let answer = response.body_mut().read_to_string().map_err(|error| {
-            ServerFailure::NoText(format!("the answer cannot be read: {error}"))
         })?;
         let transcription: Transcription = serde_json::from_str(&answer)
             .map_err(|error| ServerFailure::NoText(error.to_string()))?;
         Ok(transcription.text)
-    }
-}
-
-fn error_answer(body: &mut Body) -> String {
-    let mut bytes = Vec::new();
-    let mut reader = body.as_reader().take(ERROR_ANSWER_LIMIT as u64 + 1);
-    if let Err(error) = reader.read_to_end(&mut bytes) {
-        return format!("(the answer cannot be read: {error})");
-    }
-    let cut = bytes.len() > ERROR_ANSWER_LIMIT;
-    bytes.truncate(ERROR_ANSWER_LIMIT);
-    let mut answer = String::from_utf8_lossy(&bytes).into_owned();
-    if cut {
-        answer.push('…');
-    }
-    answer
-}
-
-fn multipart(model: &str, prompt: Option<&str>, wav: &[u8]) -> (String, Vec<u8>) {
-    let mut fields = vec![("model", model)];
-    fields.extend(prompt.map(|prompt| ("prompt", prompt)));
-    let mut contents: Vec<&[u8]> = fields.iter().map(|(_, value)| value.as_bytes()).collect();
-    contents.push(wav);
-    let boundary = boundary_absent_from(&contents);
-    let mut body = Vec::with_capacity(wav.len() + 1024);
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\n\
-                 Content-Disposition: form-data; name=\"{name}\"\r\n\r\n\
-                 {value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\n\
-             Content-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n\
-             Content-Type: audio/wav\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(wav);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (format!("multipart/form-data; boundary={boundary}"), body)
-}
-
-fn boundary_absent_from(contents: &[&[u8]]) -> String {
-    let mut attempt = 0u64;
-    loop {
-        let boundary = format!("copper-dictate-{attempt:016x}");
-        if !contents.iter().any(|data| {
-            data.windows(boundary.len())
-                .any(|window| window == boundary.as_bytes())
-        }) {
-            return boundary;
-        }
-        attempt += 1;
     }
 }
 
@@ -202,10 +117,9 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{
-        HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds, boundary_absent_from, multipart,
-    };
+    use super::{HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds};
     use crate::config;
+    use crate::servers::AgentTimeouts;
     use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
     use crate::test_support::{
         Decoded, FakeHttpServer, HttpAnswer, Part, Request, TempDir, decode, final_server_config,
@@ -525,7 +439,10 @@ mod tests {
             thread::sleep(Duration::from_secs(30));
         });
         let timeouts = Timeouts {
-            write: SHORT,
+            agent: AgentTimeouts {
+                write: SHORT,
+                ..TIMEOUTS.agent
+            },
             ..TIMEOUTS
         };
 
@@ -556,7 +473,10 @@ mod tests {
             thread::sleep(Duration::from_secs(30));
         });
         let timeouts = Timeouts {
-            body: SHORT,
+            agent: AgentTimeouts {
+                body: SHORT,
+                ..TIMEOUTS.agent
+            },
             ..TIMEOUTS
         };
 
@@ -573,30 +493,6 @@ mod tests {
                     if reason.starts_with("the answer cannot be read: ") && reason.contains("timeout")
             ),
             "{result:?}"
-        );
-    }
-
-    #[test]
-    fn the_boundary_never_occurs_in_the_audio() {
-        let data = b"xx copper-dictate-0000000000000000 copper-dictate-0000000000000001 yy";
-
-        assert_eq!(
-            boundary_absent_from(&[data]),
-            "copper-dictate-0000000000000002"
-        );
-    }
-
-    #[test]
-    fn the_boundary_never_occurs_in_the_model_or_the_prompt() {
-        let (content_type, _) = multipart(
-            "copper-dictate-0000000000000000",
-            Some("This dictation may mention copper-dictate-0000000000000001."),
-            b"wav",
-        );
-
-        assert_eq!(
-            content_type,
-            "multipart/form-data; boundary=copper-dictate-0000000000000002"
         );
     }
 

@@ -20,12 +20,14 @@ use clap::{Parser, Subcommand};
 use crate::audio::kept::{self, KeptFile};
 use crate::audio::microphone::Microphone;
 use crate::audio::speech::EarshotDetector;
-use crate::config::Config;
+use crate::config::{Config, LiveServerConfig, LiveServerKind};
 use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
 use crate::servers::final_server::HttpFinalServer;
+use crate::servers::live_server::WindowedLiveServer;
 use crate::session::{
-    AudioSource, BoxError, Copying, Insertion, KeptRecording, Notifier, Overlay, Parts, Session,
+    AudioSource, BoxError, Copying, Insertion, KeptRecording, LiveServer, Notifier, Overlay, Parts,
+    Session,
 };
 use crate::xdg::Env;
 
@@ -144,6 +146,14 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     Ok(())
 }
 
+fn live_server(config: LiveServerConfig) -> Box<dyn LiveServer> {
+    match config.kind {
+        LiveServerKind::Transcription => {
+            Box::new(WindowedLiveServer::new(config, Box::new(EarshotDetector)))
+        }
+    }
+}
+
 fn session(
     config: Config,
     audio: Box<dyn AudioSource>,
@@ -158,6 +168,7 @@ fn session(
             audio,
             speech_detector: Box::new(EarshotDetector),
             final_server: Box::new(HttpFinalServer::new(config.final_server)),
+            live_server: config.live_server.map(live_server),
             insertion,
             copying,
             kept,
@@ -181,27 +192,30 @@ mod tests {
     use clap::CommandFactory;
 
     use std::fs;
+    use std::io;
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::Receiver;
+    use std::thread;
 
     use super::{Cli, session};
     use crate::audio::kept::KeptFile;
-    use crate::config::{Config, InsertionConfig, NotificationConfig};
+    use crate::config::{self, Config, InsertionConfig, NotificationConfig};
     use crate::daemon::overlay::OverlayProcess;
     use crate::daemon::protocol::Request;
     use crate::daemon::{self, client};
     use crate::platform;
     use crate::session::{
-        Failure, FinalText, NoText, Outcome, Replacement, RetryBy, SPEECH_MARGIN, ServerFailure,
-        Session,
+        Failure, FinalText, NoText, Outcome, OverlayEvent, Replacement, RetryBy, SPEECH_MARGIN,
+        ServerFailure, Session,
     };
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
         FakeNotifier, FakeOverlay, Notice, TempDir, Watched, decode, final_server_config,
-        quiet_noise, source_files, speech_clip, wait_until,
+        live_server_config, quiet_noise, source_files, speech_clip, wait_until,
     };
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
@@ -353,6 +367,162 @@ mod tests {
         }
     }
 
+    const LIVE_INTERVAL: Duration = Duration::from_millis(20);
+
+    /// A session of the daemon whose final texts and overlay events the test sees.
+    fn overlaid_session(
+        config: Config,
+    ) -> (
+        Arc<Session>,
+        FakeInsertion,
+        FakeOverlay,
+        Receiver<&'static str>,
+    ) {
+        let (microphone, events) = FakeMicrophone::new(speech_clip());
+        let insertion = FakeInsertion::default();
+        let overlay = FakeOverlay::default();
+        let session = session(
+            config,
+            Box::new(microphone),
+            Box::new(insertion.clone()),
+            Box::new(FakeInsertion::default()),
+            Box::new(FakeKeptRecording::default()),
+            Box::new(FakeNotifier::default()),
+            Box::new(overlay.clone()),
+        );
+        (session, insertion, overlay, events)
+    }
+
+    fn states(overlay: &FakeOverlay) -> Vec<OverlayEvent> {
+        overlay
+            .events()
+            .into_iter()
+            .filter(|event| !matches!(event, OverlayEvent::Level { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn with_the_live_preview_on_the_overlay_shows_the_live_servers_text_before_the_final_text() {
+        let final_server = FakeHttpServer::start(vec![(200, r#"{"text":"final"}"#.to_owned())]);
+        let live_server = FakeHttpServer::start(vec![(
+            200,
+            r#"{"text":"live","words":[{"word":"live","start":0.1,"end":0.4}]}"#.to_owned(),
+        )]);
+        let mut config = config(&final_server.url, Duration::from_secs(3600));
+        config.live_server = Some(live_server_config(&live_server.url, None, LIVE_INTERVAL));
+        let (session, insertion, overlay, _events) = overlaid_session(config);
+
+        session.toggle();
+        wait_until(|| states(&overlay).len() > 1);
+        assert_eq!(
+            session.toggle(),
+            Outcome::Done(Ok(FinalText {
+                text: "final".to_owned(),
+                glitches: 0
+            }))
+        );
+
+        assert_eq!(
+            states(&overlay),
+            [
+                OverlayEvent::Recording,
+                OverlayEvent::LiveText {
+                    agreed: String::new(),
+                    tentative: "live".to_owned()
+                },
+                OverlayEvent::Transcribing,
+                OverlayEvent::Done
+            ]
+        );
+        assert_eq!(*insertion.inserted.lock().unwrap(), ["final"]);
+        assert_eq!(
+            live_server.requests.recv().unwrap().path,
+            "/v1/audio/transcriptions"
+        );
+    }
+
+    #[test]
+    fn with_the_live_server_unreachable_the_dictation_inserts_its_final_text_and_the_overlay_shows_only_the_recording_state()
+     {
+        let final_server = FakeHttpServer::start(vec![(200, r#"{"text":"final"}"#.to_owned())]);
+        let live_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_url = format!(
+            "http://{}/v1/audio/transcriptions",
+            live_server.local_addr().unwrap()
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        thread::spawn(move || {
+            for connection in live_server.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(connection);
+            }
+        });
+        let mut config = config(&final_server.url, Duration::from_secs(3600));
+        config.live_server = Some(live_server_config(&live_url, None, LIVE_INTERVAL));
+        let (session, insertion, overlay, _events) = overlaid_session(config);
+
+        session.toggle();
+        thread::sleep(Duration::from_millis(300));
+        session.toggle();
+
+        assert!(
+            attempts.load(Ordering::SeqCst) > 0,
+            "the live client tried the live server"
+        );
+        assert_eq!(*insertion.inserted.lock().unwrap(), ["final"]);
+        assert_eq!(
+            states(&overlay),
+            [
+                OverlayEvent::Recording,
+                OverlayEvent::Transcribing,
+                OverlayEvent::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn with_the_live_preview_turned_off_no_connection_to_the_live_server_is_opened() {
+        let final_server = FakeHttpServer::start(vec![(200, r#"{"text":"final"}"#.to_owned())]);
+        let live_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        live_server.set_nonblocking(true).unwrap();
+        let dir = TempDir::new();
+        let config_path = dir.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[final]\nendpoint = {:?}\nmodel = \"whisper-large-v3\"\n\n\
+                 [live]\nenabled = false\nkind = \"transcription\"\n\
+                 endpoint = \"http://{}/v1/audio/transcriptions\"\nmodel = \"parakeet\"\n\
+                 interval_ms = 20\n",
+                final_server.url,
+                live_server.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        let config = config::load(&config_path, &|_: &str| None).unwrap();
+        let (session, insertion, overlay, _events) = overlaid_session(config);
+
+        session.toggle();
+        thread::sleep(Duration::from_millis(300));
+        session.toggle();
+
+        assert_eq!(*insertion.inserted.lock().unwrap(), ["final"]);
+        assert_eq!(
+            live_server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "nothing connected to the live server"
+        );
+        assert_eq!(
+            states(&overlay),
+            [
+                OverlayEvent::Recording,
+                OverlayEvent::Transcribing,
+                OverlayEvent::Done
+            ]
+        );
+    }
+
     #[test]
     fn a_successful_dictation_leaves_no_audio_file_behind() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"fine"}"#.to_owned())]);
@@ -441,7 +611,7 @@ mod tests {
         );
         let socket = runtime.path().join("daemon.sock");
         let listener = daemon::bind(&socket).unwrap();
-        std::thread::spawn({
+        thread::spawn({
             let session = Arc::clone(&session);
             move || daemon::serve(&listener, &session)
         });
@@ -486,6 +656,7 @@ mod tests {
     fn config(url: &str, max_recording: Duration) -> Config {
         Config {
             final_server: final_server_config(url, None),
+            live_server: None,
             replacements: Vec::new(),
             max_recording,
             insertion: InsertionConfig {

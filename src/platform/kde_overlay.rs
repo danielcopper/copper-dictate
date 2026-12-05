@@ -28,8 +28,10 @@ use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, EventQueue, QueueHandle};
 
 use self::lines::Lines;
-use self::paint::{Canvas, Mask, Painter, ROOM_BESIDE, SURFACE_HEIGHT};
-use self::scene::{GAP, PADDING, PADDING_BESIDE_TEXT, Scene, Span, WAVE_WIDTH};
+use self::paint::{Canvas, Mask, Masks, Painter, ROOM_BESIDE, SURFACE_HEIGHT};
+use self::scene::{
+    CARD_ROOM, CARD_WIDTH, GAP, PADDING, PADDING_BESIDE_TEXT, Scene, Span, Typeface, WAVE_WIDTH,
+};
 use self::text::Fonts;
 use crate::log;
 use crate::platform;
@@ -80,12 +82,12 @@ fn serve(fonts: Option<Fonts>) -> Result<(), String> {
         scene: Scene::new(Instant::now()),
         painter: Painter::default(),
         fonts,
-        width: 0,
+        sizes: Sizes::new(0.0),
         surface: None,
         wake: None,
         failure: None,
     };
-    overlay.width = overlay.surface_width();
+    overlay.sizes = overlay.surface_sizes();
     let stdin = io::stdin();
     let mut lines = Lines::default();
     let mut read = vec![0; 16 * 1024];
@@ -148,6 +150,46 @@ struct Surface {
     frame_pending: bool,
     /// The label's text as last drawn, at the scale it was drawn at.
     mask: Option<(Vec<Span>, u32, Mask)>,
+    /// The live text's lines as last drawn, at the scale they were drawn at.
+    live_mask: Option<(Vec<Vec<Span>>, u32, Mask)>,
+    /// Whether the surface grew to the card's size; it keeps that size until it goes.
+    grown: bool,
+}
+
+impl Surface {
+    fn grow_to_card(&mut self, sizes: Sizes) {
+        if !self.grown {
+            self.grown = true;
+            self.layer.set_size(sizes.card.0, sizes.card.1);
+        }
+    }
+
+    /// The size in device pixels.
+    fn buffer_size(&self, sizes: Sizes) -> (u32, u32) {
+        let (width, height) = if self.grown { sizes.card } else { sizes.pill };
+        (width * self.scale, height * self.scale)
+    }
+}
+
+/// The surface's sizes in logical pixels, with room for the widest pill or card and its shadow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sizes {
+    pill: (u32, u32),
+    card: (u32, u32),
+}
+
+impl Sizes {
+    fn new(widest_label: f64) -> Self {
+        let pill =
+            (PADDING + WAVE_WIDTH + GAP + widest_label + PADDING_BESIDE_TEXT) * OVERSHOOT_ROOM;
+        Self {
+            pill: (logical(pill + 2.0 * ROOM_BESIDE), logical(SURFACE_HEIGHT)),
+            card: (
+                logical(pill.max(CARD_WIDTH) + 2.0 * ROOM_BESIDE),
+                logical(SURFACE_HEIGHT + CARD_ROOM),
+            ),
+        }
+    }
 }
 
 struct OverlayWindow {
@@ -160,8 +202,7 @@ struct OverlayWindow {
     scene: Scene,
     painter: Painter,
     fonts: Option<Fonts>,
-    /// The surface's width in logical pixels, room for the widest pill and its shadow.
-    width: u32,
+    sizes: Sizes,
     surface: Option<Surface>,
     /// When to draw again while no frame is pending and nothing moves.
     wake: Option<Instant>,
@@ -169,22 +210,23 @@ struct OverlayWindow {
 }
 
 impl OverlayWindow {
-    fn surface_width(&mut self) -> u32 {
-        let widest = self.fonts.as_mut().map_or(0.0, |fonts| {
+    fn surface_sizes(&mut self) -> Sizes {
+        Sizes::new(self.fonts.as_mut().map_or(0.0, |fonts| {
             scene::widest_labels(Instant::now())
                 .iter()
-                .map(|spans| fonts.width(spans))
+                .map(|spans| fonts.width(Typeface::Label, spans))
                 .fold(0.0, f64::max)
-        });
-        let pill = PADDING + WAVE_WIDTH + GAP + widest + PADDING_BESIDE_TEXT;
-        logical(pill * OVERSHOOT_ROOM + 2.0 * ROOM_BESIDE)
+        }))
     }
 
     fn apply(&mut self, event: OverlayEvent, handle: &QueueHandle<Self>) {
         let fonts = &mut self.fonts;
-        self.scene.apply(event, Instant::now(), &mut |spans| {
-            fonts.as_mut().map_or(0.0, |fonts| fonts.width(spans))
-        });
+        self.scene
+            .apply(event, Instant::now(), &mut |typeface, spans| {
+                fonts
+                    .as_mut()
+                    .map_or(0.0, |fonts| fonts.width(typeface, spans))
+            });
         if self.scene.shown() && self.surface.is_none() {
             self.surface = self.create_surface(handle);
         }
@@ -213,7 +255,7 @@ impl OverlayWindow {
         layer.set_anchor(Anchor::BOTTOM);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_exclusive_zone(0);
-        layer.set_size(self.width, logical(SURFACE_HEIGHT));
+        layer.set_size(self.sizes.pill.0, self.sizes.pill.1);
         layer.commit();
         Some(Surface {
             layer,
@@ -221,6 +263,8 @@ impl OverlayWindow {
             configured: false,
             frame_pending: false,
             mask: None,
+            live_mask: None,
+            grown: false,
         })
     }
 
@@ -238,8 +282,10 @@ impl OverlayWindow {
             return;
         }
         let fonts = &mut self.fonts;
-        let look = self.scene.look(now, &mut |spans| {
-            fonts.as_mut().map_or(0.0, |fonts| fonts.width(spans))
+        let look = self.scene.look(now, &mut |typeface, spans| {
+            fonts
+                .as_mut()
+                .map_or(0.0, |fonts| fonts.width(typeface, spans))
         });
         let scale = surface.scale;
         let label = look.label.as_ref().map(|label| label.spans.clone());
@@ -254,8 +300,21 @@ impl OverlayWindow {
             let mask = fonts.mask(&wanted, scale);
             surface.mask = Some((wanted, scale, mask));
         }
-        let width = self.width * scale;
-        let height = logical(SURFACE_HEIGHT) * scale;
+        let live = look.live.as_ref().map(|live| &live.lines);
+        let redraw_live = live.is_some_and(|wanted| {
+            surface
+                .live_mask
+                .as_ref()
+                .is_none_or(|(drawn, drawn_scale, _)| drawn != wanted || *drawn_scale != scale)
+        });
+        if redraw_live && let (Some(wanted), Some(fonts)) = (live, self.fonts.as_mut()) {
+            let mask = fonts.live_mask(wanted, scale);
+            surface.live_mask = Some((wanted.clone(), scale, mask));
+        }
+        if look.live.is_some() {
+            surface.grow_to_card(self.sizes);
+        }
+        let (width, height) = surface.buffer_size(self.sizes);
         let (Ok(buffer_width), Ok(buffer_height), Ok(stride)) = (
             i32::try_from(width),
             i32::try_from(height),
@@ -277,7 +336,14 @@ impl OverlayWindow {
         };
         self.painter.paint(
             &look,
-            surface.mask.as_ref().map(|(_, _, mask)| mask),
+            Masks {
+                label: surface.mask.as_ref().map(|(_, _, mask)| mask),
+                live: look
+                    .live
+                    .as_ref()
+                    .and(surface.live_mask.as_ref())
+                    .map(|(_, _, mask)| mask),
+            },
             &mut Canvas {
                 width,
                 height,
@@ -441,3 +507,24 @@ impl ProvidesRegistryState for OverlayWindow {
 
 delegate_registry!(OverlayWindow);
 delegate_dispatch2!(OverlayWindow);
+
+#[cfg(test)]
+mod tests {
+    use super::Sizes;
+
+    #[test]
+    fn the_pills_surface_leaves_out_the_room_of_the_card() {
+        let sizes = Sizes::new(100.0);
+
+        assert_eq!(
+            sizes.pill,
+            (304, 84),
+            "(16 + 94 + 12 + 100 + 18) × 1.1 + 2 × 20 wide"
+        );
+        assert_eq!(
+            sizes.card,
+            (760, 166),
+            "720 + 2 × 20 wide, 84 + 12 + 3 × 23.2 tall"
+        );
+    }
+}

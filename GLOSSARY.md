@@ -12,8 +12,19 @@ Speech turned into text at the cursor. A dictation is one run from start to stop
 and, with the live preview, its live text; a cancel discards it.
 
 **Live text**:\
-The provisional text the live server returns while the user speaks; it may still change.\
+The provisional text the live server returns while the user speaks: its agreed text, which stays, and its tentative
+text, which may still change.\
 _Avoid_: partial result, interim text
+
+**Agreed text**:\
+The front of the live text that no longer changes: with a transcription endpoint as the live server, the words two
+windows of the recording in a row agree on, and, as they stand, the oldest words of a tentative text that, with two
+seconds before it, or `context_ms` when that is shorter, no longer fits in one window.\
+_Avoid_: settled text, stable text
+
+**Tentative text**:\
+The newest words of the live text, after its agreed text; the live server's next answer may still change them.\
+_Avoid_: pending text, unstable text
 
 **Live preview**:\
 The live text, shown in the overlay while the user speaks. It is optional: without it, a dictation still ends in its
