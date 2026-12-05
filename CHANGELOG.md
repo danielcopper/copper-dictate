@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/danielcopper/copper-dictate/compare/v0.1.0...v0.2.0) (2026-12-05)
+
+
+### Features
+
+* show the live text in the overlay ([#50](https://github.com/danielcopper/copper-dictate/issues/50)) ([c04546a](https://github.com/danielcopper/copper-dictate/commit/c04546ac5000d55ce79d8f564d9ef923c54830e9)), closes [#15](https://github.com/danielcopper/copper-dictate/issues/15)
+
 ## 0.1.0 (2026-12-04)
 
 
