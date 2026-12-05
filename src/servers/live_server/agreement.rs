@@ -17,10 +17,8 @@ pub(super) struct Word {
 pub(super) struct Agreement {
     agreed: Vec<Word>,
     /// The end of the last agreed word, or how far a window that left out tentative words agreed
-    /// on the recording as the last answered window heard it.
+    /// on the recording.
     agreed_until: f64,
-    /// The recording's length in seconds when the last answered window was cut.
-    heard_until: f64,
     /// The words of the last window after the agreed ones.
     tentative: Vec<Word>,
     /// How much of the recording must follow the last word two windows in a row heard before it
@@ -33,27 +31,25 @@ impl Agreement {
         Self {
             agreed: Vec::new(),
             agreed_until: 0.0,
-            heard_until: 0.0,
             tentative: Vec::new(),
             settled_after,
         }
     }
 
-    /// Agrees on the recording up to `until` as the last answered window heard it, but not past
-    /// where that window ended.
+    /// Agrees on the recording up to `until` as the last answered window heard it, keeping a
+    /// tentative word that lies across `until`.
     pub(super) fn leave_out(&mut self, until: f64) {
         let left_out = self
             .tentative
             .iter()
             .take_while(|word| word.end <= until)
             .count();
-        let agreed_until = self
+        let kept_from = self
             .tentative
-            .get(left_out.wrapping_sub(1))
-            .map_or(0.0, |word| word.end)
-            .max(until.min(self.heard_until));
+            .get(left_out)
+            .map_or(until, |word| word.start);
         self.agreed.extend(self.tentative.drain(..left_out));
-        self.agreed_until = self.agreed_until.max(agreed_until);
+        self.agreed_until = self.agreed_until.max(until.min(kept_from));
     }
 
     pub(super) fn agree(&mut self, words: Vec<Word>, end: f64) -> LiveText {
@@ -85,7 +81,6 @@ impl Agreement {
             self.agreed.extend(heard.drain(..agreeing));
         }
         self.tentative = heard;
-        self.heard_until = end;
         self.live_text()
     }
 
@@ -233,5 +228,32 @@ mod tests {
         let agreed = agreement.agree(vec![word("ein", 0.1, 0.7), word("drei", 0.8, 1.0)], 1.5);
 
         assert_eq!(agreed, live_text("eins", "drei"));
+    }
+
+    #[test]
+    fn a_tentative_word_lying_across_the_end_of_a_left_out_stretch_is_kept() {
+        let mut agreement = Agreement::new(1.0);
+        agreement.agree(
+            vec![
+                word("eins", 3.0, 3.5),
+                word("zwei", 4.0, 4.5),
+                word("drei", 4.6, 5.3),
+                word("vier", 5.5, 6.0),
+                word("fünf", 6.2, 6.6),
+            ],
+            7.0,
+        );
+        agreement.leave_out(5.0);
+
+        let agreed = agreement.agree(
+            vec![
+                word("drei", 4.6, 5.3),
+                word("vier", 5.5, 6.0),
+                word("fünf", 6.2, 6.6),
+            ],
+            7.0,
+        );
+
+        assert_eq!(agreed, live_text("eins zwei drei vier", "fünf"));
     }
 }

@@ -130,7 +130,7 @@ impl LiveServer for WindowedLiveServer {
                 continue;
             };
             if let Some(until) = window.leaves_out {
-                agreement.leave_out(until);
+                agreement.leave_out(until.min(seconds(answered.end)));
             }
             match self.transcribe(&window) {
                 Ok(words) => {
