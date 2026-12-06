@@ -133,15 +133,15 @@ stderr per dictation; the dictation and its final text go on as without it.
 `terms` is the term list. With it, every request carries a vocabulary prompt, the sentence
 `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them come back
 spelled as you list them; without it, or with it empty, the request carries no prompt. Whisper keeps only the last 223
-tokens of a prompt, so a term list whose prompt is longer stops the daemon at start, naming the prompt's length and the
-limit; the length is estimated as the prompt's UTF-8 bytes divided by two, which is more than Whisper counts for most
-text. An empty term also stops the daemon at start. On a final server built on faster-whisper, the text already
-transcribed follows the vocabulary prompt and only the last 223 tokens of both are kept: from the second 30-second
-window of a dictation on, once the prompt and the text so far pass 223 tokens, the terms drop out, the ones at the start
-of the list first. A final text that ends with its last sentence two or more times in a row, a known side effect of the
-prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?` or `…` before whitespace or the
-text's end (so `1.5` is no end), and are compared after normalising whitespace and case, without the closing
-punctuation. This runs on every final text, with or without a term list.
+tokens of a prompt, so a term list whose prompt is longer goes into it only with its first terms, as many as fit, and
+the daemon says at start how many it leaves out; the length is estimated as the prompt's UTF-8 bytes divided by two,
+which is more than Whisper counts for most text. An empty term also stops the daemon at start. On a final server built
+on faster-whisper, the text already transcribed follows the vocabulary prompt and only the last 223 tokens of both are
+kept: from the second 30-second window of a dictation on, once the prompt and the text so far pass 223 tokens, the terms
+drop out, the ones at the start of the list first. A final text that ends with its last sentence two or more times in a
+row, a known side effect of the prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?`
+or `…` before whitespace or the text's end (so `1.5` is no end), and are compared after normalising whitespace and case,
+without the closing punctuation. This runs on every final text, with or without a term list.
 
 `replacements` is the replacement list, for a misrecognition the vocabulary prompt does not fix: each `from` phrase in
 the final text is replaced by its `to`, exactly as written. A phrase matches only as whole words, regardless of case,

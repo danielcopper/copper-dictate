@@ -251,7 +251,7 @@ mod tests {
     use crate::audio::kept::KeptFile;
     use crate::daemon::client;
     use crate::daemon::protocol::{Request, socket_path};
-    use crate::servers::final_server::HttpFinalServer;
+    use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
     use crate::session::{
         Failure, FinalText, NoText, Outcome, Parts, Recording, Refusal, ServerFailure, Session,
     };
@@ -308,7 +308,10 @@ mod tests {
     }
 
     fn http_final_server(url: &str) -> HttpFinalServer {
-        HttpFinalServer::new(final_server_config(url, Some("sk-test")))
+        HttpFinalServer::new(
+            final_server_config(url, Some("sk-test")),
+            VocabularyPrompt::new(&[]),
+        )
     }
 
     fn toggle_and_go_away(session: &Arc<Session>) {

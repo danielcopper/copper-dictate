@@ -23,7 +23,7 @@ use crate::audio::speech::EarshotDetector;
 use crate::config::{Config, LiveServerConfig, LiveServerKind};
 use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
-use crate::servers::final_server::HttpFinalServer;
+use crate::servers::final_server::{self, HttpFinalServer, VocabularyPrompt};
 use crate::servers::live_server::WindowedLiveServer;
 use crate::session::{
     AudioSource, BoxError, Copying, Insertion, KeptRecording, LiveServer, Notifier, Overlay, Parts,
@@ -163,11 +163,20 @@ fn session(
     notifier: Box<dyn Notifier>,
     overlay: Box<dyn Overlay>,
 ) -> Arc<Session> {
+    let vocabulary_prompt = VocabularyPrompt::new(&config.terms);
+    if vocabulary_prompt.left_out() > 0 {
+        log::eprint(format_args!(
+            "the vocabulary prompt leaves out the last {} of the {} terms, as Whisper keeps only {} tokens of a prompt",
+            vocabulary_prompt.left_out(),
+            config.terms.len(),
+            final_server::TOKEN_LIMIT
+        ));
+    }
     let session = Session::new(
         Parts {
             audio,
             speech_detector: Box::new(EarshotDetector),
-            final_server: Box::new(HttpFinalServer::new(config.final_server)),
+            final_server: Box::new(HttpFinalServer::new(config.final_server, vocabulary_prompt)),
             live_server: config.live_server.map(live_server),
             insertion,
             copying,
@@ -656,6 +665,7 @@ mod tests {
     fn config(url: &str, max_recording: Duration) -> Config {
         Config {
             final_server: final_server_config(url, None),
+            terms: Vec::new(),
             live_server: None,
             replacements: Vec::new(),
             max_recording,

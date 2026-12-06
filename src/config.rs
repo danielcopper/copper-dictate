@@ -20,12 +20,11 @@ const DEFAULT_LIVE_SETTLED_AFTER_MS: u64 = 1000;
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
 const DEFAULT_ANSWER_TIMEOUT_SECONDS: u64 = 30;
-/// Whisper keeps only the last 223 tokens of a prompt and drops the rest without a word.
-const PROMPT_TOKEN_LIMIT: usize = 223;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) final_server: FinalServerConfig,
+    pub(crate) terms: Vec<String>,
     /// `None` while the live preview is off.
     pub(crate) live_server: Option<LiveServerConfig>,
     pub(crate) replacements: Vec<Replacement>,
@@ -50,7 +49,6 @@ pub(crate) struct FinalServerConfig {
     pub(crate) endpoint: Uri,
     pub(crate) model: String,
     pub(crate) api_key: Option<ApiKey>,
-    pub(crate) vocabulary_prompt: Option<String>,
     /// How long the final server may take to answer beyond the recording's length.
     pub(crate) answer_timeout: Duration,
 }
@@ -301,7 +299,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         None => None,
     };
 
-    let vocabulary_prompt = vocabulary_prompt(&file.final_server.terms).map_err(invalid)?;
+    let terms = terms(&file.final_server.terms).map_err(invalid)?;
     let replacements = file
         .final_server
         .replacements
@@ -331,9 +329,9 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             endpoint,
             model: file.final_server.model,
             api_key,
-            vocabulary_prompt,
             answer_timeout: Duration::from_secs(file.final_server.answer_timeout_seconds),
         },
+        terms,
         replacements,
         max_recording: Duration::from_secs(file.recording.max_seconds),
         insertion: InsertionConfig {
@@ -419,32 +417,18 @@ fn api_key(
     }
 }
 
-fn vocabulary_prompt(terms: &[String]) -> Result<Option<String>, String> {
-    let terms: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
-    if terms.iter().any(|term| term.is_empty()) {
-        return Err("terms in [final] must not hold an empty term".to_owned());
-    }
-    let Some((last, others)) = terms.split_last() else {
-        return Ok(None);
-    };
-    let listed = if others.is_empty() {
-        (*last).to_owned()
-    } else {
-        format!("{} and {last}", others.join(", "))
-    };
-    let prompt = format!("This dictation may mention {listed}.");
-    let tokens = estimated_tokens(&prompt);
-    if tokens > PROMPT_TOKEN_LIMIT {
-        return Err(format!(
-            "the vocabulary prompt built from terms in [final] is about {tokens} tokens long, more than the {PROMPT_TOKEN_LIMIT} tokens Whisper keeps of a prompt; shorten the term list"
-        ));
-    }
-    Ok(Some(prompt))
-}
-
-/// An estimate without Whisper's tokenizer; above Whisper's count for most text, not all.
-fn estimated_tokens(prompt: &str) -> usize {
-    prompt.len().div_ceil(2)
+fn terms(terms: &[String]) -> Result<Vec<String>, String> {
+    terms
+        .iter()
+        .map(|term| {
+            let term = term.trim();
+            if term.is_empty() {
+                Err("terms in [final] must not hold an empty term".to_owned())
+            } else {
+                Ok(term.to_owned())
+            }
+        })
+        .collect()
 }
 
 fn endpoint(text: &str, section: &str) -> Result<Uri, String> {
@@ -471,7 +455,7 @@ mod tests {
 
     use super::{
         ApiKey, Config, ConfigError, FinalServerConfig, InsertionConfig, KeyError,
-        LiveServerConfig, LiveServerKind, NotificationConfig, estimated_tokens, load, path,
+        LiveServerConfig, LiveServerKind, NotificationConfig, load, path,
     };
     use crate::session::Replacement;
     use crate::test_support::TempDir;
@@ -578,9 +562,9 @@ mod tests {
                         .unwrap(),
                     model: "whisper-large-v3".to_owned(),
                     api_key: None,
-                    vocabulary_prompt: None,
                     answer_timeout: Duration::from_secs(30),
                 },
+                terms: Vec::new(),
                 live_server: None,
                 replacements: Vec::new(),
                 max_recording: Duration::from_mins(15),
@@ -1164,49 +1148,30 @@ api_key_file = \"absent.key\"
         );
     }
 
-    fn prompt_for(terms: &str) -> Option<String> {
+    fn terms_for(terms: &str) -> Vec<String> {
         let dir = TempDir::new();
         let config_path = write_config(&dir, &format!("{MINIMAL}terms = {terms}\n"));
 
-        load(&config_path, &env(&[]))
-            .unwrap()
-            .final_server
-            .vocabulary_prompt
+        load(&config_path, &env(&[])).unwrap().terms
     }
 
     #[test]
-    fn the_vocabulary_prompt_is_one_sentence_listing_the_terms_in_their_order() {
+    fn the_term_list_is_kept_in_its_order_without_surrounding_whitespace() {
         assert_eq!(
-            prompt_for(r#"["Claude Code"]"#).as_deref(),
-            Some("This dictation may mention Claude Code.")
-        );
-        assert_eq!(
-            prompt_for(r#"["Claude Code", "Whisper"]"#).as_deref(),
-            Some("This dictation may mention Claude Code and Whisper.")
-        );
-        assert_eq!(
-            prompt_for(r#"["Claude Code", "copper-dictate", "Whisper", "Grüße"]"#).as_deref(),
-            Some("This dictation may mention Claude Code, copper-dictate, Whisper and Grüße.")
+            terms_for(r#"[" Claude Code ", "Whisper\n", "Grüße"]"#),
+            ["Claude Code", "Whisper", "Grüße"]
         );
     }
 
     #[test]
-    fn a_term_goes_into_the_vocabulary_prompt_without_surrounding_whitespace() {
-        assert_eq!(
-            prompt_for(r#"[" Claude Code ", "Whisper\n"]"#).as_deref(),
-            Some("This dictation may mention Claude Code and Whisper.")
-        );
-    }
-
-    #[test]
-    fn without_terms_there_is_no_vocabulary_prompt() {
+    fn without_terms_the_term_list_is_empty() {
         let dir = TempDir::new();
         let config_path = write_config(&dir, MINIMAL);
 
         let config = load(&config_path, &env(&[])).unwrap();
 
-        assert_eq!(config.final_server.vocabulary_prompt, None);
-        assert_eq!(prompt_for("[]"), None, "an empty term list");
+        assert_eq!(config.terms, Vec::<String>::new());
+        assert_eq!(terms_for("[]"), Vec::<String>::new(), "an empty term list");
     }
 
     #[test]
@@ -1222,33 +1187,10 @@ api_key_file = \"absent.key\"
     }
 
     #[test]
-    fn a_vocabulary_prompt_over_the_limit_is_refused_naming_its_length_and_the_limit() {
-        let frame = "This dictation may mention .".len();
-        let fitting = "x".repeat(2 * 223 - frame);
-        assert!(
-            prompt_for(&format!("[{fitting:?}]")).is_some(),
-            "223 tokens fit"
-        );
-        let dir = TempDir::new();
-        let config_path = write_config(
-            &dir,
-            &format!("{MINIMAL}terms = [{:?}]\n", format!("{fitting}x")),
-        );
+    fn a_term_list_longer_than_the_vocabulary_prompt_takes_is_kept_whole() {
+        let terms: Vec<String> = (0..60).map(|n| format!("Term {n}")).collect();
 
-        let message = invalid_message(load(&config_path, &env(&[])), &config_path);
-
-        assert!(message.contains("terms"), "{message}");
-        assert!(message.contains("about 224 tokens"), "{message}");
-        assert!(message.contains("223 tokens"), "{message}");
-    }
-
-    #[test]
-    fn the_prompt_length_counts_two_utf8_bytes_as_a_token_rounded_up() {
-        assert_eq!(estimated_tokens(""), 0);
-        assert_eq!(estimated_tokens("ab"), 1);
-        assert_eq!(estimated_tokens("abc"), 2);
-        assert_eq!(estimated_tokens("ü"), 1);
-        assert_eq!(estimated_tokens("…"), 2);
+        assert_eq!(terms_for(&format!("{terms:?}")), terms);
     }
 
     #[test]
