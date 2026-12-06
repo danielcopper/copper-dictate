@@ -1,7 +1,11 @@
+use std::io::{self, Write};
+use std::sync::{Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::config::CorrectionConfig;
+use crate::log;
 use crate::servers::{self, AgentTimeouts, PostFailure};
 use crate::session::Correction;
 
@@ -19,6 +23,7 @@ pub(crate) struct HttpCorrection {
     agent: Agent,
     config: CorrectionConfig,
     terms: Vec<String>,
+    err: Mutex<Box<dyn Write + Send>>,
 }
 
 #[derive(Serialize)]
@@ -52,6 +57,10 @@ struct AnswerMessage {
 
 impl HttpCorrection {
     pub(crate) fn new(config: CorrectionConfig, terms: Vec<String>) -> Self {
+        Self::with(config, terms, Box::new(io::stderr()))
+    }
+
+    fn with(config: CorrectionConfig, terms: Vec<String>, err: Box<dyn Write + Send>) -> Self {
         Self {
             agent: servers::agent(&AgentTimeouts {
                 connect: config.timeout,
@@ -60,6 +69,7 @@ impl HttpCorrection {
             }),
             config,
             terms,
+            err: Mutex::new(err),
         }
     }
 
@@ -74,6 +84,18 @@ impl HttpCorrection {
 
 impl Correction for HttpCorrection {
     fn correct(&self, text: &str) -> Result<String, String> {
+        self.corrected(text).inspect_err(|reason| {
+            let mut err = self.err.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = log::write(
+                &mut *err,
+                format_args!("the correction failed, so the text stays as it was heard: {reason}"),
+            );
+        })
+    }
+}
+
+impl HttpCorrection {
+    fn corrected(&self, text: &str) -> Result<String, String> {
         let asked = self.asked(text);
         let body = serde_json::to_vec(&Request {
             model: &self.config.model,
@@ -145,7 +167,7 @@ mod tests {
     use super::{HttpCorrection, INSTRUCTIONS};
     use crate::config::{ApiKey, CorrectionConfig};
     use crate::session::Correction;
-    use crate::test_support::{FakeHttpServer, read_request};
+    use crate::test_support::{FakeHttpServer, Log, read_request};
 
     fn config(url: &str, timeout: Duration) -> CorrectionConfig {
         CorrectionConfig {
@@ -225,6 +247,28 @@ mod tests {
 
         let body: Value = serde_json::from_slice(&fake.requests.recv().unwrap().body).unwrap();
         assert_eq!(body["messages"][1]["content"], "Text:\nhallo");
+    }
+
+    #[test]
+    fn a_failure_costs_one_log_line_with_its_reason() {
+        let fake = FakeHttpServer::start(vec![(503, "busy".to_owned())]);
+        let log = Log::default();
+
+        HttpCorrection::with(
+            config(&fake.url, Duration::from_secs(3)),
+            Vec::new(),
+            Box::new(log.clone()),
+        )
+        .correct("hallo")
+        .unwrap_err();
+
+        assert_eq!(
+            log.lines(),
+            [
+                "copper-dictate: the correction failed, so the text stays as it was heard: the \
+                 correction server answered with HTTP status 503: busy"
+            ]
+        );
     }
 
     #[test]

@@ -238,9 +238,8 @@ impl Answered {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::io::{self, Write};
     use std::ops::Range;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -248,7 +247,7 @@ mod tests {
     use crate::config::LiveServerConfig;
     use crate::session::{LiveRecording, LiveServer, LiveText, SpeechDetector};
     use crate::test_support::{
-        FakeHttpServer, FakeSpeechDetector, Request, decode, live_server_config, runs,
+        FakeHttpServer, FakeSpeechDetector, Log, Request, decode, live_server_config, runs,
     };
 
     const SECOND: usize = 16_000;
@@ -319,30 +318,6 @@ mod tests {
         fn rest(&self, from: usize) -> Option<Vec<i16>> {
             self.stopped_at
                 .map(|end| (from.min(end)..end).map(millisecond_of).collect())
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl Log {
-        fn lines(&self) -> Vec<String> {
-            String::from_utf8(self.0.lock().unwrap().clone())
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        }
-    }
-
-    impl Write for Log {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
         }
     }
 
