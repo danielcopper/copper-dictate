@@ -4028,20 +4028,35 @@ mod tests {
 
     #[test]
     fn with_only_a_live_server_a_cancel_at_the_limit_forgets_the_audio_and_the_live_text() {
-        let (watched, _events) = live_only(
-            vec![5; 100],
-            EndingWith::new("verworfen", ""),
-            Duration::from_millis(50),
-        );
+        let (live_server, release) = EndingWith::new("verworfen", "").held();
+        let rests = live_server.rests.clone();
+        let (watched, _events) = live_only(vec![5; 100], live_server, Duration::from_millis(50));
         watched.session.toggle();
         wait_until(|| watched.session.waits_at_the_limit());
-        wait_until(|| watched.session.lock().live_text.is_some());
+        wait_until(|| !rests.lock().unwrap().is_empty());
 
         assert_eq!(watched.session.cancel(), Some(Cancelled::Recording));
 
-        let shared = watched.session.lock();
-        assert!(shared.stopped.is_none(), "the audio is not kept");
-        assert!(shared.live_text.is_none(), "the live text is not kept");
+        assert!(
+            watched.session.lock().stopped.is_none(),
+            "the audio is not kept while the live server is busy"
+        );
+        release.send(()).unwrap();
+        wait_until(|| Arc::strong_count(&watched.session) == 1);
+        assert!(
+            watched.session.lock().live_text.is_none(),
+            "the live text is not kept"
+        );
+    }
+
+    #[test]
+    fn with_only_a_live_server_an_empty_recording_fails_for_no_audio_and_inserts_nothing() {
+        let (watched, _events) = live_only(Vec::new(), EndingWith::new("erfunden", ""), NO_LIMIT);
+
+        assert_eq!(watched.dictate(), failed(Failure::NoAudio));
+
+        assert_eq!(watched.inserted(), Vec::<String>::new());
+        assert_eq!(watched.notices(), [Notice::Failed(Failure::NoAudio)]);
     }
 
     #[test]
