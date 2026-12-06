@@ -165,7 +165,12 @@ impl WindowedLiveServer {
                 if following
                     .missed
                     .as_ref()
-                    .is_some_and(|(from, _)| window.start() <= *from)
+                    .is_some_and(|(answered_until, _)| {
+                        following
+                            .speech
+                            .speech_between(*answered_until..window.start())
+                            == 0
+                    })
                 {
                     following.missed = None;
                 }
@@ -193,11 +198,13 @@ impl WindowedLiveServer {
                          records are not logged: {reason}"
                     ));
                 }
-                let from = following
+                let answered_until = following
                     .missed
                     .as_ref()
-                    .map_or(window.start(), |(from, _)| window.start().min(*from));
-                following.missed = Some((from, reason));
+                    .map_or(following.answered.end, |(answered_until, _)| {
+                        *answered_until
+                    });
+                following.missed = Some((answered_until, reason));
                 false
             }
         }
@@ -211,7 +218,8 @@ struct Following {
     answered: Answered,
     shown: LiveText,
     logged: bool,
-    /// Where the earliest window no later answer covered starts, and the last failure's reason.
+    /// Where the answered recording ended at the first failure no later answer covered, and the
+    /// last failure's reason.
     missed: Option<(usize, String)>,
 }
 
@@ -1148,5 +1156,90 @@ mod tests {
             recording.shown(),
             [live_text("", "Hallo"), live_text("Hallo", "")]
         );
+    }
+
+    #[test]
+    fn a_failure_whose_speech_no_later_answer_covers_says_the_text_may_miss_words() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("eins", 0.2, 0.6)]),
+            (503, "loading".to_owned()),
+            answer(&[("zehn", 1.0, 1.5)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND, 20 * SECOND]);
+
+        let ended = live_server(&fake.url, &Log::default()).follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(window).collect::<Vec<_>>(),
+            [(0, 999), (0, 1999), (5000, 19999)],
+            "the answered window holds the last fifteen seconds only"
+        );
+        assert_eq!(ended.missed, Some("it answered 503: loading".to_owned()));
+    }
+
+    #[test]
+    fn an_answer_that_covers_only_a_later_failure_keeps_the_earlier_one() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("eins", 0.2, 0.6)]),
+            (503, "loading".to_owned()),
+            answer(&[("zwei", 1.0, 1.5)]),
+            (500, "down".to_owned()),
+            answer(&[("zwei", 0.0, 0.5)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND, 17 * SECOND, 18 * SECOND, 18 * SECOND]);
+
+        let ended = live_server(&fake.url, &Log::default()).follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(window).collect::<Vec<_>>(),
+            [
+                (0, 999),
+                (0, 1999),
+                (2000, 16999),
+                (3000, 17999),
+                (3000, 17999)
+            ]
+        );
+        assert_eq!(ended.missed, Some("it answered 500: down".to_owned()));
+    }
+
+    #[test]
+    fn an_outage_the_next_answer_hears_all_of_says_nothing() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("eins", 0.2, 0.6)]),
+            (503, "loading".to_owned()),
+            answer(&[("eins", 2.2, 2.6)]),
+        ]);
+        let recording = Growing::new(&[3 * SECOND, 4 * SECOND, 17 * SECOND]);
+
+        let ended = live_server(&fake.url, &Log::default()).follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(window).collect::<Vec<_>>(),
+            [(0, 2999), (0, 3999), (2000, 16999)],
+            "the answered window starts after the failed one, but before the answered recording ended"
+        );
+        assert_eq!(ended.missed, None);
+    }
+
+    #[test]
+    fn a_failed_first_window_whose_speech_the_next_answer_holds_says_nothing() {
+        let fake = FakeHttpServer::start(vec![
+            (503, "loading".to_owned()),
+            answer(&[("Hallo", 0.2, 0.8)]),
+        ]);
+        let recording = Growing::new(&[3 * SECOND, 4 * SECOND]);
+
+        let ended = hearing(
+            live_server_config(&fake.url, None, INTERVAL),
+            &[(2000, 4000)],
+        )
+        .follow(&recording);
+
+        assert_eq!(
+            requests(&fake).iter().map(pieces).collect::<Vec<_>>(),
+            [vec![(1800, 2999)], vec![(1800, 3999)]]
+        );
+        assert_eq!(ended.missed, None);
     }
 }

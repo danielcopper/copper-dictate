@@ -116,6 +116,11 @@ impl Speech {
         spans
     }
 
+    /// How much of the speech, with the sound kept around it, lies in `between`.
+    pub(super) fn speech_between(&self, between: Range<usize>) -> usize {
+        speech_between(&self.spans(), between)
+    }
+
     /// The speech up to its end, its pauses shortened, from `context` of it before `agreed_until`
     /// (the end of the agreed text, in seconds) but at most `longest_window` of it; when both do
     /// not fit, the context shrinks down to [`SHORTEST_CONTEXT`], or to all of `context` when that
