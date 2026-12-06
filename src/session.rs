@@ -215,6 +215,16 @@ pub(crate) struct LiveText {
     pub(crate) tentative: String,
 }
 
+impl LiveText {
+    pub(crate) fn whole(&self) -> String {
+        [self.agreed.trim(), self.tentative.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 /// Keeps an overlay event short enough for one write to the overlay's standard input.
 pub(crate) const SHOWN_LIVE_TEXT: usize = 400;
 
@@ -494,6 +504,15 @@ impl Shared {
         self.live_text.as_ref().is_some_and(|(of, _)| *of == id)
     }
 
+    fn forget(&mut self, id: u64) {
+        if self.holds_stopped(id) {
+            self.stopped = None;
+        }
+        if self.holds_live_text(id) {
+            self.live_text = None;
+        }
+    }
+
     fn dictation_runs(&self, id: u64) -> bool {
         match self.state {
             State::Recording { id: current, .. } | State::AtLimit { id: current, .. } => {
@@ -591,7 +610,7 @@ impl Session {
     /// Offers the retry of a recording kept before the session began; for one it cannot read, it
     /// notifies nothing and returns the reason.
     pub(crate) fn offer_kept_recording(&self) -> Result<(), String> {
-        if self.parts.final_server.is_some() && self.parts.kept.recording()?.is_some() {
+        if !self.text_is_live() && self.parts.kept.recording()?.is_some() {
             self.parts.notifier.kept();
         }
         Ok(())
@@ -650,17 +669,23 @@ impl Session {
             })),
         });
         if by == RetryBy::Notification
-            && let Outcome::Done(Ok(final_text)) = &outcome
-            && let Err(not_copied) = self.copy(&recording, &final_text.text)
+            && let Outcome::Done(transcript) = &outcome
         {
-            return not_copied;
+            let copied = match transcript {
+                Ok(final_text) => match self.copy(&recording, &final_text.text) {
+                    Ok(copied) => copied,
+                    Err(not_copied) => return not_copied,
+                },
+                Err(_) => false,
+            };
+            self.notify(transcript, copied);
         }
         outcome
     }
 
     /// Discards the retried recording unless its final text could not be copied; a kept
-    /// recording it cannot read counts as the retried one.
-    fn copy(&self, retried: &Recording, text: &str) -> Result<(), Outcome> {
+    /// recording it cannot read counts as the retried one. Whether a text went on the clipboard.
+    fn copy(&self, retried: &Recording, text: &str) -> Result<bool, Outcome> {
         let copied = insertable(text).map(|text| self.parts.copying.copy(text));
         let shared = self.lock();
         let still_kept = self
@@ -673,29 +698,35 @@ impl Session {
         }
         drop(shared);
         match copied {
-            Some(Ok(())) => self.parts.notifier.copied(),
-            None => self.parts.notifier.blank(),
+            Some(Ok(())) => {
+                self.parts.notifier.copied();
+                Ok(true)
+            }
+            None => {
+                self.parts.notifier.blank();
+                Ok(false)
+            }
             Some(Err(reason)) => {
                 self.parts.notifier.not_copied(&reason, still_kept);
-                return Err(Outcome::NotCopied {
+                Err(Outcome::NotCopied {
                     reason,
                     kept: still_kept,
-                });
+                })
             }
         }
-        Ok(())
     }
 
     /// Discards the running dictation; `None` when there is none.
     pub(crate) fn cancel(&self) -> Option<Cancelled> {
         let mut shared = self.lock();
-        let (cancelled, overlaid) = match mem::replace(&mut shared.state, State::Idle) {
-            State::Recording { capture, .. } => {
+        let (id, cancelled, overlaid) = match mem::replace(&mut shared.state, State::Idle) {
+            State::Recording { id, capture } => {
                 let _discarded = capture.stop();
-                (Cancelled::Recording, true)
+                (id, Cancelled::Recording, true)
             }
-            State::AtLimit { .. } => (Cancelled::Recording, true),
-            State::Transcribing { transcription, .. } => (
+            State::AtLimit { id, .. } => (id, Cancelled::Recording, true),
+            State::Transcribing { id, transcription } => (
+                id,
                 Cancelled::FinalText,
                 transcription == Transcription::Dictation,
             ),
@@ -704,6 +735,7 @@ impl Session {
                 return None;
             }
         };
+        shared.forget(id);
         if overlaid {
             self.parts.overlay.show(OverlayEvent::Cancelled);
         }
@@ -770,10 +802,20 @@ impl Session {
         Outcome::Refused(refusal)
     }
 
-    fn notify(&self, transcript: &Transcript) {
-        if let Err(NoText::Failed(failure)) = transcript {
-            self.parts.notifier.failed(failure);
+    /// `delivered`: the text reached the cursor or the clipboard.
+    fn notify(&self, transcript: &Transcript, delivered: bool) {
+        match transcript {
+            Err(NoText::Failed(failure)) => self.parts.notifier.failed(failure),
+            Ok(FinalText {
+                uncorrected: Some(reason),
+                ..
+            }) if delivered => self.parts.notifier.uncorrected(reason),
+            _ => {}
         }
+    }
+
+    fn text_is_live(&self) -> bool {
+        self.parts.final_server.is_none()
     }
 
     fn begin_transcribing(&self, shared: &mut Shared, id: u64) {
@@ -868,12 +910,15 @@ impl Session {
             _ => return Outcome::Cancelled,
         };
         shared.state = State::Idle;
+        shared.forget(id);
         let transcript = settle();
+        let mut inserted = false;
         if transcription.inserts()
             && let Ok(final_text) = &transcript
             && let Some(text) = insertable(&final_text.text)
         {
             self.parts.insertion.insert(text);
+            inserted = true;
         }
         if transcription == Transcription::Dictation {
             self.parts.overlay.show(match transcript {
@@ -883,13 +928,8 @@ impl Session {
         }
         drop(shared);
         self.changed.notify_all();
-        self.notify(&transcript);
-        if let Ok(FinalText {
-            uncorrected: Some(reason),
-            ..
-        }) = &transcript
-        {
-            self.parts.notifier.uncorrected(reason);
+        if transcription != Transcription::Retry(RetryBy::Notification) {
+            self.notify(&transcript, inserted);
         }
         Outcome::Done(transcript)
     }
@@ -939,11 +979,7 @@ impl Session {
         } else {
             LiveText::default()
         };
-        let text = [live_text.agreed.trim(), live_text.tentative.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = live_text.whole();
         if text.is_empty() {
             return Err(NoText::Failed(Failure::NoLiveText));
         }
@@ -951,20 +987,22 @@ impl Session {
     }
 
     fn hand_to_live(&self, shared: &mut Shared, id: u64, stopped: &Stopped) {
-        if self.parts.final_server.is_none() && !shared.holds_stopped(id) {
+        if self.text_is_live() && !shared.holds_stopped(id) && !shared.holds_live_text(id) {
             shared.stopped = Some((id, Arc::new(stopped.recording.samples.clone())));
         }
     }
 
     fn ended_live(&self, id: u64, live_text: LiveText) {
-        if self.parts.final_server.is_some() {
+        if !self.text_is_live() {
             return;
         }
         let mut shared = self.lock();
         if shared.holds_stopped(id) {
             shared.stopped = None;
         }
-        shared.live_text = Some((id, live_text));
+        if shared.dictation_runs(id) {
+            shared.live_text = Some((id, live_text));
+        }
         drop(shared);
         self.changed.notify_all();
     }
@@ -1056,7 +1094,7 @@ impl LiveRecording for Followed<'_> {
     }
 
     fn rest(&self, from: usize) -> Option<Vec<i16>> {
-        if self.session.parts.final_server.is_some() {
+        if !self.session.text_is_live() {
             return None;
         }
         let shared = self.session.lock();
@@ -3601,6 +3639,54 @@ mod tests {
         assert_eq!(watched.inserted(), Vec::<String>::new());
     }
 
+    fn retried_uncorrected_from_the_notification(insertion: FakeInsertion) -> Watched {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        Watched::of_inserting(
+            insertion,
+            Parts {
+                kept: Box::new(FakeKeptRecording::holding(spoken(&[7]))),
+                correction: Some(Box::new(FakeCorrection::answering(Err("down")))),
+                ..parts(
+                    Box::new(microphone),
+                    Box::new(FakeFinalServer::answering(&[Ok("back")])),
+                )
+            },
+            Vec::new(),
+            NO_LIMIT,
+        )
+    }
+
+    #[test]
+    fn a_retry_from_the_notification_says_its_text_is_uncorrected_once_the_text_is_copied() {
+        let watched = retried_uncorrected_from_the_notification(FakeInsertion::default());
+
+        watched.session.retry(RetryBy::Notification);
+
+        assert_eq!(
+            watched.notices(),
+            [
+                Notice::Retrying,
+                Notice::Copied,
+                Notice::Uncorrected("down".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retry_from_the_notification_whose_uncorrected_text_cannot_be_copied_says_only_that() {
+        let watched = retried_uncorrected_from_the_notification(FakeInsertion::not_copying());
+
+        assert_eq!(
+            watched.session.retry(RetryBy::Notification),
+            not_copied(true)
+        );
+
+        assert_eq!(
+            watched.notices(),
+            [Notice::Retrying, notice_not_copied(true)]
+        );
+    }
+
     #[test]
     fn a_retrys_final_text_passes_the_correction_too() {
         let kept = FakeKeptRecording::holding(spoken(&[1, 2]));
@@ -3794,6 +3880,66 @@ mod tests {
         );
         assert_eq!(watched.notices(), []);
         assert!(kept.current().is_some(), "the recording stays kept");
+    }
+
+    #[test]
+    fn with_only_a_live_server_no_copy_of_the_audio_or_the_live_text_outlives_the_dictation() {
+        let (watched, _events) = live_only(
+            vec![5; 100],
+            EndingWith::new("am Limit", ""),
+            Duration::from_millis(50),
+        );
+        watched.session.toggle();
+        wait_until(|| watched.session.waits_at_the_limit());
+        wait_until(|| watched.session.lock().live_text.is_some());
+
+        assert_eq!(watched.session.toggle(), text("am Limit"));
+
+        let shared = watched.session.lock();
+        assert!(shared.stopped.is_none(), "the audio is not kept");
+        assert!(shared.live_text.is_none(), "the live text is not kept");
+    }
+
+    #[test]
+    fn a_live_text_that_ends_after_its_dictation_is_not_kept() {
+        let (watched, _events) = live_only(vec![0; 10], EndingWith::new("", ""), NO_LIMIT);
+        assert_eq!(watched.dictate(), no_speech());
+
+        watched.session.ended_live(0, live_text("spät", ""));
+
+        let shared = watched.session.lock();
+        assert!(shared.stopped.is_none(), "the audio is not kept");
+        assert!(shared.live_text.is_none(), "the live text is not kept");
+    }
+
+    #[test]
+    fn the_live_text_of_a_cancelled_dictation_does_not_take_the_place_of_the_next_ones() {
+        let (watched, _events) = live_only(
+            vec![5; 100],
+            EndingWith::new("neu", ""),
+            Duration::from_millis(50),
+        );
+        watched.session.toggle();
+        watched.session.cancel();
+        watched.session.toggle();
+        wait_until(|| watched.session.waits_at_the_limit());
+        wait_until(|| {
+            watched
+                .session
+                .lock()
+                .live_text
+                .as_ref()
+                .is_some_and(|(id, _)| *id == 1)
+        });
+
+        watched.session.ended_live(0, live_text("verworfen", ""));
+
+        let (outcome, stopped) = mpsc::channel();
+        thread::spawn({
+            let session = watched.session.clone();
+            move || outcome.send(session.toggle())
+        });
+        assert_eq!(stopped.recv_timeout(WAIT), Ok(text("neu")));
     }
 
     #[test]

@@ -488,14 +488,6 @@ mod tests {
         }
     }
 
-    fn joined(live_text: &LiveText) -> String {
-        [live_text.agreed.as_str(), live_text.tentative.as_str()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     #[test]
     fn after_stop_one_last_window_over_the_speech_not_yet_answered_ends_the_live_text() {
         let fake = FakeHttpServer::start(vec![
@@ -510,7 +502,7 @@ mod tests {
             requests(&fake).iter().map(window).collect::<Vec<_>>(),
             [(0, 999), (0, 1999)]
         );
-        assert_eq!(joined(&ended), "Hallo Welt.");
+        assert_eq!(ended.whole(), "Hallo Welt.");
         assert_eq!(
             recording.shown(),
             [live_text("", "Hallo")],
