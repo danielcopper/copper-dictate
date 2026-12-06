@@ -196,8 +196,11 @@ fn no_text_message(no_text: &NoText) -> String {
         NoText::Failed(Failure::NoAudio) => {
             "the microphone delivered no audio, so nothing was sent".to_owned()
         }
-        NoText::Failed(Failure::NoLiveText) => {
+        NoText::Failed(Failure::NoLiveText(None)) => {
             "the live server gave no text, so nothing was inserted".to_owned()
+        }
+        NoText::Failed(Failure::NoLiveText(Some(reason))) => {
+            format!("the live server gave no text, so nothing was inserted: {reason}")
         }
         NoText::Failed(Failure::FinalServer { failure, .. }) => {
             format!(
@@ -252,12 +255,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        BindError, bind, logged_after_an_action_retry, serve, serve_connections, serve_retries,
-        went_away,
+        BindError, bind, logged_after_an_action_retry, reply, serve, serve_connections,
+        serve_retries, went_away,
     };
     use crate::audio::kept::KeptFile;
     use crate::daemon::client;
-    use crate::daemon::protocol::{Request, socket_path};
+    use crate::daemon::protocol::{Reply, Request, socket_path};
     use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
     use crate::session::{
         Failure, FinalText, NoText, Outcome, Parts, Recording, Refusal, ServerFailure, Session,
@@ -847,6 +850,20 @@ mod tests {
     }
 
     #[test]
+    fn a_live_server_that_failed_and_gave_no_text_is_reported_with_its_failure() {
+        assert_eq!(
+            reply(&Outcome::Done(Err(NoText::Failed(Failure::NoLiveText(
+                Some("it answered 500: down".to_owned())
+            ))))),
+            Reply::Error {
+                message: "the live server gave no text, so nothing was inserted: it answered 500: \
+                          down"
+                    .to_owned()
+            }
+        );
+    }
+
+    #[test]
     fn retry_prints_and_inserts_the_final_text_of_the_kept_recording() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let final_server = FakeFinalServer::answering(&[Err("timed out"), Ok("back again")]);
@@ -1093,6 +1110,7 @@ mod tests {
             text: "retried".to_owned(),
             glitches: 0,
             uncorrected: None,
+            incomplete: None,
         });
         let failure = Err(NoText::Failed(Failure::FinalServer {
             failure: ServerFailure::Unreachable("still down".to_owned()),

@@ -121,6 +121,8 @@ pub(crate) struct FinalText {
     pub(crate) glitches: u32,
     /// Why the correction left the text as it was heard.
     pub(crate) uncorrected: Option<String>,
+    /// Why the live text in the final text's place may miss words.
+    pub(crate) incomplete: Option<String>,
 }
 
 pub(crate) type Transcript = Result<FinalText, NoText>;
@@ -141,8 +143,8 @@ pub(crate) enum Failure {
         /// Whether the recording is kept for a retry, or why it could not be.
         kept: Result<(), String>,
     },
-    /// Without a final server, the live server gave no text.
-    NoLiveText,
+    /// Without a final server, the live server gave no text, with its failure when it failed.
+    NoLiveText(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,8 +188,12 @@ pub(crate) trait Notifier: Send + Sync {
     fn blank(&self);
     /// The daemon starts with a recording kept for a retry.
     fn kept(&self);
-    /// The final text went to the cursor or the clipboard uncorrected, with the reason.
+    /// The final text reached the cursor or the clipboard without the correction, with the
+    /// reason.
     fn uncorrected(&self, reason: &str);
+    /// The live text inserted in the final text's place may miss words, as the live server
+    /// failed on the way, with the reason.
+    fn incomplete(&self, reason: &str);
 }
 
 /// What the overlay shows of a dictation.
@@ -213,6 +219,15 @@ pub(crate) trait Overlay: Send + Sync {
 pub(crate) struct LiveText {
     pub(crate) agreed: String,
     pub(crate) tentative: String,
+}
+
+/// The live text of a dictation once its live server stopped following it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EndedLive {
+    pub(crate) live_text: LiveText,
+    /// Why the live text may miss words: the live server's failure on a window no later answer
+    /// covered.
+    pub(crate) missed: Option<String>,
 }
 
 impl LiveText {
@@ -246,7 +261,7 @@ pub(crate) trait LiveServer: Send + Sync {
     /// Follows the recording of one dictation on a thread of its own, and returns its live text
     /// once its microphone stopped, after one last window over the rest of the recording when
     /// [`LiveRecording::rest`] gives it.
-    fn follow(&self, recording: &dyn LiveRecording) -> LiveText;
+    fn follow(&self, recording: &dyn LiveRecording) -> EndedLive;
 }
 
 /// The end of the text, at most `limit` characters from the start of a word unless a single
@@ -478,7 +493,7 @@ struct Shared {
     next_id: u64,
     /// The stopped recording of a dictation whose text is its live text, for the last window.
     stopped: Option<(u64, Arc<Vec<i16>>)>,
-    live_text: Option<(u64, LiveText)>,
+    live_text: Option<(u64, EndedLive)>,
 }
 
 impl Shared {
@@ -779,11 +794,11 @@ impl Session {
                     let session = Arc::clone(self);
                     thread::spawn(move || {
                         if let Some(live_server) = &session.parts.live_server {
-                            let live_text = live_server.follow(&Followed {
+                            let ended = live_server.follow(&Followed {
                                 session: &session,
                                 id,
                             });
-                            session.ended_live(id, live_text);
+                            session.ended_live(id, ended);
                         }
                     });
                 }
@@ -806,10 +821,14 @@ impl Session {
     fn notify(&self, transcript: &Transcript, delivered: bool) {
         match transcript {
             Err(NoText::Failed(failure)) => self.parts.notifier.failed(failure),
-            Ok(FinalText {
-                uncorrected: Some(reason),
-                ..
-            }) if delivered => self.parts.notifier.uncorrected(reason),
+            Ok(final_text) if delivered => {
+                if let Some(reason) = &final_text.incomplete {
+                    self.parts.notifier.incomplete(reason);
+                }
+                if let Some(reason) = &final_text.uncorrected {
+                    self.parts.notifier.uncorrected(reason);
+                }
+            }
             _ => {}
         }
     }
@@ -960,7 +979,7 @@ impl Session {
         if self.trimmed(stopped.recording).is_none() {
             return Err(NoText::NoSpeech);
         }
-        let live_text = if self.parts.live_server.is_some() {
+        let ended = if self.parts.live_server.is_some() {
             let shared = self.lock();
             let mut shared = self
                 .changed
@@ -972,18 +991,21 @@ impl Session {
                 shared
                     .live_text
                     .take()
-                    .map_or_else(LiveText::default, |(_, live_text)| live_text)
+                    .map_or_else(EndedLive::default, |(_, ended)| ended)
             } else {
-                LiveText::default()
+                EndedLive::default()
             }
         } else {
-            LiveText::default()
+            EndedLive::default()
         };
-        let text = live_text.whole();
+        let text = ended.live_text.whole();
         if text.is_empty() {
-            return Err(NoText::Failed(Failure::NoLiveText));
+            return Err(NoText::Failed(Failure::NoLiveText(ended.missed)));
         }
-        Ok(self.finished(&text, stopped.glitches))
+        Ok(FinalText {
+            incomplete: ended.missed,
+            ..self.finished(&text, stopped.glitches)
+        })
     }
 
     fn hand_to_live(&self, shared: &mut Shared, id: u64, stopped: &Stopped) {
@@ -992,7 +1014,7 @@ impl Session {
         }
     }
 
-    fn ended_live(&self, id: u64, live_text: LiveText) {
+    fn ended_live(&self, id: u64, ended: EndedLive) {
         if !self.text_is_live() {
             return;
         }
@@ -1001,7 +1023,7 @@ impl Session {
             shared.stopped = None;
         }
         if shared.dictation_runs(id) {
-            shared.live_text = Some((id, live_text));
+            shared.live_text = Some((id, ended));
         }
         drop(shared);
         self.changed.notify_all();
@@ -1019,6 +1041,7 @@ impl Session {
             text: without_repeated_last_sentence(replaced(&text, &self.replacements)),
             glitches,
             uncorrected,
+            incomplete: None,
         }
     }
 
@@ -1142,9 +1165,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        AudioSource, Busy, Cancelled, Copying, Correction, Failure, FinalServer, FinalText,
-        KeptRecording, LiveRecording, LiveServer, LiveText, NoText, NotTranscribed, Outcome,
-        OverlayEvent, Parts, Recording, Refusal, Replacement, RetryBy, SHOWN_LIVE_TEXT,
+        AudioSource, Busy, Cancelled, Copying, Correction, EndedLive, Failure, FinalServer,
+        FinalText, KeptRecording, LiveRecording, LiveServer, LiveText, NoText, NotTranscribed,
+        Outcome, OverlayEvent, Parts, Recording, Refusal, Replacement, RetryBy, SHOWN_LIVE_TEXT,
         SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Transcript, countdown, insertable,
         replaced, shown_end, without_repeated_last_sentence,
     };
@@ -1167,6 +1190,7 @@ mod tests {
             text: text.to_owned(),
             glitches: 0,
             uncorrected: None,
+            incomplete: None,
         }))
     }
 
@@ -1586,6 +1610,7 @@ mod tests {
                 text: "glitchy".to_owned(),
                 glitches: 5,
                 uncorrected: None,
+                incomplete: None,
             }))
         );
     }
@@ -1762,6 +1787,7 @@ mod tests {
             text: "late".to_owned(),
             glitches: 0,
             uncorrected: None,
+            incomplete: None,
         })));
 
         assert_eq!(session.toggle(), text("next"));
@@ -3256,9 +3282,9 @@ mod tests {
     struct FollowingWith<F>(F);
 
     impl<F: Fn(&dyn LiveRecording) + Send + Sync> LiveServer for FollowingWith<F> {
-        fn follow(&self, recording: &dyn LiveRecording) -> LiveText {
+        fn follow(&self, recording: &dyn LiveRecording) -> EndedLive {
             (self.0)(recording);
-            LiveText::default()
+            EndedLive::default()
         }
     }
 
@@ -3600,6 +3626,7 @@ mod tests {
                 text: "Claude Code".to_owned(),
                 glitches: 0,
                 uncorrected: Some(reason.to_owned()),
+                incomplete: None,
             }))
         );
 
@@ -3711,7 +3738,7 @@ mod tests {
     /// Ends each dictation with its live text once the microphone stopped, after taking the rest
     /// of the recording from its second sample on; held, it waits for a release first.
     struct EndingWith {
-        live_text: LiveText,
+        ended: EndedLive,
         rests: Arc<Mutex<Vec<Option<Vec<i16>>>>>,
         release: Option<Mutex<Receiver<()>>>,
     }
@@ -3719,10 +3746,18 @@ mod tests {
     impl EndingWith {
         fn new(agreed: &str, tentative: &str) -> Self {
             Self {
-                live_text: live_text(agreed, tentative),
+                ended: EndedLive {
+                    live_text: live_text(agreed, tentative),
+                    missed: None,
+                },
                 rests: Arc::default(),
                 release: None,
             }
+        }
+
+        fn missing(mut self, reason: &str) -> Self {
+            self.ended.missed = Some(reason.to_owned());
+            self
         }
 
         fn held(mut self) -> (Self, Sender<()>) {
@@ -3733,14 +3768,14 @@ mod tests {
     }
 
     impl LiveServer for EndingWith {
-        fn follow(&self, recording: &dyn LiveRecording) -> LiveText {
+        fn follow(&self, recording: &dyn LiveRecording) -> EndedLive {
             while recording.records_until(Instant::now() + Duration::from_millis(1)) {}
             let rest = recording.rest(1);
             self.rests.lock().unwrap().push(rest);
             if let Some(release) = &self.release {
                 let _ = release.lock().unwrap().recv();
             }
-            self.live_text.clone()
+            self.ended.clone()
         }
     }
 
@@ -3808,10 +3843,52 @@ mod tests {
     fn with_only_a_live_server_and_no_live_text_nothing_is_inserted_and_a_notification_says_so() {
         let (watched, _events) = live_only(vec![1, 2], EndingWith::new("", " "), NO_LIMIT);
 
-        assert_eq!(watched.dictate(), failed(Failure::NoLiveText));
+        assert_eq!(watched.dictate(), failed(Failure::NoLiveText(None)));
 
         assert_eq!(watched.inserted(), Vec::<String>::new());
-        assert_eq!(watched.notices(), [Notice::Failed(Failure::NoLiveText)]);
+        assert_eq!(
+            watched.notices(),
+            [Notice::Failed(Failure::NoLiveText(None))]
+        );
+    }
+
+    #[test]
+    fn with_only_a_live_server_that_failed_and_gave_no_text_the_notification_says_why() {
+        let (watched, _events) = live_only(
+            vec![1, 2],
+            EndingWith::new("", "").missing("it answered 500: down"),
+            NO_LIMIT,
+        );
+
+        let failure = Failure::NoLiveText(Some("it answered 500: down".to_owned()));
+        assert_eq!(watched.dictate(), failed(failure.clone()));
+        assert_eq!(watched.notices(), [Notice::Failed(failure)]);
+    }
+
+    #[test]
+    fn with_only_a_live_server_that_failed_on_the_way_its_text_goes_in_and_a_notification_says_it_may_miss_words()
+     {
+        let (watched, _events) = live_only(
+            vec![1, 2],
+            EndingWith::new("Hallo", "").missing("it answered 500: down"),
+            NO_LIMIT,
+        );
+
+        assert_eq!(
+            watched.dictate(),
+            ended(Ok(FinalText {
+                text: "Hallo".to_owned(),
+                glitches: 0,
+                uncorrected: None,
+                incomplete: Some("it answered 500: down".to_owned()),
+            }))
+        );
+
+        assert_eq!(watched.inserted(), ["Hallo"]);
+        assert_eq!(
+            watched.notices(),
+            [Notice::Incomplete("it answered 500: down".to_owned())]
+        );
     }
 
     #[test]
@@ -3905,7 +3982,7 @@ mod tests {
         let (watched, _events) = live_only(vec![0; 10], EndingWith::new("", ""), NO_LIMIT);
         assert_eq!(watched.dictate(), no_speech());
 
-        watched.session.ended_live(0, live_text("spät", ""));
+        watched.session.ended_live(0, EndedLive::default());
 
         let shared = watched.session.lock();
         assert!(shared.stopped.is_none(), "the audio is not kept");
@@ -3932,7 +4009,13 @@ mod tests {
                 .is_some_and(|(id, _)| *id == 1)
         });
 
-        watched.session.ended_live(0, live_text("verworfen", ""));
+        watched.session.ended_live(
+            0,
+            EndedLive {
+                live_text: live_text("verworfen", ""),
+                missed: None,
+            },
+        );
 
         let (outcome, stopped) = mpsc::channel();
         thread::spawn({

@@ -307,7 +307,8 @@ mod tests {
             | Notice::NotCopied { .. }
             | Notice::Blank
             | Notice::Kept
-            | Notice::Uncorrected(_) => None,
+            | Notice::Uncorrected(_)
+            | Notice::Incomplete(_) => None,
         }
     }
 
@@ -501,10 +502,13 @@ mod tests {
 
     #[test]
     fn with_only_a_live_server_the_daemon_inserts_the_live_text_at_stop() {
-        let live_server = FakeHttpServer::start(vec![(
-            200,
-            r#"{"text":"live","words":[{"word":"live","start":0.1,"end":0.4}]}"#.to_owned(),
-        )]);
+        let live_server = FakeHttpServer::start(vec![
+            (
+                200,
+                r#"{"text":"live","words":[{"word":"live","start":0.1,"end":0.4}]}"#.to_owned(),
+            );
+            10
+        ]);
         let mut config = config(&unreachable_url(), Duration::from_secs(3600));
         config.final_server = None;
         config.live_server = Some(live_server_config(&live_server.url, None, LIVE_INTERVAL));
@@ -518,6 +522,7 @@ mod tests {
                 text: "live".to_owned(),
                 glitches: 0,
                 uncorrected: None,
+                incomplete: None,
             }))
         );
 
@@ -575,6 +580,7 @@ mod tests {
                 text: "final".to_owned(),
                 glitches: 0,
                 uncorrected: None,
+                incomplete: None,
             }))
         );
 
@@ -724,6 +730,7 @@ mod tests {
                 text: "after the restart".to_owned(),
                 glitches: 0,
                 uncorrected: None,
+                incomplete: None,
             }))
         );
 
@@ -872,6 +879,7 @@ mod tests {
                 text: "Ich nutze Claude Code.".to_owned(),
                 glitches: 0,
                 uncorrected: None,
+                incomplete: None,
             }))
         );
     }

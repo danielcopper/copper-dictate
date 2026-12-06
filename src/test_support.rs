@@ -484,6 +484,7 @@ pub(crate) enum Notice {
     Blank,
     Kept,
     Uncorrected(String),
+    Incomplete(String),
 }
 
 #[derive(Clone, Default)]
@@ -541,6 +542,13 @@ impl Notifier for FakeNotifier {
             .lock()
             .unwrap()
             .push(Notice::Uncorrected(reason.to_owned()));
+    }
+
+    fn incomplete(&self, reason: &str) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(Notice::Incomplete(reason.to_owned()));
     }
 }
 

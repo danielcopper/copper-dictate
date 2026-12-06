@@ -208,6 +208,11 @@ pub(super) struct Window {
 }
 
 impl Window {
+    /// Where in the recording the window's first speech starts, in samples.
+    pub(super) fn start(&self) -> usize {
+        self.pieces.first().map_or(self.end, |piece| piece.start)
+    }
+
     /// Where a time in the window lies in the recording, both in seconds.
     pub(super) fn in_recording(&self, time: f64) -> f64 {
         let mut left = time.max(0.0);

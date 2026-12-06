@@ -13,7 +13,7 @@ use crate::audio::wav;
 use crate::config::LiveServerConfig;
 use crate::log;
 use crate::servers::{self, AgentTimeouts, PostFailure};
-use crate::session::{LiveRecording, LiveServer, LiveText, SpeechDetector};
+use crate::session::{EndedLive, LiveRecording, LiveServer, LiveText, SpeechDetector};
 
 use self::agreement::{Agreement, Word};
 use self::window::{Lengths, Speech, Window, seconds};
@@ -30,7 +30,8 @@ const TIMEOUTS: Timeouts = Timeouts {
 
 /// A transcription endpoint the client sends windows of the recording's speech to, at the interval,
 /// one at a time, and only while speech comes or no answered window has yet held the last of it with
-/// `settled_after` after it; the agreed text holds the words two windows in a row agree on and the
+/// `settled_after` after it, and once more after stop over the speech not yet answered when the
+/// recording's rest is given; the agreed text holds the words two windows in a row agree on and the
 /// oldest words of a tentative text that, with two seconds before it, or the context when that is
 /// shorter, no longer fits in one window.
 pub(crate) struct WindowedLiveServer {
@@ -107,7 +108,7 @@ impl WindowedLiveServer {
 }
 
 impl LiveServer for WindowedLiveServer {
-    fn follow(&self, recording: &dyn LiveRecording) -> LiveText {
+    fn follow(&self, recording: &dyn LiveRecording) -> EndedLive {
         let mut following = Following::new(&self.config);
         let mut due = Instant::now() + self.config.interval;
         while recording.records_until(due) {
@@ -124,7 +125,10 @@ impl LiveServer for WindowedLiveServer {
             following.speech.take(rest, self.detector.as_ref());
             self.answer(&mut following, true);
         }
-        following.shown
+        EndedLive {
+            live_text: following.shown,
+            missed: following.missed.map(|(_, reason)| reason),
+        }
     }
 }
 
@@ -158,6 +162,13 @@ impl WindowedLiveServer {
         }
         match self.transcribe(&window) {
             Ok(words) => {
+                if following
+                    .missed
+                    .as_ref()
+                    .is_some_and(|(from, _)| window.start() <= *from)
+                {
+                    following.missed = None;
+                }
                 following.answered = Answered {
                     speech: last_speech,
                     end: window.end,
@@ -170,13 +181,23 @@ impl WindowedLiveServer {
                 true
             }
             Err(reason) => {
-                if !following.failed {
-                    following.failed = true;
+                if last {
                     self.log(format_args!(
-                        "the live server failed, and the live preview of this dictation goes on \
-                         without logging its failures again: {reason}"
+                        "the live server failed on the last window after stop, so this \
+                         dictation's live text stays as it stood at stop: {reason}"
+                    ));
+                } else if !following.logged {
+                    following.logged = true;
+                    self.log(format_args!(
+                        "the live server failed, and its further failures while this dictation \
+                         records are not logged: {reason}"
                     ));
                 }
+                let from = following
+                    .missed
+                    .as_ref()
+                    .map_or(window.start(), |(from, _)| window.start().min(*from));
+                following.missed = Some((from, reason));
                 false
             }
         }
@@ -189,7 +210,9 @@ struct Following {
     agreement: Agreement,
     answered: Answered,
     shown: LiveText,
-    failed: bool,
+    logged: bool,
+    /// Where the earliest window no later answer covered starts, and the last failure's reason.
+    missed: Option<(usize, String)>,
 }
 
 impl Following {
@@ -201,7 +224,8 @@ impl Following {
             speech: Speech::default(),
             answered: Answered::default(),
             shown: LiveText::default(),
-            failed: false,
+            logged: false,
+            missed: None,
         }
     }
 }
@@ -245,7 +269,7 @@ mod tests {
 
     use super::{TIMEOUTS, WindowedLiveServer};
     use crate::config::LiveServerConfig;
-    use crate::session::{LiveRecording, LiveServer, LiveText, SpeechDetector};
+    use crate::session::{EndedLive, LiveRecording, LiveServer, LiveText, SpeechDetector};
     use crate::test_support::{
         FakeHttpServer, FakeSpeechDetector, Log, Request, decode, live_server_config, runs,
     };
@@ -502,7 +526,8 @@ mod tests {
             requests(&fake).iter().map(window).collect::<Vec<_>>(),
             [(0, 999), (0, 1999)]
         );
-        assert_eq!(ended.whole(), "Hallo Welt.");
+        assert_eq!(ended.live_text.whole(), "Hallo Welt.");
+        assert_eq!(ended.missed, None);
         assert_eq!(
             recording.shown(),
             [live_text("", "Hallo")],
@@ -511,7 +536,8 @@ mod tests {
     }
 
     #[test]
-    fn a_last_window_that_fails_leaves_the_live_text_as_it_stood_at_stop() {
+    fn a_last_window_that_fails_leaves_the_live_text_as_it_stood_at_stop_and_says_why_it_may_miss_words()
+     {
         let fake = FakeHttpServer::start(vec![
             answer(&[("Hallo", 0.1, 0.4)]),
             (500, "down".to_owned()),
@@ -521,7 +547,33 @@ mod tests {
         let ended = live_server(&fake.url, &Log::default()).follow(&recording);
 
         assert_eq!(requests(&fake).len(), 2);
-        assert_eq!(ended, live_text("", "Hallo"));
+        assert_eq!(
+            ended,
+            EndedLive {
+                live_text: live_text("", "Hallo"),
+                missed: Some("it answered 500: down".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_last_windows_failure_is_logged_after_a_failure_while_recording() {
+        let fake =
+            FakeHttpServer::start(vec![(503, "loading".to_owned()), (500, "down".to_owned())]);
+        let log = Log::default();
+        let recording = Growing::stopping_at(&[SECOND], 2 * SECOND);
+
+        live_server(&fake.url, &log).follow(&recording);
+
+        assert_eq!(
+            log.lines(),
+            [
+                "copper-dictate: the live server failed, and its further failures while this \
+                 dictation records are not logged: it answered 503: loading",
+                "copper-dictate: the live server failed on the last window after stop, so this \
+                 dictation's live text stays as it stood at stop: it answered 500: down",
+            ]
+        );
     }
 
     #[test]
@@ -535,7 +587,7 @@ mod tests {
         let ended = live_server(&fake.url, &Log::default()).follow(&recording);
 
         assert_eq!(requests(&fake).len(), 1);
-        assert_eq!(ended, live_text("", "Hallo"));
+        assert_eq!(ended.live_text, live_text("", "Hallo"));
     }
 
     #[test]
@@ -549,7 +601,7 @@ mod tests {
         let ended = live_server(&fake.url, &Log::default()).follow(&recording);
 
         assert_eq!(requests(&fake).len(), 1);
-        assert_eq!(ended, live_text("", "Hallo"));
+        assert_eq!(ended.live_text, live_text("", "Hallo"));
     }
 
     #[test]
@@ -581,8 +633,8 @@ mod tests {
         assert_eq!(
             log.lines(),
             [
-                "copper-dictate: the live server failed, and the live preview of this dictation goes \
-              on without logging its failures again: its answer has text but no word times"
+                "copper-dictate: the live server failed, and its further failures while this \
+                 dictation records are not logged: its answer has text but no word times"
             ]
         );
     }
@@ -850,8 +902,8 @@ mod tests {
         assert_eq!(
             log.lines(),
             [
-                "copper-dictate: the live server failed, and the live preview of this dictation goes \
-              on without logging its failures again: it answered 503: loading"
+                "copper-dictate: the live server failed, and its further failures while this \
+                 dictation records are not logged: it answered 503: loading"
             ]
         );
 
@@ -1084,9 +1136,14 @@ mod tests {
         ]);
         let recording = Growing::new(&[SECOND, 2 * SECOND, 3 * SECOND, 4 * SECOND]);
 
-        hearing(live_server_config(&fake.url, None, INTERVAL), &[(0, 1000)]).follow(&recording);
+        let ended =
+            hearing(live_server_config(&fake.url, None, INTERVAL), &[(0, 1000)]).follow(&recording);
 
         assert_eq!(requests(&fake).len(), 3);
+        assert_eq!(
+            ended.missed, None,
+            "the window after the failure covers its speech"
+        );
         assert_eq!(
             recording.shown(),
             [live_text("", "Hallo"), live_text("Hallo", "")]
