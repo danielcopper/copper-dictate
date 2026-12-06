@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError};
 
@@ -73,6 +74,11 @@ impl HttpCorrection {
         }
     }
 
+    fn log(&self, message: impl Display) {
+        let mut err = self.err.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = log::write(&mut *err, message);
+    }
+
     fn asked(&self, text: &str) -> String {
         if self.terms.is_empty() {
             format!("Text:\n{text}")
@@ -85,11 +91,9 @@ impl HttpCorrection {
 impl Correction for HttpCorrection {
     fn correct(&self, text: &str) -> Result<String, String> {
         self.corrected(text).inspect_err(|reason| {
-            let mut err = self.err.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = log::write(
-                &mut *err,
-                format_args!("the correction failed, so the text stays as it was heard: {reason}"),
-            );
+            self.log(format_args!(
+                "the correction failed, so the text stays as it was heard: {reason}"
+            ));
         })
     }
 }

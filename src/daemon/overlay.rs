@@ -246,17 +246,17 @@ fn end(mut child: Child) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::{self, Write};
     use std::path::Path;
     use std::process::Command;
-    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{OverlayProcess, QUEUED, WRITE_DEADLINE, message};
     use crate::daemon::protocol::write_message;
     use crate::session::{Overlay, OverlayEvent, SHOWN_LIVE_TEXT};
-    use crate::test_support::{TempDir, documented_overlay_lines, every_overlay_event, wait_until};
+    use crate::test_support::{
+        Log, TempDir, documented_overlay_lines, every_overlay_event, wait_until,
+    };
 
     fn shell(script: &str, file: &Path) -> impl Fn() -> Command + Send + 'static {
         let script = script.to_owned();
@@ -319,30 +319,6 @@ mod tests {
             written(&file),
             "started\n{\"event\":\"recording\"}\nstarted\n{\"event\":\"recording\"}\n"
         );
-    }
-
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl Log {
-        fn lines(&self) -> Vec<String> {
-            String::from_utf8(self.0.lock().unwrap().clone())
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        }
-    }
-
-    impl Write for Log {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
     }
 
     #[test]
