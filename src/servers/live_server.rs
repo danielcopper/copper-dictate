@@ -218,8 +218,8 @@ struct Following {
     answered: Answered,
     shown: LiveText,
     logged: bool,
-    /// Where the answered recording ended at the first failure no later answer covered, and the
-    /// last failure's reason.
+    /// Where the answered recording ended at the first failure whose lost speech no answer has held
+    /// since, and the last failure's reason.
     missed: Option<(usize, String)>,
 }
 

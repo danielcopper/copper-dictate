@@ -227,8 +227,7 @@ pub(crate) struct LiveText {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EndedLive {
     pub(crate) live_text: LiveText,
-    /// Why the live text may miss words: the live server's failure on a window no later answer
-    /// covered.
+    /// Why the live text may miss words: the live server's failure on speech no answer held.
     pub(crate) missed: Option<String>,
 }
 
@@ -258,7 +257,8 @@ pub(crate) trait LiveRecording {
     fn rest(&self, from: usize) -> Option<Vec<i16>>;
 }
 
-/// Turns the recording into live text while the microphone records.
+/// Turns the recording into live text while the microphone records and, without a final server,
+/// once more after it stops.
 pub(crate) trait LiveServer: Send + Sync {
     /// Follows the recording of one dictation on a thread of its own, and returns its live text
     /// once its microphone stopped, after one last window over the rest of the recording when
@@ -1095,7 +1095,7 @@ impl Session {
     }
 }
 
-/// The recording of one dictation, as long as its microphone records.
+/// The recording of one dictation as its live server follows it.
 struct Followed<'a> {
     session: &'a Session,
     id: u64,
