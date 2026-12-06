@@ -982,7 +982,9 @@ impl Session {
             return Err(NoText::Failed(Failure::NoAudio));
         }
         let mut shared = self.lock();
-        self.hand_to_live(&mut shared, id, &stopped);
+        if shared.dictation_runs(id) {
+            self.hand_to_live(&mut shared, id, &stopped);
+        }
         drop(shared);
         self.changed.notify_all();
         if self.trimmed(stopped.recording).is_none() {
@@ -1177,8 +1179,8 @@ mod tests {
         AudioSource, Busy, Cancelled, Copying, Correction, EndedLive, Failure, FinalServer,
         FinalText, KeptRecording, LiveRecording, LiveServer, LiveText, NoText, NotTranscribed,
         Outcome, OverlayEvent, Parts, Recording, Refusal, Replacement, RetryBy, SHOWN_LIVE_TEXT,
-        SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Transcript, countdown, insertable,
-        replaced, shown_end, without_repeated_last_sentence,
+        SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Stopped, Transcript, countdown,
+        insertable, replaced, shown_end, without_repeated_last_sentence,
     };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
@@ -4040,6 +4042,24 @@ mod tests {
         let shared = watched.session.lock();
         assert!(shared.stopped.is_none(), "the audio is not kept");
         assert!(shared.live_text.is_none(), "the live text is not kept");
+    }
+
+    #[test]
+    fn with_only_a_live_server_a_dictation_cancelled_before_its_audio_is_handed_on_keeps_no_copy() {
+        let (watched, _events) = live_only(vec![5; 10], EndingWith::new("", ""), NO_LIMIT);
+
+        let _ = watched.session.live_text_at_stop(
+            7,
+            Stopped {
+                recording: spoken(&[5; 10]),
+                glitches: 0,
+            },
+        );
+
+        assert!(
+            watched.session.lock().stopped.is_none(),
+            "the audio is not kept"
+        );
     }
 
     #[test]
