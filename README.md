@@ -44,9 +44,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   (`/v1/chat/completions`) gets the final text and your whole term list and returns the text with misheard words, the
   spelling of your terms, punctuation and sentences a pause split repaired and filler sounds dropped; when it fails or
   takes longer than its time limit (3 seconds by default), the uncorrected text is inserted and a desktop notification
-  says why
+  and the daemon's log say why
 - **Dictation with only a live server** — without a final server, the live server gets one last window after you stop
-  and its live text is inserted, corrected first when the correction is on
+  and its live text is inserted, corrected first when the correction is on; when the live server failed on speech no
+  later window covered, a desktop notification says the text may miss words
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **A retry instead of a lost dictation** — when the transcription server cannot be reached or answers with an error,
@@ -100,7 +101,7 @@ max_seconds = 900 # a recording stops by itself after this long; 15 minutes when
 restore_timeout_ms = 1000 # the previous clipboard comes back after this long when nothing pastes; 1000 when left out
 
 [notifications]
-enabled = true # a desktop notification for every failed dictation; true when left out
+enabled = true # a notification per failed dictation, uncorrected text or text that may miss words; true when left out
 
 # [live] # the live preview; without this section there is none
 # kind = "transcription" # a server the client sends windows of the recording to
@@ -138,19 +139,23 @@ not less than `window_ms`, stops the daemon at start. When both do not fit, the 
 or to `context_ms` when that is shorter; only the tentative words that would leave it less are agreed on as they stand.
 A window goes out only while new speech came since the last window the live server answered, and once more until an
 answered one has held the last speech with `settled_after_ms` of the recording after it; then the client waits for new
-speech, so a pause costs no request once the live server has answered. The last word two windows in a row agree on is
-agreed on once `settled_after_ms` of the recording follows it. The defaults suit Parakeet TDT v3, and the live server
-gets no term list. Its key comes from its own `api_key_file` or from `COPPER_DICTATE_LIVE_API_KEY`, never from the final
-server's, and is not read while `enabled = false`. A live server that fails or cannot be reached costs one line on
-stderr per dictation; the dictation and its final text go on as without it.
+speech, so a pause costs no request once the live server has answered. Without `[final]`, one last window goes out after
+the stop, as below. The last word two windows in a row agree on is agreed on once `settled_after_ms` of the recording
+follows it. The defaults suit Parakeet TDT v3, and the live server gets no term list. Its key comes from its own
+`api_key_file` or from `COPPER_DICTATE_LIVE_API_KEY`, never from the final server's, and is not read while
+`enabled = false`. A live server that fails or cannot be reached costs one line on stderr per dictation, and one more
+when the last window after the stop fails; with a final server, the dictation and its final text go on as without it.
 
 Either server alone works, and one of `[final]` and a `[live]` that is not turned off is required. Without `[final]`,
 the live text is the dictation's text: once the microphone stops, the client sends the live server one last window over
 the speech it has not answered for yet, waits for its answer, and inserts the whole live text, the agreed and the
 tentative words, after the same correction, replacement list and filter as a final text. When that last window fails,
-the live text as it stood at the stop is inserted; when there is no live text at all, nothing is inserted and a desktop
-notification says the live server gave no text. Nothing is kept for a retry, and `retry` says there is no final server
-to send a kept recording to.
+the live text as it stood at the stop is inserted. When a window fails and no later answer holds its speech, the last
+window included, the text may miss words: it is inserted all the same, and a desktop notification says so, with the
+reason. When there is no live text at all, nothing is inserted and a desktop notification says the live server gave no
+text, with its failure when it failed. Nothing is kept for a retry, and `retry` says there is no final server to send a
+kept recording to; a recording kept before is named with its path in the daemon's log at start, and can be sent once
+`[final]` is configured again.
 
 `[correction]` turns on the correction: `endpoint` and `model` are required, the endpoint being an OpenAI-compatible
 chat completions URL (`/v1/chat/completions`), such as a LiteLLM proxy or Ollama. When the final text is back, the
@@ -158,11 +163,12 @@ client sends it with the whole term list, also the terms the vocabulary prompt l
 only what was misheard, spell the terms as listed, fix punctuation and capitalisation, join sentences a pause split,
 drop filler sounds and change nothing else, never translating; the request carries the standard fields `model`,
 `temperature` (0) and `messages` only, so a model that thinks by default needs an alias without thinking on the server's
-side. The text the model returns is then inserted. When the correction cannot be reached, answers with an error or
-without a text, or takes longer than `timeout_ms`, the uncorrected text is inserted and a desktop notification says why,
-so you can raise the limit or fix the endpoint; a `timeout_ms` of 0 stops the daemon at start. The correction runs on
-every text a dictation or a retry inserts or copies, before the replacement list and the filter for a repeated last
-sentence.
+side. The text the model returns is then inserted. When the correction cannot be reached, answers with an error, without
+a text or with one it did not finish (a `finish_reason` other than `stop`, such as `length`), or takes longer than
+`timeout_ms`, the uncorrected text is inserted, and once it is in, a desktop notification says why, so you can raise the
+limit or fix the endpoint; the daemon's log gives the reason too, also with the notifications off; a `timeout_ms` of 0
+stops the daemon at start. The correction runs on every text a dictation or a retry inserts or copies, before the
+replacement list and the filter for a repeated last sentence.
 
 `terms` in `[text]` is the term list. With it, every request to the final server carries a vocabulary prompt, the
 sentence `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them
@@ -241,25 +247,27 @@ Every failed dictation and every refused `toggle` or `retry` also shows a deskto
 (named by the host and port of the endpoint, with the reason, and the status of an HTTP error), the microphone failing,
 delivering no audio or not starting, a live server that gave no text without a final server, and a `toggle` while a
 transcription runs. Of these failures, only one of the final server offers a Retry action, and only when its recording
-is kept; when it could not be kept, the notification says why instead. Clicking a notification moves the keyboard focus
-to it, so the Retry action does not insert: it sends the recording again and puts the final text, as an insertion would
-paste it, on the clipboard, a notification "Final text copied" says to paste it with Ctrl+V, and the kept recording is
-deleted. A final text that comes back blank is copied nowhere and deletes the recording too, and a notification "Retry
-gave no text" says so. When the text cannot be put on the clipboard, the daemon's log gives the reason, the recording is
-kept, and a notification "Final text not copied" says why and offers the Retry action again; when the recording is no
-longer kept by then (a newer failure replaced it, say), that notification says the text could not be kept either and
-offers no Retry action. A notification with the Retry action does not expire, so KDE Plasma keeps it with its action in
-the notification history once the popup is gone; it closes once its recording is retried, or at the next failure of the
-final server. Every notification names the desktop entry `install-desktop` writes, since Plasma keeps notifications
-without an installed desktop entry out of its history: they reach the history once `install-desktop` has run, and
-without that entry the Retry action stays in the popup only. Since Plasma removes the actions of a notification whose
-daemon stopped, a daemon that starts with a kept recording it can read shows a notification with the Retry action for
-it, and one with a kept recording it cannot read names the file and the reason only in its log. A recording without
-speech is no failure and shows none, and neither does a `retry` with nothing to retry, which the Retry action says in
-the daemon's log; when the Retry action finds a kept recording it cannot read, a notification names the file and the
-reason. `enabled = false` in `[notifications]` turns the notifications off; `retry` works all the same. Without a
-session bus, the daemon says at start that it cannot show notifications and dictates on; a notification the desktop does
-not take is named on stderr.
+is kept; when it could not be kept, the notification says why instead. Two notifications follow a text that did go in,
+at the cursor or, from the Retry action, on the clipboard: "Final text not corrected", when the correction failed or ran
+out of time, and "Text may miss words", when without a final server the live server failed on speech no later window
+held; each gives the reason. Clicking a notification moves the keyboard focus to it, so the Retry action does not
+insert: it sends the recording again and puts the final text, as an insertion would paste it, on the clipboard, a
+notification "Final text copied" says to paste it with Ctrl+V, and the kept recording is deleted. A final text that
+comes back blank is copied nowhere and deletes the recording too, and a notification "Retry gave no text" says so. When
+the text cannot be put on the clipboard, the daemon's log gives the reason, the recording is kept, and a notification
+"Final text not copied" says why and offers the Retry action again; when the recording is no longer kept by then (a
+newer failure replaced it, say), that notification says the text could not be kept either and offers no Retry action. A
+notification with the Retry action does not expire, so KDE Plasma keeps it with its action in the notification history
+once the popup is gone; it closes once its recording is retried, or at the next failure of the final server. Every
+notification names the desktop entry `install-desktop` writes, since Plasma keeps notifications without an installed
+desktop entry out of its history: they reach the history once `install-desktop` has run, and without that entry the
+Retry action stays in the popup only. Since Plasma removes the actions of a notification whose daemon stopped, a daemon
+that starts with a kept recording it can read shows a notification with the Retry action for it, and one with a kept
+recording it cannot read names the file and the reason only in its log. A recording without speech is no failure and
+shows none, and neither does a `retry` with nothing to retry, which the Retry action says in the daemon's log; when the
+Retry action finds a kept recording it cannot read, a notification names the file and the reason. `enabled = false` in
+`[notifications]` turns the notifications off; `retry` works all the same. Without a session bus, the daemon says at
+start that it cannot show notifications and dictates on; a notification the desktop does not take is named on stderr.
 
 ### Shortcuts and autostart
 

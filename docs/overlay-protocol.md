@@ -24,7 +24,9 @@ table lists them. An overlay skips a line it cannot read and goes on with the ne
 | `transcribing` | none                          | A `toggle` ended the recording or its wait at the limit; its final text is on the way, unless it holds no speech. |
 | `done`         | none                          | The dictation ended: its final text went to the insertion, or it held no speech.                                  |
 | `cancelled`    | none                          | A `cancel` discarded the dictation.                                                                               |
-| `failed`       | none                          | The dictation failed: the recording, or the final server.                                                         |
+| `failed`       | none                          | The dictation failed: the recording, the final server, or, without one, the live server gave no text.             |
+
+Without a final server, the live text at stop takes the final text's place in `transcribing` and `done`.
 
 `dbfs` is the RMS loudness of the last 33 ms of the recording in dBFS, rounded to a tenth of a decibel: 0 is full scale,
 and digital silence is -120. The protocol carries the measurement; how the overlay draws it is the overlay's own.

@@ -29,10 +29,11 @@ text, the words two windows agree on and the oldest words of a tentative text th
 `context_ms` when that is shorter, no longer fits in one window, and the tentative text in grey; with a final server
 configured the live text is never inserted, and a failing live server costs one log line per dictation; without
 `[final]`, one last window after stop ends the live text, which is then corrected, filtered and inserted in place of a
-final text. `copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts
-the daemon with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a
-Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`,
-and each server's API key comes from its `api_key_file` or its variable (`COPPER_DICTATE_FINAL_API_KEY`,
+final text; when the live server failed on speech no later window covered, a notification says the text may miss words.
+`copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon
+with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket
+in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and each
+server's API key comes from its `api_key_file` or its variable (`COPPER_DICTATE_FINAL_API_KEY`,
 `COPPER_DICTATE_LIVE_API_KEY`, `COPPER_DICTATE_CORRECTION_API_KEY`), never from that file. The session logic in
 `src/session.rs` is platform-independent, with the audio source, the speech detection, the final server, the live
 server, the correction, the insertion, the copy to the clipboard, the kept recording, the notifications and the overlay
