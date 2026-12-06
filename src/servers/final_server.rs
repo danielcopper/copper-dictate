@@ -10,7 +10,7 @@ use crate::config::FinalServerConfig;
 use crate::servers::{self, AgentTimeouts, PostFailure};
 use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 
-pub(crate) use self::vocabulary_prompt::{TOKEN_LIMIT, VocabularyPrompt};
+pub(crate) use self::vocabulary_prompt::VocabularyPrompt;
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 ///

@@ -24,7 +24,7 @@ use crate::config::{Config, FinalServerConfig, LiveServerConfig, LiveServerKind}
 use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
 use crate::servers::correction::HttpCorrection;
-use crate::servers::final_server::{self, HttpFinalServer, VocabularyPrompt};
+use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
 use crate::servers::live_server::WindowedLiveServer;
 use crate::session::{
     AudioSource, BoxError, Copying, Correction, FinalServer, Insertion, KeptRecording, LiveServer,
@@ -151,13 +151,8 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
 
 fn final_server(config: FinalServerConfig, terms: &[String]) -> Box<dyn FinalServer> {
     let vocabulary_prompt = VocabularyPrompt::new(terms);
-    if vocabulary_prompt.left_out() > 0 {
-        log::eprint(format_args!(
-            "the vocabulary prompt leaves out the last {} of the {} terms, as Whisper keeps only {} tokens of a prompt",
-            vocabulary_prompt.left_out(),
-            terms.len(),
-            final_server::TOKEN_LIMIT
-        ));
+    if let Some(note) = vocabulary_prompt.left_out_note() {
+        log::eprint(format_args!("{note}"));
     }
     Box::new(HttpFinalServer::new(config, vocabulary_prompt))
 }

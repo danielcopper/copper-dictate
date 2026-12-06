@@ -1,9 +1,10 @@
 /// Whisper keeps only the last 223 tokens of a prompt and drops the rest without a word.
-pub(crate) const TOKEN_LIMIT: usize = 223;
+const TOKEN_LIMIT: usize = 223;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VocabularyPrompt {
     sentence: Option<String>,
+    terms: usize,
     left_out: usize,
 }
 
@@ -18,6 +19,7 @@ impl VocabularyPrompt {
             {
                 return Self {
                     sentence,
+                    terms: terms.len(),
                     left_out: terms.len() - kept,
                 };
             }
@@ -31,6 +33,17 @@ impl VocabularyPrompt {
 
     pub(crate) fn left_out(&self) -> usize {
         self.left_out
+    }
+
+    pub(crate) fn left_out_note(&self) -> Option<String> {
+        (self.left_out() > 0).then(|| {
+            format!(
+                "the vocabulary prompt leaves out the last {} of the {} terms, as Whisper keeps only \
+                 {TOKEN_LIMIT} tokens of a prompt",
+                self.left_out(),
+                self.terms
+            )
+        })
     }
 }
 
@@ -80,6 +93,21 @@ mod tests {
 
         assert_eq!(empty.sentence(), None);
         assert_eq!(empty.left_out(), 0);
+    }
+
+    #[test]
+    fn only_a_prompt_that_leaves_out_terms_has_a_note_naming_how_many_of_how_many() {
+        assert_eq!(prompt(&["Whisper"]).left_out_note(), None);
+
+        let terms: Vec<String> = (0..60).map(|n| format!("Term {n}")).collect();
+        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        assert_eq!(
+            prompt(&terms).left_out_note().as_deref(),
+            Some(
+                "the vocabulary prompt leaves out the last 13 of the 60 terms, as Whisper keeps \
+                 only 223 tokens of a prompt"
+            )
+        );
     }
 
     #[test]
