@@ -75,6 +75,12 @@ impl KeptRecording for KeptFile {
             remove(path);
         }
     }
+
+    fn place(&self) -> String {
+        self.path
+            .as_ref()
+            .map_or_else(|| "no path".to_owned(), |path| path.display().to_string())
+    }
 }
 
 fn write(path: &Path, recording: &Recording) -> io::Result<()> {
@@ -137,6 +143,19 @@ mod tests {
             Path::new("/home/someone/.local/state/copper-dictate/failed-recording.wav")
         );
         assert_eq!(path(&|_: &str| None), None);
+    }
+
+    #[test]
+    fn its_place_is_the_files_path() {
+        let dir = TempDir::new();
+
+        assert_eq!(
+            in_dir(&dir).place(),
+            dir.path()
+                .join("state/copper-dictate/failed-recording.wav")
+                .display()
+                .to_string()
+        );
     }
 
     #[test]

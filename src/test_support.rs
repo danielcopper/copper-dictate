@@ -471,6 +471,10 @@ impl KeptRecording for FakeKeptRecording {
     fn discard(&self) {
         *self.kept.lock().unwrap() = None;
     }
+
+    fn place(&self) -> String {
+        "the fake's place".to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -170,6 +170,8 @@ pub(crate) trait KeptRecording: Send + Sync {
     fn keep(&self, recording: &Recording) -> Result<(), String>;
     fn recording(&self) -> Result<Option<Recording>, String>;
     fn discard(&self);
+    /// Where the recording is kept, for a log line.
+    fn place(&self) -> String;
 }
 
 /// Each call returns at once.
@@ -622,12 +624,19 @@ impl Session {
         }
     }
 
-    /// Offers the retry of a recording kept before the session began; for one it cannot read, it
-    /// notifies nothing and returns the reason.
+    /// Offers the retry of a recording kept before the session began; for one it cannot read or
+    /// send, it notifies nothing and returns why.
     pub(crate) fn offer_kept_recording(&self) -> Result<(), String> {
-        if !self.text_is_live() && self.parts.kept.recording()?.is_some() {
-            self.parts.notifier.kept();
+        if self.parts.kept.recording()?.is_none() {
+            return Ok(());
         }
+        if self.text_is_live() {
+            return Err(format!(
+                "the recording kept for a retry at {} can be sent once [final] is configured again",
+                self.parts.kept.place()
+            ));
+        }
+        self.parts.notifier.kept();
         Ok(())
     }
 
@@ -2537,6 +2546,10 @@ mod tests {
         }
 
         fn discard(&self) {}
+
+        fn place(&self) -> String {
+            "a broken place".to_owned()
+        }
     }
 
     fn keeping_nothing(
@@ -2742,6 +2755,10 @@ mod tests {
 
         fn discard(&self) {
             self.kept.discard();
+        }
+
+        fn place(&self) -> String {
+            self.kept.place()
         }
     }
 
@@ -3933,7 +3950,7 @@ mod tests {
     }
 
     #[test]
-    fn with_only_a_live_server_a_kept_recording_is_neither_offered_nor_retried() {
+    fn with_only_a_live_server_a_kept_recording_is_not_offered_but_named_and_not_retried() {
         let kept = FakeKeptRecording::holding(spoken(&[1, 2]));
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let watched = Watched::of(
@@ -3950,7 +3967,14 @@ mod tests {
             NO_LIMIT,
         );
 
-        assert_eq!(watched.session.offer_kept_recording(), Ok(()));
+        assert_eq!(
+            watched.session.offer_kept_recording(),
+            Err(
+                "the recording kept for a retry at the fake's place can be sent once [final] is \
+                 configured again"
+                    .to_owned()
+            )
+        );
         assert_eq!(
             watched.session.retry(RetryBy::Command),
             Outcome::NoFinalServer
