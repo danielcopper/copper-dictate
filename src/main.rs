@@ -429,7 +429,7 @@ mod tests {
             FakeHttpServer::start(vec![(200, r#"{"text":"ich nutze cloud code"}"#.to_owned())]);
         let correction = FakeHttpServer::start(vec![(
             200,
-            r#"{"choices":[{"message":{"role":"assistant","content":"Ich nutze Claude Code."}}]}"#
+            r#"{"choices":[{"message":{"role":"assistant","content":"Ich nutze Claude Code."},"finish_reason":"stop"}]}"#
                 .to_owned(),
         )]);
         let (daemon, _events) = corrected_session(

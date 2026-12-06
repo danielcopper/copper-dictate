@@ -42,6 +42,7 @@ struct Answer {
 #[derive(Deserialize)]
 struct Choice {
     message: AnswerMessage,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -115,12 +116,16 @@ impl Correction for HttpCorrection {
         })?;
         let answer: Answer = serde_json::from_str(&answer)
             .map_err(|error| format!("the correction server's answer holds no text: {error}"))?;
-        let corrected = answer
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|choice| choice.message.content)
-            .unwrap_or_default();
+        let Some(choice) = answer.choices.into_iter().next() else {
+            return Err("the correction server answered without a text".to_owned());
+        };
+        if choice.finish_reason.as_deref() != Some("stop") {
+            return Err(format!(
+                "the correction server's answer is not complete (finish_reason: {})",
+                choice.finish_reason.as_deref().unwrap_or("missing")
+            ));
+        }
+        let corrected = choice.message.content.unwrap_or_default();
         if corrected.trim().is_empty() {
             return Err("the correction server answered without a text".to_owned());
         }
@@ -252,6 +257,35 @@ mod tests {
                     .is_err_and(|reason| reason.contains("without a text")
                         || reason.contains("holds no text")),
                 "{answer:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_that_did_not_stop_on_its_own_is_a_failure_naming_its_finish_reason() {
+        for (finish_reason, named) in [
+            (json!("length"), "length"),
+            (json!("content_filter"), "content_filter"),
+            (Value::Null, "missing"),
+        ] {
+            let fake = FakeHttpServer::start(vec![(
+                200,
+                json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "Ich nutze"},
+                        "finish_reason": finish_reason
+                    }]
+                })
+                .to_string(),
+            )]);
+
+            let result = correction(&fake.url, &[]).correct("ich nutze cloud code");
+
+            assert_eq!(
+                result,
+                Err(format!(
+                    "the correction server's answer is not complete (finish_reason: {named})"
+                ))
             );
         }
     }
