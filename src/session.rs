@@ -2296,6 +2296,29 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_from_the_notification_that_fails_again_notifies_once() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let kept = FakeKeptRecording::holding(spoken(&[7]));
+        let watched = Watched::keeping(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Err("still down")])),
+            &kept,
+        );
+
+        assert_eq!(
+            watched.session.retry(RetryBy::Notification),
+            failed(unreachable("still down"))
+        );
+
+        assert_eq!(
+            watched.notices(),
+            [Notice::Retrying, Notice::Failed(unreachable("still down"))]
+        );
+        assert_eq!(watched.copied(), Vec::<String>::new());
+        assert_eq!(kept.current(), Some(spoken(&[7])));
+    }
+
+    #[test]
     fn a_cancel_during_a_retry_discards_that_attempt_and_keeps_the_recording() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let (final_server, release) =
@@ -3995,6 +4018,24 @@ mod tests {
         wait_until(|| watched.session.lock().live_text.is_some());
 
         assert_eq!(watched.session.toggle(), text("am Limit"));
+
+        let shared = watched.session.lock();
+        assert!(shared.stopped.is_none(), "the audio is not kept");
+        assert!(shared.live_text.is_none(), "the live text is not kept");
+    }
+
+    #[test]
+    fn with_only_a_live_server_a_cancel_at_the_limit_forgets_the_audio_and_the_live_text() {
+        let (watched, _events) = live_only(
+            vec![5; 100],
+            EndingWith::new("verworfen", ""),
+            Duration::from_millis(50),
+        );
+        watched.session.toggle();
+        wait_until(|| watched.session.waits_at_the_limit());
+        wait_until(|| watched.session.lock().live_text.is_some());
+
+        assert_eq!(watched.session.cancel(), Some(Cancelled::Recording));
 
         let shared = watched.session.lock();
         assert!(shared.stopped.is_none(), "the audio is not kept");
