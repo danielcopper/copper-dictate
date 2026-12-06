@@ -18,7 +18,6 @@ use crate::session::{
     Replacement, ServerFailure, Session, SpeechDetector, Stopped,
 };
 
-/// The lines a part of the daemon logs.
 #[derive(Clone, Default)]
 pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
 
@@ -191,8 +190,7 @@ impl FakeHttpServer {
         thread::spawn(move || {
             for reply in answers {
                 let (stream, _) = listener.accept().unwrap();
-                let request = answer(stream, &reply);
-                if sender.send(request).is_err() {
+                if answer(stream, &reply, &sender).is_err() {
                     return;
                 }
             }
@@ -201,9 +199,14 @@ impl FakeHttpServer {
     }
 }
 
-fn answer(stream: TcpStream, reply: &HttpAnswer) -> Request {
+/// Hands the request on before it answers, so a test that has the answer finds the request.
+fn answer(
+    stream: TcpStream,
+    reply: &HttpAnswer,
+    requests: &Sender<Request>,
+) -> Result<(), mpsc::SendError<Request>> {
     let mut reader = BufReader::new(stream);
-    let request = read_request(&mut reader);
+    requests.send(read_request(&mut reader))?;
     let mut stream = reader.into_inner();
     write!(
         stream,
@@ -218,7 +221,7 @@ fn answer(stream: TcpStream, reply: &HttpAnswer) -> Request {
     stream.write_all(b"\r\n").unwrap();
     stream.write_all(&reply.body).unwrap();
     stream.flush().unwrap();
-    request
+    Ok(())
 }
 
 pub(crate) fn read_request(reader: &mut impl BufRead) -> Request {
