@@ -75,7 +75,8 @@ copper-dictate runs as a daemon under your user and records from the default mic
   (`org.freedesktop.Notifications`), which may keep them in its history (KDE Plasma does once `install-desktop` has
   written the desktop entry `copper-dictate` they name): why a dictation failed or a `toggle` was refused, with the
   final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer, that a text went in
-  uncorrected with the reason the correction gave (up to 200 characters of it, an error's answer included), and at the
+  uncorrected with the reason the correction gave (up to 200 characters of it, an error's answer included), that a text
+  from the live server alone may miss words, with the live server's failure (up to 200 characters of it), and at the
   daemon's start that a recording is kept for a retry. The ones that offer a retry are marked resident and do not
   expire, so the service keeps them until the daemon closes them. They carry no dictated text. `enabled = false` in
   `[notifications]` turns them off.

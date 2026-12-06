@@ -60,6 +60,11 @@ The existing transcription server that turns the whole recording, its silence tr
 in the configuration is the final endpoint.\
 _Avoid_: Whisper server
 
+**Correction server**:\
+The existing chat server whose language model runs the correction. Its address in the configuration is the correction
+endpoint.\
+_Avoid_: LLM server
+
 ### Client
 
 **Core**:\
