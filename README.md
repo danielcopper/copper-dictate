@@ -18,11 +18,11 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 
 > **Pre-1.0 (v0.x).** A daemon records from the default microphone when you press Meta+H (or run
 > `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the cursor (KDE
-> Plasma on Wayland); Meta+Shift+H cancels the dictation. Meanwhile an overlay at the bottom of the screen shows that
-> the microphone records, the time left near the recording limit and that the final text follows, and, with a live
-> server configured, the live text while you speak. When the transcription server fails, a desktop notification says why
-> and the recording is kept for a retry. A realtime WebSocket live server and dictation with only a live server are
-> planned.
+> Plasma on Wayland), or, with only a live server configured, the live text at stop; Meta+Shift+H cancels the dictation.
+> Optionally a language model on a chat endpoint you configure corrects that text first. Meanwhile an overlay at the
+> bottom of the screen shows that the microphone records, the time left near the recording limit and that the final text
+> follows, and, with a live server configured, the live text while you speak. When the transcription server fails, a
+> desktop notification says why and the recording is kept for a retry. A realtime WebSocket live server is planned.
 
 ---
 
@@ -40,6 +40,13 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   text on, and a recording without speech is not sent at all; a vocabulary prompt from your term list helps names and
   technical terms come back spelled as you list them, a replacement list corrects the misrecognitions it cannot fix, and
   a last sentence the model repeats is kept once
+- **Correction with context** — optionally, a language model on an OpenAI-compatible chat endpoint you configure
+  (`/v1/chat/completions`) gets the final text and your whole term list and returns the text with misheard words, the
+  spelling of your terms, punctuation and sentences a pause split repaired and filler sounds dropped; when it fails or
+  takes longer than its time limit (3 seconds by default), the uncorrected text is inserted and a desktop notification
+  says why
+- **Dictation with only a live server** — without a final server, the live server gets one last window after you stop
+  and its live text is inserted, corrected first when the correction is on
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
   clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
 - **A retry instead of a lost dictation** — when the transcription server cannot be reached or answers with an error,
@@ -55,22 +62,19 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   interval (`interval_ms`, one second by default) while you speak and until it has answered for your last words, and the
   overlay shows the agreed text, the words two windows agree on and the oldest words of a tentative text that, with two
   seconds before it, or `context_ms` when that is shorter, no longer fits in one window, in white and the tentative
-  text, the newest words, in grey, up to three lines above the wave; the live text is never inserted, and while the live
-  server fails or cannot be reached, the overlay keeps the live text it shows, or shows the recording alone before the
-  first words
+  text, the newest words, in grey, up to three lines above the wave; with a final server configured, the live text is
+  never inserted, and while the live server fails or cannot be reached, the overlay keeps the live text it shows, or
+  shows the recording alone before the first words
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
-  configured endpoints (proxy variables are ignored, redirects are not followed), and the recording is dropped once its
-  text is back, or kept on disk for a retry when the server failed
+  configured endpoints, the correction's only when you configure one (proxy variables are ignored, redirects are not
+  followed), and the recording is dropped once its text is back, or kept on disk for a retry when the server failed
 
 ## Planned
 
 - **A realtime live server** — the live preview from a realtime WebSocket server that streams text, beside the windowed
   one that works today
-- **Dictation with only a live server** — either server alone works, and with only a live server the live text is
-  inserted when you stop
-- **Correction with context** — optionally, a language model on a server of your choice corrects the final text
 - **Overlays for other desktops** — behind the same protocol as the KDE Plasma one
 
 ## Usage
@@ -79,13 +83,15 @@ Write the configuration to `$XDG_CONFIG_HOME/copper-dictate/config.toml` (`~/.co
 the variable is unset):
 
 ```toml
-[final]
+[final] # the final text; without this section, [live] is required and its live text at stop is inserted
 endpoint = "http://whisper.lan:8000/v1/audio/transcriptions"
 model = "primeline/whisper-large-v3-turbo-german"
 # api_key_file = "/home/me/.config/copper-dictate/final.key"
+# answer_timeout_seconds = 30 # how long the server may take to answer, beyond the recording's length; 30 when left out
+
+[text]
 # terms = ["Claude Code", "copper-dictate"] # names and technical terms, spelled as they must appear in the text
 # replacements = [{ from = "Cloud Code", to = "Claude Code" }] # recurring misrecognitions and what replaces them
-# answer_timeout_seconds = 30 # how long the server may take to answer, beyond the recording's length; 30 when left out
 
 [recording]
 max_seconds = 900 # a recording stops by itself after this long; 15 minutes when left out
@@ -106,13 +112,21 @@ enabled = true # a desktop notification for every failed dictation; true when le
 # window_ms = 15000 # the most shortened speech a window holds, more than context_ms; 15000 when left out
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out
 # enabled = true # false turns the live preview off and keeps the section; true when left out
+
+# [correction] # a language model that corrects the text before it is inserted; without this section there is none
+# endpoint = "http://litellm.lan:4000/v1/chat/completions"
+# model = "claude-haiku"
+# api_key_file = "/home/me/.config/copper-dictate/correction.key"
+# timeout_ms = 3000 # how long the correction may take before the text goes in uncorrected; 3000 when left out
+# enabled = true # false turns the correction off and keeps the section; true when left out
 ```
 
 The endpoint is the full URL, `http` or `https`. The API key never goes into this file. It is read from the file
 `api_key_file` names (a relative path counts from the configuration file's directory), or, without that line, from the
-environment variable `COPPER_DICTATE_FINAL_API_KEY`; with neither, or with the variable empty, the request carries no
-key. A key file that is empty, or a key with spaces, line breaks or characters outside visible ASCII, stops the daemon
-at start.
+environment variable `COPPER_DICTATE_FINAL_API_KEY` (`COPPER_DICTATE_LIVE_API_KEY` for `[live]`,
+`COPPER_DICTATE_CORRECTION_API_KEY` for `[correction]`); with neither, or with the variable empty, the request carries
+no key. A key file that is empty, or a key with spaces, line breaks or characters outside visible ASCII, stops the
+daemon at start.
 
 `[live]` turns on the live preview. `kind`, `endpoint` and `model` are required. The one kind today is `transcription`:
 an OpenAI-compatible transcription endpoint that answers with the times of its words (`response_format=verbose_json`
@@ -130,28 +144,49 @@ gets no term list. Its key comes from its own `api_key_file` or from `COPPER_DIC
 server's, and is not read while `enabled = false`. A live server that fails or cannot be reached costs one line on
 stderr per dictation; the dictation and its final text go on as without it.
 
-`terms` is the term list. With it, every request carries a vocabulary prompt, the sentence
-`This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them come back
-spelled as you list them; without it, or with it empty, the request carries no prompt. Whisper keeps only the last 223
-tokens of a prompt, so a term list whose prompt is longer goes into it only with its first terms, as many as fit, and
-the daemon says at start how many it leaves out; the length is estimated as the prompt's UTF-8 bytes divided by two,
-which is more than Whisper counts for most text. An empty term also stops the daemon at start. On a final server built
-on faster-whisper, the text already transcribed follows the vocabulary prompt and only the last 223 tokens of both are
+Either server alone works, and one of `[final]` and a `[live]` that is not turned off is required. Without `[final]`,
+the live text is the dictation's text: once the microphone stops, the client sends the live server one last window over
+the speech it has not answered for yet, waits for its answer, and inserts the whole live text, the agreed and the
+tentative words, after the same correction, replacement list and filter as a final text. When that last window fails,
+the live text as it stood at the stop is inserted; when there is no live text at all, nothing is inserted and a desktop
+notification says the live server gave no text. Nothing is kept for a retry, and `retry` says there is no final server
+to send a kept recording to.
+
+`[correction]` turns on the correction: `endpoint` and `model` are required, the endpoint being an OpenAI-compatible
+chat completions URL (`/v1/chat/completions`), such as a LiteLLM proxy or Ollama. When the final text is back, the
+client sends it with the whole term list, also the terms the vocabulary prompt leaves out, and the instructions to fix
+only what was misheard, spell the terms as listed, fix punctuation and capitalisation, join sentences a pause split,
+drop filler sounds and change nothing else, never translating; the request carries the standard fields `model`,
+`temperature` (0) and `messages` only, so a model that thinks by default needs an alias without thinking on the server's
+side. The text the model returns is then inserted. When the correction cannot be reached, answers with an error or
+without a text, or takes longer than `timeout_ms`, the uncorrected text is inserted and a desktop notification says why,
+so you can raise the limit or fix the endpoint; a `timeout_ms` of 0 stops the daemon at start. The correction runs on
+every text a dictation or a retry inserts or copies, before the replacement list and the filter for a repeated last
+sentence.
+
+`terms` in `[text]` is the term list. With it, every request to the final server carries a vocabulary prompt, the
+sentence `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them
+come back spelled as you list them; without it, or with it empty, the request carries no prompt. Whisper keeps only the
+last 223 tokens of a prompt, so a term list whose prompt is longer goes into it only with its first terms, as many as
+fit, and the daemon says at start how many it leaves out; the length is estimated as the prompt's UTF-8 bytes divided by
+two, which is more than Whisper counts for most text. An empty term also stops the daemon at start, and so does a
+`terms` or `replacements` still in `[final]`, where it stood before, naming `[text]`. On a final server built on
+faster-whisper, the text already transcribed follows the vocabulary prompt and only the last 223 tokens of both are
 kept: from the second 30-second window of a dictation on, once the prompt and the text so far pass 223 tokens, the terms
 drop out, the ones at the start of the list first. A final text that ends with its last sentence two or more times in a
 row, a known side effect of the prompt, is inserted and printed with that sentence once; sentences end at `.`, `!`, `?`
 or `…` before whitespace or the text's end (so `1.5` is no end), and are compared after normalising whitespace and case,
 without the closing punctuation. This runs on every final text, with or without a term list.
 
-`replacements` is the replacement list, for a misrecognition the vocabulary prompt does not fix: each `from` phrase in
-the final text is replaced by its `to`, exactly as written. A phrase matches only as whole words, regardless of case,
-and any run of whitespace in the text matches a space between its words; letters, umlauts included, and digits are word
-characters, so `Code` leaves `Codes` and `Code2` alone but matches in `Code-Review`. There are no regular expressions.
-The final text is read once from start to end: where several entries match at the same place, the earlier one in the
-list wins, and the text a replacement puts in is not searched again. A replacement applies wherever its phrase stands,
-so make `from` a phrase you never mean as it is, such as a longer, unambiguous one (`Cloud Code` rather than `Cloud`).
-Replacements run before the filter for a repeated last sentence, so a repeat that only a replacement makes equal is kept
-once too. A `from` that is empty or only whitespace stops the daemon at start, naming its entry.
+`replacements` in `[text]` is the replacement list, for a misrecognition the vocabulary prompt does not fix: each `from`
+phrase in the final text is replaced by its `to`, exactly as written. A phrase matches only as whole words, regardless
+of case, and any run of whitespace in the text matches a space between its words; letters, umlauts included, and digits
+are word characters, so `Code` leaves `Codes` and `Code2` alone but matches in `Code-Review`. There are no regular
+expressions. The final text is read once from start to end: where several entries match at the same place, the earlier
+one in the list wins, and the text a replacement puts in is not searched again. A replacement applies wherever its
+phrase stands, so make `from` a phrase you never mean as it is, such as a longer, unambiguous one (`Cloud Code` rather
+than `Cloud`). Replacements run before the filter for a repeated last sentence, so a repeat that only a replacement
+makes equal is kept once too. A `from` that is empty or only whitespace stops the daemon at start, naming its entry.
 
 ```sh
 copper-dictate install-desktop   # once: the shortcuts and the autostart, see below
@@ -204,26 +239,27 @@ stays, and the daemon says so. No shortcut runs `retry`.
 
 Every failed dictation and every refused `toggle` or `retry` also shows a desktop notification: the final server failing
 (named by the host and port of the endpoint, with the reason, and the status of an HTTP error), the microphone failing,
-delivering no audio or not starting, and a `toggle` while a transcription runs. Of these failures, only one of the final
-server offers a Retry action, and only when its recording is kept; when it could not be kept, the notification says why
-instead. Clicking a notification moves the keyboard focus to it, so the Retry action does not insert: it sends the
-recording again and puts the final text, as an insertion would paste it, on the clipboard, a notification "Final text
-copied" says to paste it with Ctrl+V, and the kept recording is deleted. A final text that comes back blank is copied
-nowhere and deletes the recording too, and a notification "Retry gave no text" says so. When the text cannot be put on
-the clipboard, the daemon's log gives the reason, the recording is kept, and a notification "Final text not copied" says
-why and offers the Retry action again; when the recording is no longer kept by then (a newer failure replaced it, say),
-that notification says the text could not be kept either and offers no Retry action. A notification with the Retry
-action does not expire, so KDE Plasma keeps it with its action in the notification history once the popup is gone; it
-closes once its recording is retried, or at the next failure of the final server. Every notification names the desktop
-entry `install-desktop` writes, since Plasma keeps notifications without an installed desktop entry out of its history:
-they reach the history once `install-desktop` has run, and without that entry the Retry action stays in the popup only.
-Since Plasma removes the actions of a notification whose daemon stopped, a daemon that starts with a kept recording it
-can read shows a notification with the Retry action for it, and one with a kept recording it cannot read names the file
-and the reason only in its log. A recording without speech is no failure and shows none, and neither does a `retry` with
-nothing to retry, which the Retry action says in the daemon's log; when the Retry action finds a kept recording it
-cannot read, a notification names the file and the reason. `enabled = false` in `[notifications]` turns the
-notifications off; `retry` works all the same. Without a session bus, the daemon says at start that it cannot show
-notifications and dictates on; a notification the desktop does not take is named on stderr.
+delivering no audio or not starting, a live server that gave no text without a final server, and a `toggle` while a
+transcription runs. Of these failures, only one of the final server offers a Retry action, and only when its recording
+is kept; when it could not be kept, the notification says why instead. Clicking a notification moves the keyboard focus
+to it, so the Retry action does not insert: it sends the recording again and puts the final text, as an insertion would
+paste it, on the clipboard, a notification "Final text copied" says to paste it with Ctrl+V, and the kept recording is
+deleted. A final text that comes back blank is copied nowhere and deletes the recording too, and a notification "Retry
+gave no text" says so. When the text cannot be put on the clipboard, the daemon's log gives the reason, the recording is
+kept, and a notification "Final text not copied" says why and offers the Retry action again; when the recording is no
+longer kept by then (a newer failure replaced it, say), that notification says the text could not be kept either and
+offers no Retry action. A notification with the Retry action does not expire, so KDE Plasma keeps it with its action in
+the notification history once the popup is gone; it closes once its recording is retried, or at the next failure of the
+final server. Every notification names the desktop entry `install-desktop` writes, since Plasma keeps notifications
+without an installed desktop entry out of its history: they reach the history once `install-desktop` has run, and
+without that entry the Retry action stays in the popup only. Since Plasma removes the actions of a notification whose
+daemon stopped, a daemon that starts with a kept recording it can read shows a notification with the Retry action for
+it, and one with a kept recording it cannot read names the file and the reason only in its log. A recording without
+speech is no failure and shows none, and neither does a `retry` with nothing to retry, which the Retry action says in
+the daemon's log; when the Retry action finds a kept recording it cannot read, a notification names the file and the
+reason. `enabled = false` in `[notifications]` turns the notifications off; `retry` works all the same. Without a
+session bus, the daemon says at start that it cannot show notifications and dictates on; a notification the desktop does
+not take is named on stderr.
 
 ### Shortcuts and autostart
 
@@ -359,17 +395,18 @@ mise run gate    # most of CI's checks, run locally (the list: mise.toml)
 The client is one binary crate, its modules grouped by role. `src/session.rs` is the core, the platform-independent
 logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono), the speech
 detection that finds where to cut the silence, the WAV encoding and the file that keeps the recording of a dictation the
-final server failed, `src/servers/` the clients of the servers (the final server's and the live server's, with the
-agreement of its windows), `src/platform/` the platform parts (today the insertion on KDE Plasma: the clipboard through
-`ext-data-control`, the remote-desktop portal and its emulated keyboard, and which clipboard contents are kept and when
-they come back; the desktop notifications of failures and their Retry action; the overlay on KDE Plasma: the layer-shell
-surface it draws on, the reading of the daemon's events, the scene and its motion, and the painting of the pill or card
-and its text; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the
-autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle`,
-`cancel` and `retry`, and the framing of the overlay's standard input, in `src/daemon/protocol.rs`, the client of those
-three commands in `src/daemon/client.rs` and the overlay process it starts and feeds in `src/daemon/overlay.rs`. The
-configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top. Beside the
-crate, `deploy/live-server/` holds the live server's reference deployment, which `tests/live_server.rs` tests.
+final server failed, `src/servers/` the clients of the servers (the final server's, with its vocabulary prompt, the live
+server's, with the agreement of its windows, and the correction's), `src/platform/` the platform parts (today the
+insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal and its emulated keyboard,
+and which clipboard contents are kept and when they come back; the desktop notifications of failures and their Retry
+action; the overlay on KDE Plasma: the layer-shell surface it draws on, the reading of the daemon's events, the scene
+and its motion, and the painting of the pill or card and its text; and the setup `install-desktop` runs on KDE Plasma,
+which writes the shortcuts' desktop entry and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with
+the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing of the overlay's standard input, in
+`src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the overlay process it starts
+and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines
+(`log.rs`) sit at the top. Beside the crate, `deploy/live-server/` holds the live server's reference deployment, which
+`tests/live_server.rs` tests.
 
 ## License
 

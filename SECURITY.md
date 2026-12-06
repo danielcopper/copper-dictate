@@ -28,30 +28,41 @@ You should receive a response within 7 days.
 
 copper-dictate runs as a daemon under your user and records from the default microphone only between two `toggle` calls.
 
-- **Audio** stays in memory for the current dictation and is written to disk only when the final server fails. When the
-  recording stops, it is trimmed to its speech and sent, as 16 kHz mono WAV, to the transcription endpoint in your
-  configuration, and dropped once its text is back; a recording without speech is not sent. When the request fails (the
-  server cannot be reached, answers with an error, does not answer in time or without a text), the audio sent is kept as
-  `$XDG_STATE_HOME/copper-dictate/failed-recording.wav` (`~/.local/state/copper-dictate/` when the variable is unset), a
-  file and directory only your user can open, so that `retry` can send it again, also after a restart. It lies there
-  until a retry succeeds (one from the notification's Retry action only once its final text is on the clipboard or has
-  come back blank) or the next failure of the final server replaces it; it has no expiry, and deleting the file discards
-  it. A write of it that fails leaves no audio behind; when the older recording cannot be deleted either, that one
-  stays, and the daemon says so. The request also carries the vocabulary prompt built from `terms`, when the
-  configuration lists any. A recording that reaches `max_seconds` stops the microphone and waits in memory until the
-  next `toggle` sends it or a `cancel` drops it.
+- **Audio** stays in memory for the current dictation and is written to disk only when the final server fails. With a
+  `[final]` section, when the recording stops, it is trimmed to its speech and sent, as 16 kHz mono WAV, to the final
+  endpoint in your configuration, and dropped once its text is back; a recording without speech is not sent. When the
+  request fails (the server cannot be reached, answers with an error, does not answer in time or without a text), the
+  audio sent is kept as `$XDG_STATE_HOME/copper-dictate/failed-recording.wav` (`~/.local/state/copper-dictate/` when the
+  variable is unset), a file and directory only your user can open, so that `retry` can send it again, also after a
+  restart. It lies there until a retry succeeds (one from the notification's Retry action only once its final text is on
+  the clipboard or has come back blank) or the next failure of the final server replaces it; it has no expiry, and
+  deleting the file discards it. A write of it that fails leaves no audio behind; when the older recording cannot be
+  deleted either, that one stays, and the daemon says so. The request also carries the vocabulary prompt built from
+  `terms` in `[text]`, when the configuration lists any. A recording that reaches `max_seconds` stops the microphone and
+  waits in memory until the next `toggle` sends it or a `cancel` drops it.
 - **Live preview**, only with a `[live]` section that is not `enabled = false`: while the microphone records, the daemon
   sends windows of the recording's speech, its pauses shortened, up to `window_ms` (15 seconds by default) of 16 kHz
   mono WAV each, about once every `interval_ms` while new speech comes and until the live server has answered for the
   last of it, to the live endpoint in your configuration, with its `model` and no term list. The live server's answers
-  stay in the daemon's memory for the dictation and are never inserted; the end of them goes to the overlay (see below).
-  Without the section, or with it turned off, no connection to a live server is opened.
-- **Network connections** go to the final endpoint and, with the live preview on, the live endpoint only: proxy
-  variables are ignored, redirects are not followed, and there is no telemetry. With an `http://` endpoint, the audio,
-  the vocabulary prompt and the key travel unencrypted.
+  stay in the daemon's memory for the dictation and, with a final server configured, are never inserted; the end of them
+  goes to the overlay (see below). Without `[final]`, the whole recording stays in memory until the microphone stops,
+  one last window over the speech the live server has not answered for goes to it then, and the live text is the text
+  inserted at the cursor, as the final text is otherwise; nothing is written to disk for a retry. Without the section,
+  or with it turned off, no connection to a live server is opened.
+- **Correction**, only with a `[correction]` section that is not `enabled = false`: the text a dictation or a retry
+  inserts or copies, the final text or, without `[final]`, the live text at stop, goes before its insertion to the
+  correction endpoint in your configuration as a chat completions request in JSON, with its `model`, `temperature` 0,
+  instructions to correct what the recognizer misheard, and the whole term list from `[text]`; no audio goes there. The
+  answer's text stays in the daemon's memory and takes the place of the text inserted. Without the section, or with it
+  turned off, no text goes to a language model.
+- **Network connections** go to the final endpoint, with the live preview on the live endpoint, and with the correction
+  on the correction endpoint only: proxy variables are ignored, redirects are not followed, and there is no telemetry.
+  With an `http://` endpoint, the audio, the vocabulary prompt, the text sent for correction, the term list and the key
+  travel unencrypted.
 - **The API keys** are read from the file `api_key_file` names in their section, or from `COPPER_DICTATE_FINAL_API_KEY`
-  for the final server and `COPPER_DICTATE_LIVE_API_KEY` for the live server, never from `config.toml`, and each is sent
-  only as the `Authorization` header of its own server's requests.
+  for the final server, `COPPER_DICTATE_LIVE_API_KEY` for the live server and `COPPER_DICTATE_CORRECTION_API_KEY` for
+  the correction, never from `config.toml`, and each is sent only as the `Authorization` header of its own server's
+  requests.
 - **The socket** between `toggle`, `cancel`, `retry` and the daemon lies in `$XDG_RUNTIME_DIR/copper-dictate/`, a
   directory only your user can open. The final text, or the error that ended the dictation, goes to the `toggle` or
   `retry` that asked for it; when a `toggle` went away, the daemon keeps it only until the next `toggle` or a `retry`
@@ -63,10 +74,11 @@ copper-dictate runs as a daemon under your user and records from the default mic
 - **Desktop notifications** go over the session bus to the desktop's notification service
   (`org.freedesktop.Notifications`), which may keep them in its history (KDE Plasma does once `install-desktop` has
   written the desktop entry `copper-dictate` they name): why a dictation failed or a `toggle` was refused, with the
-  final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer, and at the daemon's
-  start that a recording is kept for a retry. The ones that offer a retry are marked resident and do not expire, so the
-  service keeps them until the daemon closes them. They carry no dictated text. `enabled = false` in `[notifications]`
-  turns them off.
+  final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer, that a text went in
+  uncorrected with the reason the correction gave (up to 200 characters of it, an error's answer included), and at the
+  daemon's start that a recording is kept for a retry. The ones that offer a retry are marked resident and do not
+  expire, so the service keeps them until the daemon closes them. They carry no dictated text. `enabled = false` in
+  `[notifications]` turns them off.
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after

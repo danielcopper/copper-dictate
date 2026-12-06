@@ -481,7 +481,7 @@ fn a_term_list_over_the_prompt_limit_starts_the_daemon_and_one_line_names_how_ma
  {
     let sandbox = Sandbox::new("prompt");
     let terms: Vec<String> = (0..60).map(|n| format!("Term {n}")).collect();
-    sandbox.write_config(&format!("terms = {terms:?}\n"));
+    sandbox.write_config(&format!("[text]\nterms = {terms:?}\n"));
 
     let lines = lines_until_listening(sandbox.command(&["daemon"]));
 

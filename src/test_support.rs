@@ -458,6 +458,7 @@ pub(crate) enum Notice {
     NotCopied { reason: String, kept: bool },
     Blank,
     Kept,
+    Uncorrected(String),
 }
 
 #[derive(Clone, Default)]
@@ -508,6 +509,13 @@ impl Notifier for FakeNotifier {
 
     fn kept(&self) {
         self.notices.lock().unwrap().push(Notice::Kept);
+    }
+
+    fn uncorrected(&self, reason: &str) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(Notice::Uncorrected(reason.to_owned()));
     }
 }
 
@@ -750,8 +758,9 @@ pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServ
     Parts {
         audio,
         speech_detector: Box::new(FakeSpeechDetector),
-        final_server,
+        final_server: Some(final_server),
         live_server: None,
+        correction: None,
         insertion: Box::new(FakeInsertion::default()),
         copying: Box::new(FakeInsertion::default()),
         kept: Box::new(FakeKeptRecording::default()),

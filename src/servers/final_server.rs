@@ -241,7 +241,7 @@ mod tests {
         };
         let config = config::load(&config_path, &env).unwrap();
 
-        HttpFinalServer::new(config.final_server, no_prompt())
+        HttpFinalServer::new(config.final_server.unwrap(), no_prompt())
             .transcribe(&Recording {
                 samples: vec![0; 160],
             })
@@ -388,7 +388,7 @@ mod tests {
 
         let started = Instant::now();
         let result = transcribe_within(
-            HttpFinalServer::with_timeouts(config.final_server, no_prompt(), &timeouts),
+            HttpFinalServer::with_timeouts(config.final_server.unwrap(), no_prompt(), &timeouts),
             Recording {
                 samples: vec![0; 2 * 16_000],
             },
@@ -525,9 +525,12 @@ mod tests {
         let config_path = write_config(&dir, &fake.url, extra);
         let config = config::load(&config_path, &|_: &str| None).unwrap();
 
-        HttpFinalServer::new(config.final_server, VocabularyPrompt::new(&config.terms))
-            .transcribe(&short_silence())
-            .unwrap();
+        HttpFinalServer::new(
+            config.final_server.unwrap(),
+            VocabularyPrompt::new(&config.terms),
+        )
+        .transcribe(&short_silence())
+        .unwrap();
 
         fake.requests.recv().unwrap()
     }
@@ -536,7 +539,7 @@ mod tests {
     fn the_request_carries_the_vocabulary_prompt_with_every_configured_term() {
         let terms = ["Claude Code", "copper-dictate", "Grüße"];
 
-        let request = request_for_config(&format!("terms = {terms:?}\n"));
+        let request = request_for_config(&format!("[text]\nterms = {terms:?}\n"));
 
         let parts = request.multipart();
         let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
@@ -556,7 +559,7 @@ mod tests {
 
     #[test]
     fn without_a_term_list_the_request_carries_no_prompt() {
-        for extra in ["", "terms = []\n"] {
+        for extra in ["", "[text]\nterms = []\n"] {
             let request = request_for_config(extra);
 
             let parts = request.multipart();

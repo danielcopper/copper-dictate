@@ -139,6 +139,7 @@ pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session, out: &mut
 fn logged_after_an_action_retry(outcome: Outcome) -> Option<String> {
     Some(match outcome {
         Outcome::NothingToRetry => "found no recording kept".to_owned(),
+        Outcome::NoFinalServer => "found no final server to send the recording to".to_owned(),
         Outcome::KeptUnreadable(reason) => format!("found no recording it can send: {reason}"),
         Outcome::NotCopied { reason, kept } => format!(
             "could not put its final text on the clipboard: {reason}; {}",
@@ -167,6 +168,9 @@ fn reply(outcome: &Outcome) -> Reply {
             "the dictation was cancelled, so its final text is discarded".to_owned()
         }
         Outcome::NothingToRetry => "nothing to retry: no recording is kept".to_owned(),
+        Outcome::NoFinalServer => {
+            "nothing to retry: no final server is configured to send the recording to".to_owned()
+        }
         Outcome::KeptUnreadable(reason) => reason.clone(),
         Outcome::NotCopied { reason, .. } => {
             format!("the final text could not be put on the clipboard: {reason}")
@@ -191,6 +195,9 @@ fn no_text_message(no_text: &NoText) -> String {
         NoText::Failed(Failure::Recording(reason)) => format!("the recording failed: {reason}"),
         NoText::Failed(Failure::NoAudio) => {
             "the microphone delivered no audio, so nothing was sent".to_owned()
+        }
+        NoText::Failed(Failure::NoLiveText) => {
+            "the live server gave no text, so nothing was inserted".to_owned()
         }
         NoText::Failed(Failure::FinalServer { failure, .. }) => {
             format!(
@@ -879,6 +886,34 @@ mod tests {
     }
 
     #[test]
+    fn retry_without_a_final_server_fails_and_says_there_is_none_to_send_the_recording_to() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let watched = Watched::of(
+            Parts {
+                final_server: None,
+                kept: Box::new(FakeKeptRecording::holding(Recording { samples: vec![1] })),
+                ..parts(
+                    Box::new(microphone),
+                    Box::new(FakeFinalServer::answering(&[])),
+                )
+            },
+            Vec::new(),
+            NO_LIMIT,
+        );
+        let daemon = Daemon::start(watched.session);
+
+        assert_eq!(
+            daemon.retry(),
+            (
+                false,
+                String::new(),
+                "copper-dictate: nothing to retry: no final server is configured to send the recording to\n"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn retry_during_a_recording_fails_and_says_a_recording_is_in_progress() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
         let watched = Watched::keeping(
@@ -1057,6 +1092,7 @@ mod tests {
         let text = Ok(FinalText {
             text: "retried".to_owned(),
             glitches: 0,
+            uncorrected: None,
         });
         let failure = Err(NoText::Failed(Failure::FinalServer {
             failure: ServerFailure::Unreachable("still down".to_owned()),

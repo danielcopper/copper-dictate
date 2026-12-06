@@ -1,8 +1,6 @@
 /// Whisper keeps only the last 223 tokens of a prompt and drops the rest without a word.
 pub(crate) const TOKEN_LIMIT: usize = 223;
 
-/// The sentence the final server gets with the recording, listing the first terms of the term list
-/// that fit in Whisper's prompt limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VocabularyPrompt {
     sentence: Option<String>,
