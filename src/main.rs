@@ -20,14 +20,15 @@ use clap::{Parser, Subcommand};
 use crate::audio::kept::{self, KeptFile};
 use crate::audio::microphone::Microphone;
 use crate::audio::speech::EarshotDetector;
-use crate::config::{Config, LiveServerConfig, LiveServerKind};
+use crate::config::{Config, FinalServerConfig, LiveServerConfig, LiveServerKind};
 use crate::daemon::protocol::{self, Request};
 use crate::platform::SystemPrograms;
-use crate::servers::final_server::HttpFinalServer;
+use crate::servers::correction::HttpCorrection;
+use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
 use crate::servers::live_server::WindowedLiveServer;
 use crate::session::{
-    AudioSource, BoxError, Copying, Insertion, KeptRecording, LiveServer, Notifier, Overlay, Parts,
-    Session,
+    AudioSource, BoxError, Copying, Correction, FinalServer, Insertion, KeptRecording, LiveServer,
+    Notifier, Overlay, Parts, Session,
 };
 use crate::xdg::Env;
 
@@ -40,7 +41,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the daemon that records from the default microphone and inserts the final server's text at the cursor
+    /// Run the daemon that records from the default microphone and inserts the dictation's text at the cursor
     /// on KDE Plasma (Wayland)
     Daemon,
     /// Start a recording, or stop the running one and print its final text
@@ -125,8 +126,10 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     let socket = protocol::socket_path(env)?;
     let listener = daemon::bind(&socket)?;
     let (insertion, copying) = platform::insertion(env, &config.insertion);
-    let (notifier, retries) =
-        platform::notifications(&config.notifications, &config.final_server.endpoint);
+    let (notifier, retries) = platform::notifications(
+        &config.notifications,
+        config.final_server.as_ref().map(|server| &server.endpoint),
+    );
     let overlay = platform::overlay(env, std::env::current_exe());
     let session = session(
         config,
@@ -144,6 +147,14 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     log::eprint(format_args!("listening at {}", socket.display()));
     daemon::serve(&listener, &session);
     Ok(())
+}
+
+fn final_server(config: FinalServerConfig, terms: &[String]) -> Box<dyn FinalServer> {
+    let vocabulary_prompt = VocabularyPrompt::new(terms);
+    if let Some(note) = vocabulary_prompt.left_out_note() {
+        log::eprint(format_args!("{note}"));
+    }
+    Box::new(HttpFinalServer::new(config, vocabulary_prompt))
 }
 
 fn live_server(config: LiveServerConfig) -> Box<dyn LiveServer> {
@@ -167,8 +178,14 @@ fn session(
         Parts {
             audio,
             speech_detector: Box::new(EarshotDetector),
-            final_server: Box::new(HttpFinalServer::new(config.final_server)),
+            final_server: config
+                .final_server
+                .map(|server| final_server(server, &config.terms)),
             live_server: config.live_server.map(live_server),
+            correction: config.correction.map(|correction| {
+                Box::new(HttpCorrection::new(correction, config.terms.clone()))
+                    as Box<dyn Correction>
+            }),
             insertion,
             copying,
             kept,
@@ -203,7 +220,7 @@ mod tests {
 
     use super::{Cli, session};
     use crate::audio::kept::KeptFile;
-    use crate::config::{self, Config, InsertionConfig, NotificationConfig};
+    use crate::config::{self, Config, CorrectionConfig, InsertionConfig, NotificationConfig};
     use crate::daemon::overlay::OverlayProcess;
     use crate::daemon::protocol::Request;
     use crate::daemon::{self, client};
@@ -215,7 +232,7 @@ mod tests {
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
         FakeNotifier, FakeOverlay, Notice, TempDir, Watched, decode, final_server_config,
-        live_server_config, quiet_noise, source_files, speech_clip, wait_until,
+        live_server_config, quiet_noise, read_request, source_files, speech_clip, wait_until,
     };
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
@@ -284,7 +301,9 @@ mod tests {
             | Notice::Copied
             | Notice::NotCopied { .. }
             | Notice::Blank
-            | Notice::Kept => None,
+            | Notice::Kept
+            | Notice::Uncorrected(_)
+            | Notice::Incomplete(_) => None,
         }
     }
 
@@ -369,6 +388,142 @@ mod tests {
 
     const LIVE_INTERVAL: Duration = Duration::from_millis(20);
 
+    fn corrected_session(
+        final_url: &str,
+        correction: CorrectionConfig,
+    ) -> (Watched, Receiver<&'static str>) {
+        let (microphone, events) = FakeMicrophone::new(speech_clip());
+        let mut config = config(final_url, Duration::from_secs(3600));
+        config.correction = Some(correction);
+        config.terms = vec!["Claude Code".to_owned(), "copper-dictate".to_owned()];
+        let watched = Watched::build(|insertion, copying, notifier| {
+            session(
+                config,
+                Box::new(microphone),
+                insertion,
+                copying,
+                Box::new(FakeKeptRecording::default()),
+                notifier,
+                Box::new(FakeOverlay::default()),
+            )
+        });
+        (watched, events)
+    }
+
+    fn correction_config(url: &str, timeout: Duration) -> CorrectionConfig {
+        CorrectionConfig {
+            endpoint: url.parse().unwrap(),
+            model: "claude-haiku".to_owned(),
+            api_key: None,
+            timeout,
+        }
+    }
+
+    #[test]
+    fn with_a_correction_the_daemon_inserts_the_corrected_final_text_and_sends_the_term_list() {
+        let final_server =
+            FakeHttpServer::start(vec![(200, r#"{"text":"ich nutze cloud code"}"#.to_owned())]);
+        let correction = FakeHttpServer::start(vec![(
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Ich nutze Claude Code."},"finish_reason":"stop"}]}"#
+                .to_owned(),
+        )]);
+        let (daemon, _events) = corrected_session(
+            &final_server.url,
+            correction_config(&correction.url, Duration::from_secs(3)),
+        );
+
+        daemon.dictate();
+
+        assert_eq!(daemon.inserted(), ["Ich nutze Claude Code."]);
+        let request: serde_json::Value =
+            serde_json::from_slice(&correction.requests.recv().unwrap().body).unwrap();
+        assert_eq!(
+            request["messages"][1]["content"],
+            "Term list: Claude Code, copper-dictate\n\nText:\nich nutze cloud code"
+        );
+    }
+
+    #[test]
+    fn when_the_correction_does_not_answer_within_its_time_limit_the_uncorrected_final_text_is_inserted()
+     {
+        let final_server = FakeHttpServer::start(vec![(200, r#"{"text":"as heard"}"#.to_owned())]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            read_request(&mut io::BufReader::new(&stream));
+            thread::sleep(Duration::from_secs(30));
+        });
+        let (daemon, _events) = corrected_session(
+            &final_server.url,
+            correction_config(&silent, Duration::from_millis(200)),
+        );
+
+        daemon.dictate();
+
+        assert_eq!(daemon.inserted(), ["as heard"]);
+        assert_eq!(
+            daemon.notices(),
+            [Notice::Uncorrected(
+                "the correction server did not answer within 200 ms".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn when_the_correction_fails_the_uncorrected_final_text_is_inserted() {
+        let final_server = FakeHttpServer::start(vec![(200, r#"{"text":"as heard"}"#.to_owned())]);
+        let (daemon, _events) = corrected_session(
+            &final_server.url,
+            correction_config(&unreachable_url(), Duration::from_secs(3)),
+        );
+
+        daemon.dictate();
+
+        assert_eq!(daemon.inserted(), ["as heard"]);
+        assert!(
+            matches!(
+                daemon.notices().as_slice(),
+                [Notice::Uncorrected(reason)] if reason.starts_with("the correction server cannot be reached: ")
+            ),
+            "{:?}",
+            daemon.notices()
+        );
+    }
+
+    #[test]
+    fn with_only_a_live_server_the_daemon_inserts_the_live_text_at_stop() {
+        let live_server = FakeHttpServer::start(vec![
+            (
+                200,
+                r#"{"text":"live","words":[{"word":"live","start":0.1,"end":0.4}]}"#.to_owned(),
+            );
+            10
+        ]);
+        let mut config = config(&unreachable_url(), Duration::from_secs(3600));
+        config.final_server = None;
+        config.live_server = Some(live_server_config(&live_server.url, None, LIVE_INTERVAL));
+        let (session, insertion, overlay, _events) = overlaid_session(config);
+
+        session.toggle();
+        wait_until(|| states(&overlay).len() > 1);
+        assert_eq!(
+            session.toggle(),
+            Outcome::Done(Ok(FinalText {
+                text: "live".to_owned(),
+                glitches: 0,
+                uncorrected: None,
+                incomplete: None,
+            }))
+        );
+
+        assert_eq!(*insertion.inserted.lock().unwrap(), ["live"]);
+    }
+
     /// A session of the daemon whose final texts and overlay events the test sees.
     fn overlaid_session(
         config: Config,
@@ -418,7 +573,9 @@ mod tests {
             session.toggle(),
             Outcome::Done(Ok(FinalText {
                 text: "final".to_owned(),
-                glitches: 0
+                glitches: 0,
+                uncorrected: None,
+                incomplete: None,
             }))
         );
 
@@ -567,6 +724,8 @@ mod tests {
             Outcome::Done(Ok(FinalText {
                 text: "after the restart".to_owned(),
                 glitches: 0,
+                uncorrected: None,
+                incomplete: None,
             }))
         );
 
@@ -595,8 +754,10 @@ mod tests {
         let runtime = TempDir::new();
         let mut config = config(&fake.url, Duration::from_secs(3600));
         config.notifications = NotificationConfig { enabled: false };
-        let (notifications, _retries) =
-            platform::notifications(&config.notifications, &config.final_server.endpoint);
+        let (notifications, _retries) = platform::notifications(
+            &config.notifications,
+            config.final_server.as_ref().map(|server| &server.endpoint),
+        );
         let insertion = FakeInsertion::default();
         let inserted = insertion.inserted.clone();
         let (microphone, _events) = FakeMicrophone::new(speech_clip());
@@ -655,8 +816,10 @@ mod tests {
 
     fn config(url: &str, max_recording: Duration) -> Config {
         Config {
-            final_server: final_server_config(url, None),
+            final_server: Some(final_server_config(url, None)),
             live_server: None,
+            correction: None,
+            terms: Vec::new(),
             replacements: Vec::new(),
             max_recording,
             insertion: InsertionConfig {
@@ -710,6 +873,8 @@ mod tests {
             Outcome::Done(Ok(FinalText {
                 text: "Ich nutze Claude Code.".to_owned(),
                 glitches: 0,
+                uncorrected: None,
+                incomplete: None,
             }))
         );
     }

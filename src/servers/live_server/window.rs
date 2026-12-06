@@ -116,6 +116,11 @@ impl Speech {
         spans
     }
 
+    /// How much of the speech, with the sound kept around it, lies in `between`.
+    pub(super) fn speech_between(&self, between: Range<usize>) -> usize {
+        speech_between(&self.spans(), between)
+    }
+
     /// The speech up to its end, its pauses shortened, from `context` of it before `agreed_until`
     /// (the end of the agreed text, in seconds) but at most `longest_window` of it; when both do
     /// not fit, the context shrinks down to [`SHORTEST_CONTEXT`], or to all of `context` when that
@@ -208,6 +213,11 @@ pub(super) struct Window {
 }
 
 impl Window {
+    /// Where in the recording the window's first speech starts, in samples.
+    pub(super) fn start(&self) -> usize {
+        self.pieces.first().map_or(self.end, |piece| piece.start)
+    }
+
     /// Where a time in the window lies in the recording, both in seconds.
     pub(super) fn in_recording(&self, time: f64) -> f64 {
         let mut left = time.max(0.0);

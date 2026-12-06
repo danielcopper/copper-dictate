@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use thiserror::Error;
 use ureq::http::Uri;
 
@@ -13,6 +14,8 @@ use crate::xdg::{self, Env};
 
 const API_KEY_VARIABLE: &str = "COPPER_DICTATE_FINAL_API_KEY";
 const LIVE_API_KEY_VARIABLE: &str = "COPPER_DICTATE_LIVE_API_KEY";
+const CORRECTION_API_KEY_VARIABLE: &str = "COPPER_DICTATE_CORRECTION_API_KEY";
+const DEFAULT_CORRECTION_TIMEOUT_MS: u64 = 3000;
 const DEFAULT_LIVE_INTERVAL_MS: u64 = 1000;
 const DEFAULT_LIVE_CONTEXT_MS: u64 = 10_000;
 const DEFAULT_LIVE_WINDOW_MS: u64 = 15_000;
@@ -20,14 +23,15 @@ const DEFAULT_LIVE_SETTLED_AFTER_MS: u64 = 1000;
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
 const DEFAULT_ANSWER_TIMEOUT_SECONDS: u64 = 30;
-/// Whisper keeps only the last 223 tokens of a prompt and drops the rest without a word.
-const PROMPT_TOKEN_LIMIT: usize = 223;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
-    pub(crate) final_server: FinalServerConfig,
+    /// At least one of the final server and the live server is set.
+    pub(crate) final_server: Option<FinalServerConfig>,
     /// `None` while the live preview is off.
     pub(crate) live_server: Option<LiveServerConfig>,
+    pub(crate) correction: Option<CorrectionConfig>,
+    pub(crate) terms: Vec<String>,
     pub(crate) replacements: Vec<Replacement>,
     pub(crate) max_recording: Duration,
     pub(crate) insertion: InsertionConfig,
@@ -50,7 +54,6 @@ pub(crate) struct FinalServerConfig {
     pub(crate) endpoint: Uri,
     pub(crate) model: String,
     pub(crate) api_key: Option<ApiKey>,
-    pub(crate) vocabulary_prompt: Option<String>,
     /// How long the final server may take to answer beyond the recording's length.
     pub(crate) answer_timeout: Duration,
 }
@@ -69,6 +72,14 @@ pub(crate) struct LiveServerConfig {
     pub(crate) longest_window: Duration,
     /// The recording after a last word before it is agreed on.
     pub(crate) settled_after: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CorrectionConfig {
+    pub(crate) endpoint: Uri,
+    pub(crate) model: String,
+    pub(crate) api_key: Option<ApiKey>,
+    pub(crate) timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -140,15 +151,20 @@ pub(crate) enum ConfigError {
     KeyVariable(KeyError),
     #[error("the environment variable {LIVE_API_KEY_VARIABLE} {0}")]
     LiveKeyVariable(KeyError),
+    #[error("the environment variable {CORRECTION_API_KEY_VARIABLE} {0}")]
+    CorrectionKeyVariable(KeyError),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(rename = "final")]
-    final_server: FinalSection,
+    final_server: Option<FinalSection>,
     #[serde(rename = "live")]
     live_server: Option<LiveSection>,
+    correction: Option<CorrectionSection>,
+    #[serde(default)]
+    text: TextSection,
     #[serde(default)]
     recording: RecordingSection,
     #[serde(default)]
@@ -175,12 +191,33 @@ struct FinalSection {
     endpoint: String,
     model: String,
     api_key_file: Option<PathBuf>,
-    #[serde(default)]
-    terms: Vec<String>,
-    #[serde(default)]
-    replacements: Vec<ReplacementEntry>,
     #[serde(default = "default_answer_timeout_seconds")]
     answer_timeout_seconds: u64,
+    terms: Option<IgnoredAny>,
+    replacements: Option<IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TextSection {
+    terms: Vec<String>,
+    replacements: Vec<ReplacementEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectionSection {
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    endpoint: String,
+    model: String,
+    api_key_file: Option<PathBuf>,
+    #[serde(default = "default_correction_timeout_ms")]
+    timeout_ms: u64,
+}
+
+fn default_correction_timeout_ms() -> u64 {
+    DEFAULT_CORRECTION_TIMEOUT_MS
 }
 
 fn default_answer_timeout_seconds() -> u64 {
@@ -284,56 +321,51 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             "max_seconds in [recording] must be at least 1".to_owned(),
         ));
     }
-    if file.final_server.answer_timeout_seconds == 0 {
-        return Err(invalid(
-            "answer_timeout_seconds in [final] must be at least 1".to_owned(),
-        ));
-    }
     if file.insertion.restore_timeout_ms == 0 {
         return Err(invalid(
             "restore_timeout_ms in [insertion] must be at least 1".to_owned(),
         ));
     }
 
-    let endpoint = endpoint(&file.final_server.endpoint, "final").map_err(invalid)?;
+    let final_server = match file.final_server {
+        Some(section) => Some(final_server(section, path, env)?),
+        None => None,
+    };
     let live_server = match file.live_server {
         Some(live) => live_server(live, path, env)?,
         None => None,
     };
+    if final_server.is_none() && live_server.is_none() {
+        return Err(invalid(
+            "the configuration needs a [final] section, a [live] section that is not turned off, or both".to_owned(),
+        ));
+    }
+    let correction = match file.correction {
+        Some(section) => correction(section, path, env)?,
+        None => None,
+    };
 
-    let vocabulary_prompt = vocabulary_prompt(&file.final_server.terms).map_err(invalid)?;
+    let terms = terms(&file.text.terms).map_err(invalid)?;
     let replacements = file
-        .final_server
+        .text
         .replacements
         .iter()
         .enumerate()
         .map(|(index, entry)| {
             Replacement::new(&entry.from, &entry.to).ok_or_else(|| {
                 invalid(format!(
-                    "from in entry {} of replacements in [final] must not be empty",
+                    "from in entry {} of replacements in [text] must not be empty",
                     index + 1
                 ))
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let api_key = api_key(
-        file.final_server.api_key_file,
-        API_KEY_VARIABLE,
-        ConfigError::KeyVariable,
-        path,
-        env,
-    )?;
-
     Ok(Config {
+        final_server,
         live_server,
-        final_server: FinalServerConfig {
-            endpoint,
-            model: file.final_server.model,
-            api_key,
-            vocabulary_prompt,
-            answer_timeout: Duration::from_secs(file.final_server.answer_timeout_seconds),
-        },
+        correction,
+        terms,
         replacements,
         max_recording: Duration::from_secs(file.recording.max_seconds),
         insertion: InsertionConfig {
@@ -343,6 +375,76 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             enabled: file.notifications.enabled,
         },
     })
+}
+
+fn final_server(
+    section: FinalSection,
+    path: &Path,
+    env: Env<'_>,
+) -> Result<FinalServerConfig, ConfigError> {
+    let invalid = |message: String| ConfigError::Invalid {
+        path: path.to_owned(),
+        message,
+    };
+    for (field, present) in [
+        ("terms", section.terms.is_some()),
+        ("replacements", section.replacements.is_some()),
+    ] {
+        if present {
+            return Err(invalid(format!(
+                "{field} is no longer read from [final]: move it to [text]"
+            )));
+        }
+    }
+    if section.answer_timeout_seconds == 0 {
+        return Err(invalid(
+            "answer_timeout_seconds in [final] must be at least 1".to_owned(),
+        ));
+    }
+    Ok(FinalServerConfig {
+        endpoint: endpoint(&section.endpoint, "final").map_err(invalid)?,
+        model: section.model,
+        api_key: api_key(
+            section.api_key_file,
+            API_KEY_VARIABLE,
+            ConfigError::KeyVariable,
+            path,
+            env,
+        )?,
+        answer_timeout: Duration::from_secs(section.answer_timeout_seconds),
+    })
+}
+
+fn correction(
+    section: CorrectionSection,
+    path: &Path,
+    env: Env<'_>,
+) -> Result<Option<CorrectionConfig>, ConfigError> {
+    let invalid = |message: String| ConfigError::Invalid {
+        path: path.to_owned(),
+        message,
+    };
+    if section.timeout_ms == 0 {
+        return Err(invalid(
+            "timeout_ms in [correction] must be at least 1".to_owned(),
+        ));
+    }
+    let endpoint = endpoint(&section.endpoint, "correction").map_err(invalid)?;
+    if !section.enabled {
+        return Ok(None);
+    }
+    Ok(Some(CorrectionConfig {
+        endpoint,
+        model: section.model,
+        api_key: api_key(
+            section.api_key_file,
+            CORRECTION_API_KEY_VARIABLE,
+            ConfigError::CorrectionKeyVariable,
+            path,
+            env,
+        )?,
+        timeout: Duration::from_millis(section.timeout_ms),
+    }))
 }
 
 fn live_server(
@@ -419,32 +521,18 @@ fn api_key(
     }
 }
 
-fn vocabulary_prompt(terms: &[String]) -> Result<Option<String>, String> {
-    let terms: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
-    if terms.iter().any(|term| term.is_empty()) {
-        return Err("terms in [final] must not hold an empty term".to_owned());
-    }
-    let Some((last, others)) = terms.split_last() else {
-        return Ok(None);
-    };
-    let listed = if others.is_empty() {
-        (*last).to_owned()
-    } else {
-        format!("{} and {last}", others.join(", "))
-    };
-    let prompt = format!("This dictation may mention {listed}.");
-    let tokens = estimated_tokens(&prompt);
-    if tokens > PROMPT_TOKEN_LIMIT {
-        return Err(format!(
-            "the vocabulary prompt built from terms in [final] is about {tokens} tokens long, more than the {PROMPT_TOKEN_LIMIT} tokens Whisper keeps of a prompt; shorten the term list"
-        ));
-    }
-    Ok(Some(prompt))
-}
-
-/// An estimate without Whisper's tokenizer; above Whisper's count for most text, not all.
-fn estimated_tokens(prompt: &str) -> usize {
-    prompt.len().div_ceil(2)
+fn terms(terms: &[String]) -> Result<Vec<String>, String> {
+    terms
+        .iter()
+        .map(|term| {
+            let term = term.trim();
+            if term.is_empty() {
+                Err("terms in [text] must not hold an empty term".to_owned())
+            } else {
+                Ok(term.to_owned())
+            }
+        })
+        .collect()
 }
 
 fn endpoint(text: &str, section: &str) -> Result<Uri, String> {
@@ -470,8 +558,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ApiKey, Config, ConfigError, FinalServerConfig, InsertionConfig, KeyError,
-        LiveServerConfig, LiveServerKind, NotificationConfig, estimated_tokens, load, path,
+        ApiKey, Config, ConfigError, CorrectionConfig, FinalServerConfig, InsertionConfig,
+        KeyError, LiveServerConfig, LiveServerKind, NotificationConfig, load, path,
     };
     use crate::session::Replacement;
     use crate::test_support::TempDir;
@@ -572,16 +660,17 @@ mod tests {
         assert_eq!(
             config,
             Config {
-                final_server: FinalServerConfig {
+                final_server: Some(FinalServerConfig {
                     endpoint: "http://127.0.0.1:8000/v1/audio/transcriptions"
                         .parse()
                         .unwrap(),
                     model: "whisper-large-v3".to_owned(),
                     api_key: None,
-                    vocabulary_prompt: None,
                     answer_timeout: Duration::from_secs(30),
-                },
+                }),
                 live_server: None,
+                correction: None,
+                terms: Vec::new(),
                 replacements: Vec::new(),
                 max_recording: Duration::from_mins(15),
                 insertion: InsertionConfig {
@@ -782,7 +871,7 @@ api_key_file = \"absent.key\"
             live_config(LIVE, &[("COPPER_DICTATE_FINAL_API_KEY", "final-key")]).unwrap();
 
         assert_eq!(config.live_server.unwrap().api_key, Some(key("live-key")));
-        assert_eq!(config.final_server.api_key, Some(key("final-key")));
+        assert_eq!(config.final_server.unwrap().api_key, Some(key("final-key")));
         assert_eq!(only_final.live_server.unwrap().api_key, None);
     }
 
@@ -827,6 +916,206 @@ api_key_file = \"absent.key\"
         assert!(message.contains("unknown field `api_key`"), "{message}");
     }
 
+    const CORRECTION: &str = r#"
+        [correction]
+        endpoint = "http://litellm.lan:4000/v1/chat/completions"
+        model = "claude-haiku"
+    "#;
+
+    fn correction_config(text: &str, pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &format!("{MINIMAL}{text}"));
+        load(&config_path, &env(pairs))
+    }
+
+    #[test]
+    fn a_live_section_alone_makes_a_configuration_without_a_final_server() {
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, LIVE);
+
+        let config = load(&config_path, &env(&[])).unwrap();
+
+        assert_eq!(config.final_server, None);
+        assert!(config.live_server.is_some());
+    }
+
+    #[test]
+    fn a_configuration_without_a_final_server_and_a_live_server_that_is_on_is_refused() {
+        for text in [
+            "[recording]\nmax_seconds = 60\n".to_owned(),
+            format!("{LIVE}enabled = false\n"),
+        ] {
+            let dir = TempDir::new();
+            let config_path = write_config(&dir, &text);
+
+            let message = invalid_message(load(&config_path, &env(&[])), &config_path);
+
+            assert_eq!(
+                message,
+                "the configuration needs a [final] section, a [live] section that is not turned off, or both",
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_term_list_or_replacement_list_left_in_final_is_refused_naming_text() {
+        for (field, value) in [
+            ("terms", "[\"Claude Code\"]"),
+            ("replacements", "[{ from = \"Cloud\", to = \"Claude\" }]"),
+        ] {
+            let dir = TempDir::new();
+            let config_path = write_config(&dir, &format!("{MINIMAL}{field} = {value}\n"));
+
+            let message = invalid_message(load(&config_path, &env(&[])), &config_path);
+
+            assert_eq!(
+                message,
+                format!("{field} is no longer read from [final]: move it to [text]")
+            );
+        }
+    }
+
+    #[test]
+    fn the_term_list_and_the_replacement_list_serve_a_live_server_alone() {
+        let dir = TempDir::new();
+        let config_path = write_config(
+            &dir,
+            &format!(
+                "{LIVE}\n[text]\nterms = [\"Claude Code\"]\nreplacements = [{{ from = \"Cloud\", to = \"Claude\" }}]\n"
+            ),
+        );
+
+        let config = load(&config_path, &env(&[])).unwrap();
+
+        assert_eq!(config.terms, ["Claude Code"]);
+        assert_eq!(
+            config.replacements,
+            [Replacement::new("Cloud", "Claude").unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_correction_section_gives_its_endpoint_model_and_a_three_second_limit() {
+        let config = correction_config(CORRECTION, &[]).unwrap();
+
+        assert_eq!(
+            config.correction,
+            Some(CorrectionConfig {
+                endpoint: "http://litellm.lan:4000/v1/chat/completions"
+                    .parse()
+                    .unwrap(),
+                model: "claude-haiku".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(3),
+            })
+        );
+    }
+
+    #[test]
+    fn without_a_correction_section_there_is_no_correction() {
+        assert_eq!(correction_config("", &[]).unwrap().correction, None);
+    }
+
+    #[test]
+    fn the_correction_can_be_turned_off_and_its_key_is_then_not_read() {
+        let config = correction_config(
+            &format!("{CORRECTION}enabled = false\napi_key_file = \"absent.key\"\n"),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(config.correction, None);
+    }
+
+    #[test]
+    fn the_correction_time_limit_is_configurable_and_never_zero() {
+        let config = correction_config(&format!("{CORRECTION}timeout_ms = 1500\n"), &[]).unwrap();
+        assert_eq!(
+            config.correction.unwrap().timeout,
+            Duration::from_millis(1500)
+        );
+
+        let dir = TempDir::new();
+        let config_path = write_config(&dir, &format!("{MINIMAL}{CORRECTION}timeout_ms = 0\n"));
+        assert_eq!(
+            invalid_message(load(&config_path, &env(&[])), &config_path),
+            "timeout_ms in [correction] must be at least 1"
+        );
+    }
+
+    #[test]
+    fn the_correction_endpoint_must_be_an_http_or_https_url_with_a_host() {
+        let dir = TempDir::new();
+        let config_path = write_config(
+            &dir,
+            &format!("{MINIMAL}{}", CORRECTION.replace("http://", "ftp://")),
+        );
+
+        let message = invalid_message(load(&config_path, &env(&[])), &config_path);
+
+        assert!(
+            message.starts_with("endpoint in [correction] must be an http or https URL"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_correction_key_comes_from_its_own_variable_or_its_key_file() {
+        let from_variable = correction_config(
+            CORRECTION,
+            &[
+                ("COPPER_DICTATE_FINAL_API_KEY", "final-key"),
+                ("COPPER_DICTATE_CORRECTION_API_KEY", "correction-key"),
+            ],
+        )
+        .unwrap();
+        let only_final =
+            correction_config(CORRECTION, &[("COPPER_DICTATE_FINAL_API_KEY", "final-key")])
+                .unwrap();
+        let dir = TempDir::new();
+        fs::write(dir.path().join("correction.key"), "sk-file\n").unwrap();
+        let config_path = write_config(
+            &dir,
+            &format!("{MINIMAL}{CORRECTION}api_key_file = \"correction.key\"\n"),
+        );
+        let from_file = load(&config_path, &env(&[])).unwrap();
+
+        assert_eq!(
+            from_variable.correction.unwrap().api_key,
+            Some(key("correction-key"))
+        );
+        assert_eq!(only_final.correction.unwrap().api_key, None);
+        assert_eq!(from_file.correction.unwrap().api_key, Some(key("sk-file")));
+    }
+
+    #[test]
+    fn an_invalid_correction_key_variable_stops_the_start_and_names_the_variable() {
+        let error = correction_config(
+            CORRECTION,
+            &[("COPPER_DICTATE_CORRECTION_API_KEY", "two words")],
+        )
+        .unwrap_err();
+
+        assert!(
+            error.to_string().starts_with(
+                "the environment variable COPPER_DICTATE_CORRECTION_API_KEY holds no valid key"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_correction_section_cannot_hold_a_key() {
+        let error =
+            correction_config(&format!("{CORRECTION}api_key = \"secret\"\n"), &[]).unwrap_err();
+
+        assert!(
+            error.to_string().contains("unknown field `api_key`"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn the_notifications_can_be_turned_off() {
         let dir = TempDir::new();
@@ -847,7 +1136,10 @@ api_key_file = \"absent.key\"
 
         let config = load(&config_path, &env(&[])).unwrap();
 
-        assert_eq!(config.final_server.answer_timeout, Duration::from_secs(90));
+        assert_eq!(
+            config.final_server.unwrap().answer_timeout,
+            Duration::from_secs(90)
+        );
     }
 
     #[test]
@@ -924,7 +1216,7 @@ api_key_file = \"absent.key\"
         )
         .unwrap();
 
-        assert_eq!(config.final_server.api_key, Some(key("env-key")));
+        assert_eq!(config.final_server.unwrap().api_key, Some(key("env-key")));
     }
 
     #[test]
@@ -943,7 +1235,7 @@ api_key_file = \"absent.key\"
         )
         .unwrap();
 
-        assert_eq!(config.final_server.api_key, Some(key("file-key")));
+        assert_eq!(config.final_server.unwrap().api_key, Some(key("file-key")));
     }
 
     #[test]
@@ -971,7 +1263,7 @@ api_key_file = \"absent.key\"
 
         let config = load(&config_path, &env(&[("COPPER_DICTATE_FINAL_API_KEY", "")])).unwrap();
 
-        assert_eq!(config.final_server.api_key, None);
+        assert_eq!(config.final_server.unwrap().api_key, None);
     }
 
     #[test]
@@ -1062,7 +1354,7 @@ api_key_file = \"absent.key\"
 
         let config = load(&config_path, &env(&[])).unwrap();
 
-        assert_eq!(config.final_server.api_key, Some(key("sk-beside")));
+        assert_eq!(config.final_server.unwrap().api_key, Some(key("sk-beside")));
     }
 
     #[test]
@@ -1115,7 +1407,7 @@ api_key_file = \"absent.key\"
         let config = load(&config_path, &env(&[])).unwrap();
 
         assert_eq!(
-            config.final_server.endpoint,
+            config.final_server.unwrap().endpoint,
             "https://whisper.lan/v1/audio/transcriptions"
         );
     }
@@ -1164,56 +1456,37 @@ api_key_file = \"absent.key\"
         );
     }
 
-    fn prompt_for(terms: &str) -> Option<String> {
+    fn terms_for(terms: &str) -> Vec<String> {
         let dir = TempDir::new();
-        let config_path = write_config(&dir, &format!("{MINIMAL}terms = {terms}\n"));
+        let config_path = write_config(&dir, &format!("{MINIMAL}[text]\nterms = {terms}\n"));
 
-        load(&config_path, &env(&[]))
-            .unwrap()
-            .final_server
-            .vocabulary_prompt
+        load(&config_path, &env(&[])).unwrap().terms
     }
 
     #[test]
-    fn the_vocabulary_prompt_is_one_sentence_listing_the_terms_in_their_order() {
+    fn the_term_list_is_kept_in_its_order_without_surrounding_whitespace() {
         assert_eq!(
-            prompt_for(r#"["Claude Code"]"#).as_deref(),
-            Some("This dictation may mention Claude Code.")
-        );
-        assert_eq!(
-            prompt_for(r#"["Claude Code", "Whisper"]"#).as_deref(),
-            Some("This dictation may mention Claude Code and Whisper.")
-        );
-        assert_eq!(
-            prompt_for(r#"["Claude Code", "copper-dictate", "Whisper", "Grüße"]"#).as_deref(),
-            Some("This dictation may mention Claude Code, copper-dictate, Whisper and Grüße.")
+            terms_for(r#"[" Claude Code ", "Whisper\n", "Grüße"]"#),
+            ["Claude Code", "Whisper", "Grüße"]
         );
     }
 
     #[test]
-    fn a_term_goes_into_the_vocabulary_prompt_without_surrounding_whitespace() {
-        assert_eq!(
-            prompt_for(r#"[" Claude Code ", "Whisper\n"]"#).as_deref(),
-            Some("This dictation may mention Claude Code and Whisper.")
-        );
-    }
-
-    #[test]
-    fn without_terms_there_is_no_vocabulary_prompt() {
+    fn without_terms_the_term_list_is_empty() {
         let dir = TempDir::new();
         let config_path = write_config(&dir, MINIMAL);
 
         let config = load(&config_path, &env(&[])).unwrap();
 
-        assert_eq!(config.final_server.vocabulary_prompt, None);
-        assert_eq!(prompt_for("[]"), None, "an empty term list");
+        assert_eq!(config.terms, Vec::<String>::new());
+        assert_eq!(terms_for("[]"), Vec::<String>::new(), "an empty term list");
     }
 
     #[test]
     fn an_empty_term_is_refused() {
         for terms in [r#"["Whisper", ""]"#, r#"["  "]"#] {
             let dir = TempDir::new();
-            let config_path = write_config(&dir, &format!("{MINIMAL}terms = {terms}\n"));
+            let config_path = write_config(&dir, &format!("{MINIMAL}[text]\nterms = {terms}\n"));
 
             let message = invalid_message(load(&config_path, &env(&[])), &config_path);
 
@@ -1222,42 +1495,19 @@ api_key_file = \"absent.key\"
     }
 
     #[test]
-    fn a_vocabulary_prompt_over_the_limit_is_refused_naming_its_length_and_the_limit() {
-        let frame = "This dictation may mention .".len();
-        let fitting = "x".repeat(2 * 223 - frame);
-        assert!(
-            prompt_for(&format!("[{fitting:?}]")).is_some(),
-            "223 tokens fit"
-        );
-        let dir = TempDir::new();
-        let config_path = write_config(
-            &dir,
-            &format!("{MINIMAL}terms = [{:?}]\n", format!("{fitting}x")),
-        );
+    fn a_term_list_longer_than_the_vocabulary_prompt_takes_is_kept_whole() {
+        let terms: Vec<String> = (0..60).map(|n| format!("Term {n}")).collect();
 
-        let message = invalid_message(load(&config_path, &env(&[])), &config_path);
-
-        assert!(message.contains("terms"), "{message}");
-        assert!(message.contains("about 224 tokens"), "{message}");
-        assert!(message.contains("223 tokens"), "{message}");
+        assert_eq!(terms_for(&format!("{terms:?}")), terms);
     }
 
     #[test]
-    fn the_prompt_length_counts_two_utf8_bytes_as_a_token_rounded_up() {
-        assert_eq!(estimated_tokens(""), 0);
-        assert_eq!(estimated_tokens("ab"), 1);
-        assert_eq!(estimated_tokens("abc"), 2);
-        assert_eq!(estimated_tokens("ü"), 1);
-        assert_eq!(estimated_tokens("…"), 2);
-    }
-
-    #[test]
-    fn the_replacements_in_final_are_read_in_their_order_with_to_as_written() {
+    fn the_replacements_are_read_in_their_order_with_to_as_written() {
         let dir = TempDir::new();
         let config_path = write_config(
             &dir,
             &format!(
-                "{MINIMAL}replacements = [{{ from = \"Cloud Code\", to = \"Claude Code\" }}, {{ from = \"Doker\", to = \" docker \" }}]\n"
+                "{MINIMAL}[text]\nreplacements = [{{ from = \"Cloud Code\", to = \"Claude Code\" }}, {{ from = \"Doker\", to = \" docker \" }}]\n"
             ),
         );
 
@@ -1279,14 +1529,14 @@ api_key_file = \"absent.key\"
             let config_path = write_config(
                 &dir,
                 &format!(
-                    "{MINIMAL}replacements = [{{ from = \"Cloud\", to = \"Claude\" }}, {{ from = {from:?}, to = \"x\" }}]\n"
+                    "{MINIMAL}[text]\nreplacements = [{{ from = \"Cloud\", to = \"Claude\" }}, {{ from = {from:?}, to = \"x\" }}]\n"
                 ),
             );
 
             let message = invalid_message(load(&config_path, &env(&[])), &config_path);
 
             assert_eq!(
-                message, "from in entry 2 of replacements in [final] must not be empty",
+                message, "from in entry 2 of replacements in [text] must not be empty",
                 "{from:?}"
             );
         }

@@ -1,3 +1,5 @@
+mod vocabulary_prompt;
+
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -8,6 +10,8 @@ use crate::config::FinalServerConfig;
 use crate::servers::{self, AgentTimeouts, PostFailure};
 use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 
+pub(crate) use self::vocabulary_prompt::VocabularyPrompt;
+
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 ///
 /// No `language` field: the API has no value for automatic detection, so leaving
@@ -16,6 +20,7 @@ use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 pub(crate) struct HttpFinalServer {
     agent: Agent,
     config: FinalServerConfig,
+    vocabulary_prompt: VocabularyPrompt,
     answer_second: Duration,
 }
 
@@ -43,14 +48,19 @@ struct Transcription {
 }
 
 impl HttpFinalServer {
-    pub(crate) fn new(config: FinalServerConfig) -> Self {
-        Self::with_timeouts(config, &TIMEOUTS)
+    pub(crate) fn new(config: FinalServerConfig, vocabulary_prompt: VocabularyPrompt) -> Self {
+        Self::with_timeouts(config, vocabulary_prompt, &TIMEOUTS)
     }
 
-    fn with_timeouts(config: FinalServerConfig, timeouts: &Timeouts) -> Self {
+    fn with_timeouts(
+        config: FinalServerConfig,
+        vocabulary_prompt: VocabularyPrompt,
+        timeouts: &Timeouts,
+    ) -> Self {
         Self {
             agent: servers::agent(&timeouts.agent),
             config,
+            vocabulary_prompt,
             answer_second: timeouts.answer_second,
         }
     }
@@ -73,9 +83,8 @@ impl FinalServer for HttpFinalServer {
             .map_err(|error| NotTranscribed::NotSent(error.to_string()))?;
         let mut fields = vec![("model", self.config.model.as_str())];
         fields.extend(
-            self.config
-                .vocabulary_prompt
-                .as_deref()
+            self.vocabulary_prompt
+                .sentence()
                 .map(|prompt| ("prompt", prompt)),
         );
         let seconds = answer_seconds(self.config.answer_timeout, recording.samples.len());
@@ -117,7 +126,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{HttpFinalServer, TIMEOUTS, Timeouts, answer_seconds};
+    use super::{HttpFinalServer, TIMEOUTS, Timeouts, VocabularyPrompt, answer_seconds};
     use crate::config;
     use crate::servers::AgentTimeouts;
     use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
@@ -129,11 +138,15 @@ mod tests {
     const SHORT: Duration = Duration::from_millis(300);
 
     fn server(url: &str, api_key: Option<&str>) -> HttpFinalServer {
-        HttpFinalServer::new(final_server_config(url, api_key))
+        HttpFinalServer::new(final_server_config(url, api_key), no_prompt())
+    }
+
+    fn no_prompt() -> VocabularyPrompt {
+        VocabularyPrompt::new(&[])
     }
 
     fn with_timeouts(url: &str, timeouts: &Timeouts) -> HttpFinalServer {
-        HttpFinalServer::with_timeouts(final_server_config(url, None), timeouts)
+        HttpFinalServer::with_timeouts(final_server_config(url, None), no_prompt(), timeouts)
     }
 
     fn status(status: u16, answer: &str) -> NotTranscribed {
@@ -228,7 +241,7 @@ mod tests {
         };
         let config = config::load(&config_path, &env).unwrap();
 
-        HttpFinalServer::new(config.final_server)
+        HttpFinalServer::new(config.final_server.unwrap(), no_prompt())
             .transcribe(&Recording {
                 samples: vec![0; 160],
             })
@@ -375,7 +388,7 @@ mod tests {
 
         let started = Instant::now();
         let result = transcribe_within(
-            HttpFinalServer::with_timeouts(config.final_server, &timeouts),
+            HttpFinalServer::with_timeouts(config.final_server.unwrap(), no_prompt(), &timeouts),
             Recording {
                 samples: vec![0; 2 * 16_000],
             },
@@ -512,9 +525,12 @@ mod tests {
         let config_path = write_config(&dir, &fake.url, extra);
         let config = config::load(&config_path, &|_: &str| None).unwrap();
 
-        HttpFinalServer::new(config.final_server)
-            .transcribe(&short_silence())
-            .unwrap();
+        HttpFinalServer::new(
+            config.final_server.unwrap(),
+            VocabularyPrompt::new(&config.terms),
+        )
+        .transcribe(&short_silence())
+        .unwrap();
 
         fake.requests.recv().unwrap()
     }
@@ -523,7 +539,7 @@ mod tests {
     fn the_request_carries_the_vocabulary_prompt_with_every_configured_term() {
         let terms = ["Claude Code", "copper-dictate", "Grüße"];
 
-        let request = request_for_config(&format!("terms = {terms:?}\n"));
+        let request = request_for_config(&format!("[text]\nterms = {terms:?}\n"));
 
         let parts = request.multipart();
         let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
@@ -543,7 +559,7 @@ mod tests {
 
     #[test]
     fn without_a_term_list_the_request_carries_no_prompt() {
-        for extra in ["", "terms = []\n"] {
+        for extra in ["", "[text]\nterms = []\n"] {
             let request = request_for_config(extra);
 
             let parts = request.multipart();

@@ -1,3 +1,4 @@
+pub(crate) mod correction;
 pub(crate) mod final_server;
 pub(crate) mod live_server;
 
@@ -60,6 +61,17 @@ pub(crate) fn post_recording(
     timeout: impl FnOnce(ConfigBuilder<RequestScope<WithBody>>) -> ConfigBuilder<RequestScope<WithBody>>,
 ) -> Result<String, PostFailure> {
     let (content_type, body) = multipart(fields, wav);
+    post(agent, endpoint, api_key, &content_type, &body, timeout)
+}
+
+pub(crate) fn post(
+    agent: &Agent,
+    endpoint: &Uri,
+    api_key: Option<&ApiKey>,
+    content_type: &str,
+    body: &[u8],
+    timeout: impl FnOnce(ConfigBuilder<RequestScope<WithBody>>) -> ConfigBuilder<RequestScope<WithBody>>,
+) -> Result<String, PostFailure> {
     let mut request = agent
         .post(endpoint.clone())
         .header("Content-Type", content_type);
@@ -68,7 +80,7 @@ pub(crate) fn post_recording(
     }
     let mut response = timeout(request.config())
         .build()
-        .send(&body[..])
+        .send(body)
         .map_err(PostFailure::Send)?;
     let status = response.status();
     if !status.is_success() {

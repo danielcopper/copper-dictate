@@ -477,24 +477,31 @@ fn the_daemon_does_not_start_with_a_missing_field_and_names_it() {
 }
 
 #[test]
-fn the_daemon_does_not_start_with_a_vocabulary_prompt_over_the_limit_and_names_its_length_and_the_limit()
+fn a_term_list_over_the_prompt_limit_starts_the_daemon_and_one_line_names_how_many_terms_the_prompt_leaves_out()
  {
     let sandbox = Sandbox::new("prompt");
     let terms: Vec<String> = (0..60).map(|n| format!("Term {n}")).collect();
-    let config = sandbox.write_config(&format!("terms = {terms:?}\n"));
+    sandbox.write_config(&format!("[text]\nterms = {terms:?}\n"));
 
-    // Without a runtime directory, a daemon that accepted the configuration fails instead of serving.
-    let output = sandbox
-        .command(&["daemon"])
-        .env_remove("XDG_RUNTIME_DIR")
-        .output()
-        .unwrap();
+    let lines = lines_until_listening(sandbox.command(&["daemon"]));
 
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains(config.to_str().unwrap()), "{stderr}");
-    assert!(stderr.contains("about 280 tokens"), "{stderr}");
-    assert!(stderr.contains("223 tokens"), "{stderr}");
+    assert!(
+        lines
+            .last()
+            .is_some_and(|line| line.starts_with("copper-dictate: listening at ")),
+        "{lines:?}"
+    );
+    let left_out: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("vocabulary prompt"))
+        .collect();
+    assert_eq!(
+        left_out,
+        [
+            "copper-dictate: the vocabulary prompt leaves out the last 13 of the 60 terms, as Whisper keeps only 223 tokens of a prompt\n"
+        ],
+        "{lines:?}"
+    );
 }
 
 /// The daemon's stderr up to the line that says where it listens, after which it is stopped.

@@ -33,8 +33,15 @@ _Avoid_: live transcript
 
 **Final text**:\
 The accurate text of a whole recording, computed once by the final server when the user stops. It is the text inserted
-at the cursor.\
+at the cursor, after its correction; with only a live server, the live text at stop takes its place.\
 _Avoid_: final transcript, result
+
+**Correction**:\
+The optional repair of the final text by a language model with its context, the whole text and the term list: words
+misheard where the context makes the right one clear, the spelling of terms from the term list, punctuation, sentences a
+pause split, and filler sounds dropped. It never replaces a word heard right, rephrases, translates, adds or drops
+anything else. When it fails or runs past its time limit, the final text is inserted uncorrected.\
+_Avoid_: post-processing, cleanup, rewrite
 
 **Retry**:\
 Sending the recording of a dictation whose final text failed to the final server again, and inserting the final text it
@@ -52,6 +59,11 @@ _Avoid_: preview server, streaming server
 The existing transcription server that turns the whole recording, its silence trimmed, into the final text. Its address
 in the configuration is the final endpoint.\
 _Avoid_: Whisper server
+
+**Correction server**:\
+The existing chat server whose language model runs the correction. Its address in the configuration is the correction
+endpoint.\
+_Avoid_: LLM server
 
 ### Client
 

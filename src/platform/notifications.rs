@@ -22,7 +22,8 @@ const APP_NAME: &str = "copper-dictate";
 const RETRY: &str = "copper-dictate-retry";
 const RETRY_OFFER: &str =
     "The recording is kept: Retry, or `copper-dictate retry`, sends it again.";
-/// Notification servers show an answer of any length; the final server's is cut to this.
+/// Notification servers show a text of any length; the final server's answer and the reasons the
+/// live server or the correction failed are cut to this.
 const ANSWER_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +63,7 @@ trait Desktop: Send + 'static {
 }
 
 struct Notifications {
-    server: String,
+    server: Option<String>,
     commands: Sender<Command>,
 }
 
@@ -75,7 +76,7 @@ impl Notifier for Notifications {
         if matches!(failure, Failure::FinalServer { .. }) {
             self.send(Command::CloseRetry);
         }
-        self.send(Command::Show(failed(&self.server, failure)));
+        self.send(Command::Show(failed(self.server.as_deref(), failure)));
     }
 
     fn retrying(&self) {
@@ -104,12 +105,20 @@ impl Notifier for Notifications {
     fn kept(&self) {
         self.send(Command::Show(kept()));
     }
+
+    fn uncorrected(&self, reason: &str) {
+        self.send(Command::Show(uncorrected(reason)));
+    }
+
+    fn incomplete(&self, reason: &str) {
+        self.send(Command::Show(incomplete(reason)));
+    }
 }
 
 impl Notifications {
-    fn new(endpoint: &Uri, commands: Sender<Command>) -> Self {
+    fn new(endpoint: Option<&Uri>, commands: Sender<Command>) -> Self {
         Self {
-            server: server_name(endpoint),
+            server: endpoint.map(server_name),
             commands,
         }
     }
@@ -138,20 +147,24 @@ impl Notifier for NoNotifications {
     fn blank(&self) {}
 
     fn kept(&self) {}
+
+    fn uncorrected(&self, _reason: &str) {}
+
+    fn incomplete(&self, _reason: &str) {}
 }
 
 /// The notifications, and the retries their action asks for; without a session bus the
 /// daemon says so once and shows none.
 pub(crate) fn start(
     config: &NotificationConfig,
-    endpoint: &Uri,
+    endpoint: Option<&Uri>,
 ) -> (Box<dyn Notifier>, Receiver<()>) {
     start_with(config, endpoint, || zbus::block_on(Connection::session()))
 }
 
 fn start_with(
     config: &NotificationConfig,
-    endpoint: &Uri,
+    endpoint: Option<&Uri>,
     connect: impl FnOnce() -> zbus::Result<Connection>,
 ) -> (Box<dyn Notifier>, Receiver<()>) {
     let (retries, requested) = mpsc::channel();
@@ -217,10 +230,17 @@ fn refused(refusal: &Refusal) -> Message {
     message(summary, &body, false)
 }
 
-fn failed(server: &str, failure: &Failure) -> Message {
+fn failed(server: Option<&str>, failure: &Failure) -> Message {
     let body = match failure {
         Failure::Recording(reason) => format!("The recording failed: {reason}"),
         Failure::NoAudio => "The microphone delivered no audio, so nothing was sent.".to_owned(),
+        Failure::NoLiveText(None) => {
+            "The live server gave no text, so nothing was inserted.".to_owned()
+        }
+        Failure::NoLiveText(Some(reason)) => format!(
+            "The live server gave no text, so nothing was inserted: {}.",
+            cut(reason)
+        ),
         Failure::FinalServer { failure, kept } => {
             let reason = match failure {
                 ServerFailure::Unreachable(reason) => format!("cannot be reached: {reason}"),
@@ -238,7 +258,8 @@ fn failed(server: &str, failure: &Failure) -> Message {
                 Ok(()) => RETRY_OFFER.to_owned(),
                 Err(why) => format!("The recording could not be kept for a retry: {why}."),
             };
-            format!("The final server {server} {reason}. {retry}")
+            let server = server.map_or_else(String::new, |server| format!(" {server}"));
+            format!("The final server{server} {reason}. {retry}")
         }
     };
     message(
@@ -291,6 +312,28 @@ fn kept() -> Message {
         "Dictation kept for a retry",
         &format!("A dictation was kept for a retry before copper-dictate started. {RETRY_OFFER}"),
         true,
+    )
+}
+
+fn uncorrected(reason: &str) -> Message {
+    message(
+        "Final text not corrected",
+        &format!(
+            "The final text is as it was heard, without the correction: {}.",
+            cut(reason)
+        ),
+        false,
+    )
+}
+
+fn incomplete(reason: &str) -> Message {
+    message(
+        "Text may miss words",
+        &format!(
+            "The live server failed during the dictation, so the inserted text may miss words: {}.",
+            cut(reason)
+        ),
+        false,
     )
 }
 
@@ -515,7 +558,7 @@ mod tests {
                 move || run(desktop, &received, &shown)
             });
             Self {
-                notifications: Notifications::new(&endpoint(), commands),
+                notifications: Notifications::new(Some(&endpoint()), commands),
                 desktop,
                 shown,
             }
@@ -779,6 +822,74 @@ mod tests {
     }
 
     #[test]
+    fn a_text_left_uncorrected_is_notified_with_the_reason_and_without_the_retry() {
+        let shows = Shows::new();
+
+        shows
+            .notifications
+            .uncorrected("the correction server did not answer within 3000 ms");
+
+        let message = shows.messages(1).pop().unwrap();
+        assert_eq!(message.summary, "Final text not corrected");
+        assert_eq!(
+            message.body,
+            "The final text is as it was heard, without the correction: the correction server did \
+             not answer within 3000 ms."
+        );
+        assert!(!message.retry);
+    }
+
+    #[test]
+    fn a_live_server_that_gave_no_text_is_notified_without_the_retry() {
+        let shows = Shows::new();
+
+        shows.notifications.failed(&Failure::NoLiveText(None));
+        shows.notifications.failed(&Failure::NoLiveText(Some(
+            "it answered 500: down".to_owned(),
+        )));
+
+        let messages = shows.messages(2);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| (
+                    message.summary.as_str(),
+                    message.body.as_str(),
+                    message.retry
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "Dictation failed",
+                    "The live server gave no text, so nothing was inserted.",
+                    false
+                ),
+                (
+                    "Dictation failed",
+                    "The live server gave no text, so nothing was inserted: it answered 500: down.",
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_live_text_that_may_miss_words_is_notified_with_the_reason_and_without_the_retry() {
+        let shows = Shows::new();
+
+        shows.notifications.incomplete("it answered 500: down");
+
+        let message = shows.messages(1).pop().unwrap();
+        assert_eq!(message.summary, "Text may miss words");
+        assert_eq!(
+            message.body,
+            "The live server failed during the dictation, so the inserted text may miss words: it \
+             answered 500: down."
+        );
+        assert!(!message.retry);
+    }
+
+    #[test]
     fn a_long_answer_is_cut_short() {
         let message = Shows::new().failed(ServerFailure::Status {
             status: 500,
@@ -827,11 +938,14 @@ mod tests {
     fn with_the_notifications_turned_off_nothing_connects_to_the_desktop_or_asks_for_a_retry() {
         let connected = Cell::new(false);
 
-        let (_notifier, retries) =
-            start_with(&NotificationConfig { enabled: false }, &endpoint(), || {
+        let (_notifier, retries) = start_with(
+            &NotificationConfig { enabled: false },
+            Some(&endpoint()),
+            || {
                 connected.set(true);
                 Err(zbus::Error::Unsupported)
-            });
+            },
+        );
 
         assert!(!connected.get());
         assert_eq!(retries.try_recv(), Err(TryRecvError::Disconnected));

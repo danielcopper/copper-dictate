@@ -18,6 +18,30 @@ use crate::session::{
     Replacement, ServerFailure, Session, SpeechDetector, Stopped,
 };
 
+#[derive(Clone, Default)]
+pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    pub(crate) fn lines(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
@@ -166,8 +190,7 @@ impl FakeHttpServer {
         thread::spawn(move || {
             for reply in answers {
                 let (stream, _) = listener.accept().unwrap();
-                let request = answer(stream, &reply);
-                if sender.send(request).is_err() {
+                if answer(stream, &reply, &sender).is_err() {
                     return;
                 }
             }
@@ -176,9 +199,14 @@ impl FakeHttpServer {
     }
 }
 
-fn answer(stream: TcpStream, reply: &HttpAnswer) -> Request {
+/// Hands the request on before it answers, so a test that has the answer finds the request.
+fn answer(
+    stream: TcpStream,
+    reply: &HttpAnswer,
+    requests: &Sender<Request>,
+) -> Result<(), mpsc::SendError<Request>> {
     let mut reader = BufReader::new(stream);
-    let request = read_request(&mut reader);
+    requests.send(read_request(&mut reader))?;
     let mut stream = reader.into_inner();
     write!(
         stream,
@@ -193,7 +221,7 @@ fn answer(stream: TcpStream, reply: &HttpAnswer) -> Request {
     stream.write_all(b"\r\n").unwrap();
     stream.write_all(&reply.body).unwrap();
     stream.flush().unwrap();
-    request
+    Ok(())
 }
 
 pub(crate) fn read_request(reader: &mut impl BufRead) -> Request {
@@ -316,7 +344,6 @@ pub(crate) fn final_server_config(url: &str, api_key: Option<&str>) -> FinalServ
         endpoint: url.parse().unwrap(),
         model: "whisper-large-v3".to_owned(),
         api_key: api_key.map(|key| ApiKey::parse(key.as_bytes()).unwrap()),
-        vocabulary_prompt: None,
         answer_timeout: Duration::from_secs(30),
     }
 }
@@ -447,6 +474,10 @@ impl KeptRecording for FakeKeptRecording {
     fn discard(&self) {
         *self.kept.lock().unwrap() = None;
     }
+
+    fn place(&self) -> String {
+        "the fake's place".to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,6 +490,8 @@ pub(crate) enum Notice {
     NotCopied { reason: String, kept: bool },
     Blank,
     Kept,
+    Uncorrected(String),
+    Incomplete(String),
 }
 
 #[derive(Clone, Default)]
@@ -509,6 +542,20 @@ impl Notifier for FakeNotifier {
 
     fn kept(&self) {
         self.notices.lock().unwrap().push(Notice::Kept);
+    }
+
+    fn uncorrected(&self, reason: &str) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(Notice::Uncorrected(reason.to_owned()));
+    }
+
+    fn incomplete(&self, reason: &str) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(Notice::Incomplete(reason.to_owned()));
     }
 }
 
@@ -751,8 +798,9 @@ pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServ
     Parts {
         audio,
         speech_detector: Box::new(FakeSpeechDetector),
-        final_server,
+        final_server: Some(final_server),
         live_server: None,
+        correction: None,
         insertion: Box::new(FakeInsertion::default()),
         copying: Box::new(FakeInsertion::default()),
         kept: Box::new(FakeKeptRecording::default()),
