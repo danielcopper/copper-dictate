@@ -22,8 +22,8 @@ const APP_NAME: &str = "copper-dictate";
 const RETRY: &str = "copper-dictate-retry";
 const RETRY_OFFER: &str =
     "The recording is kept: Retry, or `copper-dictate retry`, sends it again.";
-/// Notification servers show a text of any length; a server's answer or a failure's reason is cut
-/// to this.
+/// Notification servers show a text of any length; the final server's answer and the reasons the
+/// live server or the correction failed are cut to this.
 const ANSWER_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

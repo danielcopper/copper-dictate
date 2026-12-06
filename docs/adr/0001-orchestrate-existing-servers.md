@@ -29,7 +29,8 @@ final server or the live server alone works: without a final server, the live te
 ## Considered options
 
 - **Orchestrate existing servers** (chosen). The client connects to the final server and the live server the user
-  configures; the final server can be an OpenAI-compatible transcription server the user already runs.
+  configures, and, optionally, the correction endpoint; the final server can be an OpenAI-compatible transcription
+  server the user already runs.
 - **A server of its own**, shipped with the client, serving both models. It would sit beside the transcription server a
   self-hoster already runs, a second Whisper next to the first, and copper-dictate would maintain the model serving
   itself.
@@ -39,8 +40,8 @@ final server or the live server alone works: without a final server, the live te
 
 ## Consequences
 
-- The client speaks the two servers' protocols and follows their changes. Its tests run against small local fake servers
-  that stand in for them; no CI test runs against real ones (#4, D13).
+- The client speaks the protocols of the servers it orchestrates and follows their changes. Its tests run against small
+  local fake servers that stand in for them; no CI test runs against real ones (#4, D13).
 - The client builds the vocabulary prompt from the term list and sends it with the final request, and sends the whole
   term list with the correction's request; the correction, then the replacement list, then the filter for a repeated
   last sentence run in the client, in that order (#44, D20).
