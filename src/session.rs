@@ -98,7 +98,25 @@ pub(crate) enum ServerFailure {
 /// Puts a final text at the cursor, which reaches it without control characters and never
 /// blank; returns at once and inserts on its own thread.
 pub(crate) trait Insertion: Send + Sync {
-    fn insert(&self, text: String);
+    /// A dictation started, whose final text may follow; returns at once.
+    fn prepare(&self);
+    fn insert(&self, text: String, unpasted: Unpasted);
+}
+
+/// Hears why the insertion held the paste key back and whether the text reached the clipboard
+/// instead.
+pub(crate) type Unpasted = Box<dyn FnOnce(NoPaste, Result<(), String>) + Send>;
+
+/// Why the insertion held the paste key back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoPaste {
+    /// A modifier key was still held this many seconds after the text came.
+    ModifierHeld { seconds: u64 },
+    /// The desktop had not said within this many seconds whether a modifier key is held.
+    NoAnswer { seconds: u64 },
+    /// The input emulation connected only once the text came, too late to know of a modifier
+    /// key held before.
+    KeysUnknown,
 }
 
 /// Puts a final text on the clipboard, where it stays until something else takes its place;
@@ -196,6 +214,9 @@ pub(crate) trait Notifier: Send + Sync {
     /// The live text inserted in the final text's place may miss words, as the live server
     /// failed on the way, with the reason.
     fn incomplete(&self, reason: &str);
+    /// The final text was not pasted, for this reason; it is on the clipboard, or not, with the
+    /// reason.
+    fn not_pasted(&self, why: NoPaste, copied: Result<(), &str>);
 }
 
 /// What the overlay shows of a dictation.
@@ -643,7 +664,7 @@ impl Session {
     /// Sends the kept recording to the final server again; a retry by command inserts its final
     /// text, one by the notification puts it on the clipboard. A transcript kept for the next
     /// toggle gives way to it.
-    pub(crate) fn retry(&self, by: RetryBy) -> Outcome {
+    pub(crate) fn retry(self: &Arc<Self>, by: RetryBy) -> Outcome {
         let mut shared = self.lock();
         let busy = match shared.state {
             State::Recording { .. } | State::AtLimit { .. } => Some(Busy::Recording),
@@ -797,6 +818,7 @@ impl Session {
                 shared.state = State::Recording { id, capture };
                 self.parts.overlay.show(OverlayEvent::Recording);
                 drop(shared);
+                self.parts.insertion.prepare();
                 let session = Arc::clone(self);
                 thread::spawn(move || session.watch_recording(id));
                 if self.parts.live_server.is_some() {
@@ -907,7 +929,7 @@ impl Session {
 
     /// Sends the recording and inserts its final text, unless a cancel discarded the
     /// dictation meanwhile; keeps what it sent when the final server failed.
-    fn transcribe(&self, id: u64, stopped: Result<Stopped, Failure>) -> Outcome {
+    fn transcribe(self: &Arc<Self>, id: u64, stopped: Result<Stopped, Failure>) -> Outcome {
         let answer = match (stopped, &self.parts.final_server) {
             (Ok(stopped), Some(final_server)) => self.final_text(final_server.as_ref(), stopped),
             (Ok(stopped), None) => self
@@ -928,7 +950,7 @@ impl Session {
     }
 
     /// `settle` runs under the lock, so a cancel cannot slip in between.
-    fn finish(&self, id: u64, settle: impl FnOnce() -> Transcript) -> Outcome {
+    fn finish(self: &Arc<Self>, id: u64, settle: impl FnOnce() -> Transcript) -> Outcome {
         let mut shared = self.lock();
         let transcription = match shared.state {
             State::Transcribing {
@@ -945,7 +967,16 @@ impl Session {
             && let Ok(final_text) = &transcript
             && let Some(text) = insertable(&final_text.text)
         {
-            self.parts.insertion.insert(text);
+            let session = Arc::clone(self);
+            self.parts.insertion.insert(
+                text,
+                Box::new(move |why, copied| {
+                    session
+                        .parts
+                        .notifier
+                        .not_pasted(why, copied.as_ref().map(|&()| ()).map_err(String::as_str));
+                }),
+            );
             inserted = true;
         }
         if transcription == Transcription::Dictation {
@@ -1177,10 +1208,10 @@ mod tests {
 
     use super::{
         AudioSource, Busy, Cancelled, Copying, Correction, EndedLive, Failure, FinalServer,
-        FinalText, KeptRecording, LiveRecording, LiveServer, LiveText, NoText, NotTranscribed,
-        Outcome, OverlayEvent, Parts, Recording, Refusal, Replacement, RetryBy, SHOWN_LIVE_TEXT,
-        SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Stopped, Transcript, countdown,
-        insertable, replaced, shown_end, without_repeated_last_sentence,
+        FinalText, KeptRecording, LiveRecording, LiveServer, LiveText, NoPaste, NoText,
+        NotTranscribed, Outcome, OverlayEvent, Parts, Recording, Refusal, Replacement, RetryBy,
+        SHOWN_LIVE_TEXT, SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Stopped,
+        Transcript, countdown, insertable, replaced, shown_end, without_repeated_last_sentence,
     };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
@@ -1263,6 +1294,81 @@ mod tests {
         assert_eq!(
             events.try_iter().collect::<Vec<_>>(),
             ["start", "stop", "start", "stop"]
+        );
+    }
+
+    #[test]
+    fn a_dictation_that_starts_gets_the_insertion_ready_for_its_final_text() {
+        let (microphone, _events) = FakeMicrophone::new(vec![7; 100]);
+        let insertion = FakeInsertion::default();
+        let prepared = insertion.prepared.clone();
+        let session = test_session_inserting(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("fine")])),
+            insertion,
+            Duration::from_secs(3600),
+        );
+
+        let before = *prepared.lock().unwrap();
+        session.toggle();
+        let started = *prepared.lock().unwrap();
+        session.toggle();
+
+        assert_eq!((before, started), (0, 1));
+        assert_eq!(*prepared.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_final_text_the_insertion_leaves_on_the_clipboard_is_notified_with_the_reason() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1]);
+        let held = NoPaste::ModifierHeld { seconds: 3 };
+        let watched = Watched::of_inserting(
+            FakeInsertion::not_pasting(held),
+            parts(
+                Box::new(microphone),
+                Box::new(FakeFinalServer::answering(&[Ok("held")])),
+            ),
+            Vec::new(),
+            NO_LIMIT,
+        );
+
+        watched.dictate();
+
+        assert_eq!(watched.inserted(), ["held"]);
+        assert_eq!(
+            watched.notices(),
+            [Notice::NotPasted {
+                why: held,
+                copied: Ok(())
+            }]
+        );
+    }
+
+    #[test]
+    fn a_retry_by_command_whose_final_text_the_insertion_leaves_on_the_clipboard_says_why() {
+        let (microphone, _events) = FakeMicrophone::new(vec![1, 2]);
+        let final_server = FakeFinalServer::answering(&[Err("connection refused"), Ok("back")]);
+        let kept = FakeKeptRecording::default();
+        let watched = Watched::keeping_inserting(
+            FakeInsertion::not_pasting(NoPaste::KeysUnknown),
+            Box::new(microphone),
+            Box::new(final_server),
+            &kept,
+        );
+        watched.dictate();
+
+        assert_eq!(watched.session.retry(RetryBy::Command), text("back"));
+
+        assert_eq!(
+            watched.notices(),
+            [
+                Notice::Failed(unreachable("connection refused")),
+                Notice::Retrying,
+                Notice::NotPasted {
+                    why: NoPaste::KeysUnknown,
+                    copied: Ok(())
+                },
+            ]
         );
     }
 

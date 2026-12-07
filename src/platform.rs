@@ -19,7 +19,7 @@ use rustix::event::{PollFd, Timespec, poll};
 use crate::config::InsertionConfig;
 use crate::daemon::overlay::OverlayProcess;
 use crate::log;
-use crate::session::{BoxError, Copying, Insertion, Overlay, OverlayEvent};
+use crate::session::{BoxError, Copying, Insertion, Overlay, OverlayEvent, Unpasted};
 use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
@@ -35,7 +35,9 @@ pub(crate) const PRINTING_OUTPUT: &str = "the output of a toggle or retry run wi
 struct NoInsertion(String);
 
 impl Insertion for NoInsertion {
-    fn insert(&self, _text: String) {}
+    fn prepare(&self) {}
+
+    fn insert(&self, _text: String, _unpasted: Unpasted) {}
 }
 
 impl Copying for NoInsertion {

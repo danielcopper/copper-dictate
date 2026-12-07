@@ -1,8 +1,11 @@
+use std::cell::Cell;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use reis::Interface;
 use reis::PendingRequestResult;
 use reis::ei::{self, connection::DisconnectReason, handshake::ContextType, keyboard::KeyState};
 use reis::event::{self, DeviceCapability, EiEvent, EiEventConverter};
@@ -56,6 +59,9 @@ pub(crate) struct Keyboard<P = zbus::Connection> {
     converter: EiEventConverter,
     device: Option<event::Device>,
     resumed: bool,
+    /// The modifier keys the whole seat holds down, as an xkb mask, which `KWin` reports.
+    depressed: u32,
+    synced: Rc<Cell<bool>>,
     sequence: u32,
     _portal: P,
 }
@@ -80,6 +86,8 @@ impl<P> Keyboard<P> {
             converter,
             device: None,
             resumed: false,
+            depressed: 0,
+            synced: Rc::new(Cell::new(true)),
             sequence: 0,
             _portal: portal,
         };
@@ -129,6 +137,29 @@ impl<P> Keyboard<P> {
         self.flush()
     }
 
+    /// Asks the compositor to answer once it has handled everything before, so that what it sent
+    /// before the answer, such as the modifier keys held, has arrived by [`Self::synced`].
+    pub(crate) fn request_sync(&mut self) -> Result<(), KeyboardError> {
+        let synced = Rc::new(Cell::new(false));
+        let callback = self.connection.connection().sync(ei::Callback::VERSION);
+        self.converter.add_callback_handler(callback, {
+            let synced = Rc::clone(&synced);
+            move |_| synced.set(true)
+        });
+        self.synced = synced;
+        self.flush()
+    }
+
+    pub(crate) fn synced(&self) -> bool {
+        self.synced.get()
+    }
+
+    /// Whether the seat holds a modifier key down. A lock turned on, such as Caps Lock, does not
+    /// count.
+    pub(crate) fn modifiers_held(&self) -> bool {
+        self.depressed != 0
+    }
+
     /// Presses and releases Shift+Insert, which pastes whatever the keyboard layout.
     pub(crate) fn paste(&mut self) -> Result<(), KeyboardError> {
         let device = self.device.as_ref().ok_or(KeyboardError::NoKeyboard)?;
@@ -164,16 +195,24 @@ impl<P> Keyboard<P> {
             {
                 self.device = Some(added.device);
                 self.resumed = false;
+                self.depressed = 0;
             }
             EiEvent::DeviceResumed(resumed) if self.device.as_ref() == Some(&resumed.device) => {
                 self.resumed = true;
             }
             EiEvent::DevicePaused(paused) if self.device.as_ref() == Some(&paused.device) => {
                 self.resumed = false;
+                self.depressed = 0;
             }
             EiEvent::DeviceRemoved(removed) if self.device.as_ref() == Some(&removed.device) => {
                 self.device = None;
                 self.resumed = false;
+                self.depressed = 0;
+            }
+            EiEvent::KeyboardModifiers(modifiers)
+                if self.device.as_ref() == Some(&modifiers.device) =>
+            {
+                self.depressed = modifiers.depressed;
             }
             EiEvent::Disconnected(disconnected) => return Err(lost(disconnected)),
             _ => {}
@@ -259,6 +298,11 @@ mod tests {
 
     use super::{Keyboard, KeyboardError, lost};
 
+    /// Mod4, where xkb's usual keymaps put Meta.
+    const META: u32 = 1 << 6;
+    /// Lock, Caps Lock's modifier.
+    const CAPS_LOCK: u32 = 1 << 1;
+
     fn next_request(context: &eis::Context) -> eis::Request {
         loop {
             if let Some(result) = context.pending_request() {
@@ -281,16 +325,35 @@ mod tests {
         }
     }
 
+    enum Step {
+        Modifiers {
+            depressed: u32,
+            locked: u32,
+        },
+        Pause,
+        Remove,
+        /// Holds the client's next sync request back until `AnswerSync`.
+        AwaitSync,
+        AnswerSync,
+    }
+
+    fn held(depressed: u32) -> Step {
+        Step::Modifiers {
+            depressed,
+            locked: 0,
+        }
+    }
+
     /// Adds its seat right after the handshake, so the client reads the handshake's answer and
-    /// the seat at once; the keyboard follows the client's bind.
-    fn compositor(socket: UnixStream) {
+    /// the seat at once; the keyboard follows the client's bind, and then the steps.
+    fn compositor(socket: UnixStream, steps: Vec<Step>) {
         let context = eis::Context::new(socket).unwrap();
         let mut converter = EisRequestConverter::new(&context, handshake(&context), 1);
         let seat = converter
             .handle()
             .add_seat(Some("seat"), DeviceCapability::Keyboard.into());
         context.flush().unwrap();
-        loop {
+        let device = loop {
             converter.handle_request(next_request(&context)).unwrap();
             if let Some(EisRequest::Bind(_)) = converter.next_request() {
                 let device = seat.add_device(
@@ -301,17 +364,134 @@ mod tests {
                 );
                 device.resumed();
                 context.flush().unwrap();
-                return;
+                break device;
             }
+        };
+        let keyboard: eis::Keyboard = device.interface().unwrap();
+        let mut sync = None;
+        for step in steps {
+            match step {
+                Step::Modifiers { depressed, locked } => {
+                    converter.handle().with_next_serial(|serial| {
+                        keyboard.modifiers(serial, depressed, locked, 0, 0);
+                    });
+                }
+                Step::Pause => device.paused(),
+                Step::Remove => device.remove(),
+                Step::AwaitSync => loop {
+                    let request = next_request(&context);
+                    if matches!(
+                        request,
+                        eis::Request::Connection(_, eis::connection::Request::Sync { .. })
+                    ) {
+                        sync = Some(request);
+                        break;
+                    }
+                    converter.handle_request(request).unwrap();
+                },
+                Step::AnswerSync => converter.handle_request(sync.take().unwrap()).unwrap(),
+            }
+            context.flush().unwrap();
+        }
+    }
+
+    fn connected(steps: Vec<Step>) -> (Keyboard<()>, thread::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let compositor = thread::spawn(move || compositor(server, steps));
+        (Keyboard::over(client, ()).unwrap(), compositor)
+    }
+
+    fn synced(keyboard: &mut Keyboard<()>) {
+        keyboard.request_sync().unwrap();
+        while !keyboard.synced() {
+            rustix::event::poll(&mut [PollFd::new(&keyboard.fd(), PollFlags::IN)], None).unwrap();
+            keyboard.dispatch().unwrap();
         }
     }
 
     #[test]
     fn a_seat_that_arrives_with_the_handshakes_answer_brings_the_keyboard() {
         let (client, server) = UnixStream::pair().unwrap();
-        let compositor = thread::spawn(move || compositor(server));
+        let compositor = thread::spawn(move || compositor(server, Vec::new()));
         let keyboard = Keyboard::over(client, ());
         assert!(keyboard.is_ok(), "{:?}", keyboard.err());
+        compositor.join().unwrap();
+    }
+
+    #[test]
+    fn a_modifier_the_compositor_reports_held_counts_until_it_reports_it_released() {
+        let (mut keyboard, compositor) = connected(vec![
+            Step::AwaitSync,
+            held(META),
+            Step::AnswerSync,
+            Step::AwaitSync,
+            held(0),
+            Step::AnswerSync,
+        ]);
+
+        synced(&mut keyboard);
+        let while_held = keyboard.modifiers_held();
+        synced(&mut keyboard);
+
+        assert!(while_held);
+        assert!(!keyboard.modifiers_held());
+        compositor.join().unwrap();
+    }
+
+    #[test]
+    fn caps_lock_turned_on_holds_no_modifier() {
+        let (mut keyboard, compositor) = connected(vec![
+            Step::AwaitSync,
+            Step::Modifiers {
+                depressed: 0,
+                locked: CAPS_LOCK,
+            },
+            Step::AnswerSync,
+        ]);
+
+        synced(&mut keyboard);
+
+        assert!(!keyboard.modifiers_held());
+        compositor.join().unwrap();
+    }
+
+    #[test]
+    fn a_paused_keyboard_forgets_the_modifiers_held_before() {
+        let (mut keyboard, compositor) = connected(vec![
+            Step::AwaitSync,
+            held(META),
+            Step::AnswerSync,
+            Step::AwaitSync,
+            Step::Pause,
+            Step::AnswerSync,
+        ]);
+
+        synced(&mut keyboard);
+        let before_the_pause = keyboard.modifiers_held();
+        synced(&mut keyboard);
+
+        assert!(before_the_pause);
+        assert!(!keyboard.modifiers_held());
+        compositor.join().unwrap();
+    }
+
+    #[test]
+    fn a_removed_keyboard_forgets_the_modifiers_held_before() {
+        let (mut keyboard, compositor) = connected(vec![
+            Step::AwaitSync,
+            held(META),
+            Step::AnswerSync,
+            Step::AwaitSync,
+            Step::Remove,
+            Step::AnswerSync,
+        ]);
+
+        synced(&mut keyboard);
+        let before_the_removal = keyboard.modifiers_held();
+        synced(&mut keyboard);
+
+        assert!(before_the_removal);
+        assert!(!keyboard.modifiers_held());
         compositor.join().unwrap();
     }
 

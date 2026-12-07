@@ -13,7 +13,7 @@ use zbus::{Connection, Proxy};
 use super::shortcuts::DESKTOP_ENTRY_NAME;
 use crate::config::NotificationConfig;
 use crate::log;
-use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
+use crate::session::{Busy, Failure, NoPaste, Notifier, Refusal, ServerFailure};
 
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
@@ -113,6 +113,10 @@ impl Notifier for Notifications {
     fn incomplete(&self, reason: &str) {
         self.send(Command::Show(incomplete(reason)));
     }
+
+    fn not_pasted(&self, why: NoPaste, copied: Result<(), &str>) {
+        self.send(Command::Show(not_pasted(why, copied)));
+    }
 }
 
 impl Notifications {
@@ -151,6 +155,8 @@ impl Notifier for NoNotifications {
     fn uncorrected(&self, _reason: &str) {}
 
     fn incomplete(&self, _reason: &str) {}
+
+    fn not_pasted(&self, _why: NoPaste, _copied: Result<(), &str>) {}
 }
 
 /// The notifications, and the retries their action asks for; without a session bus the
@@ -337,6 +343,34 @@ fn incomplete(reason: &str) -> Message {
     )
 }
 
+fn not_pasted(why: NoPaste, copied: Result<(), &str>) -> Message {
+    let why = match why {
+        NoPaste::ModifierHeld { seconds } => format!(
+            "A modifier key such as Meta was still held {seconds} seconds after the final text \
+             was ready, so it was not pasted"
+        ),
+        NoPaste::NoAnswer { seconds } => format!(
+            "The desktop did not say within {seconds} seconds whether a modifier key such as Meta \
+             was held, so the final text was not pasted"
+        ),
+        NoPaste::KeysUnknown => "Whether a modifier key such as Meta was held was unknown, as the \
+             remote control connected only once the final text was ready, so it was not pasted"
+            .to_owned(),
+    };
+    match copied {
+        Ok(()) => message(
+            "Final text not pasted",
+            &format!("{why}. It is on the clipboard: paste it with Ctrl+V."),
+            false,
+        ),
+        Err(reason) => message(
+            "Final text not inserted",
+            &format!("{why}, and it could not be put on the clipboard: {reason}."),
+            false,
+        ),
+    }
+}
+
 fn cut(answer: &str) -> String {
     match answer.char_indices().nth(ANSWER_LIMIT) {
         Some((end, _)) => format!("{}…", &answer[..end]),
@@ -496,7 +530,7 @@ mod tests {
     };
     use crate::config::NotificationConfig;
     use crate::platform::shortcuts::desktop_entry_path;
-    use crate::session::{Busy, Failure, Notifier, Refusal, ServerFailure};
+    use crate::session::{Busy, Failure, NoPaste, Notifier, Refusal, ServerFailure};
     use crate::test_support::wait_until;
 
     fn kept(failure: ServerFailure) -> Failure {
@@ -734,6 +768,62 @@ mod tests {
         );
         assert!(!message.retry);
         assert!(!shows.shown.offers_retry(102));
+    }
+
+    #[test]
+    fn a_text_not_pasted_says_why_and_where_it_is() {
+        let shows = Shows::new();
+        let seconds = 3;
+
+        shows
+            .notifications
+            .not_pasted(NoPaste::ModifierHeld { seconds }, Ok(()));
+        shows.notifications.not_pasted(
+            NoPaste::ModifierHeld { seconds },
+            Err("the compositor ended the clipboard device"),
+        );
+        shows
+            .notifications
+            .not_pasted(NoPaste::NoAnswer { seconds }, Ok(()));
+        shows.notifications.not_pasted(NoPaste::KeysUnknown, Ok(()));
+
+        let messages = shows.messages(4);
+        let summaries: Vec<_> = messages
+            .iter()
+            .map(|message| &message.summary[..])
+            .collect();
+        assert_eq!(
+            summaries,
+            [
+                "Final text not pasted",
+                "Final text not inserted",
+                "Final text not pasted",
+                "Final text not pasted"
+            ]
+        );
+        assert_eq!(
+            messages[0].body,
+            "A modifier key such as Meta was still held 3 seconds after the final text was ready, \
+             so it was not pasted. It is on the clipboard: paste it with Ctrl+V."
+        );
+        assert_eq!(
+            messages[1].body,
+            "A modifier key such as Meta was still held 3 seconds after the final text was ready, \
+             so it was not pasted, and it could not be put on the clipboard: the compositor ended \
+             the clipboard device."
+        );
+        assert_eq!(
+            messages[2].body,
+            "The desktop did not say within 3 seconds whether a modifier key such as Meta was \
+             held, so the final text was not pasted. It is on the clipboard: paste it with Ctrl+V."
+        );
+        assert_eq!(
+            messages[3].body,
+            "Whether a modifier key such as Meta was held was unknown, as the remote control \
+             connected only once the final text was ready, so it was not pasted. It is on the \
+             clipboard: paste it with Ctrl+V."
+        );
+        assert!(messages.iter().all(|message| !message.retry));
     }
 
     #[test]

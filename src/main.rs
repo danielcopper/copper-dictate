@@ -303,7 +303,8 @@ mod tests {
             | Notice::Blank
             | Notice::Kept
             | Notice::Uncorrected(_)
-            | Notice::Incomplete(_) => None,
+            | Notice::Incomplete(_)
+            | Notice::NotPasted { .. } => None,
         }
     }
 
