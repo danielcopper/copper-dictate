@@ -10,10 +10,11 @@ configuration, or discards a recording without speech; with a `[correction]` sec
 OpenAI-compatible chat endpoint corrects the text first, given the whole term list, and when it fails or runs past its
 time limit the text goes in uncorrected and a notification says why; the daemon applies the replacement list in the
 configuration to the text, keeps a repeated last sentence of it once, pastes the text at the cursor on KDE Plasma
-(Wayland), and a `toggle` run without `--no-print` also prints it; `copper-dictate cancel` discards the dictation, and
-at the recording limit the microphone stops and the dictation waits for one of the two. When the final server fails,
-nothing is inserted, the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `copper-dictate retry`
-sends it again; every failed dictation and refused `toggle` shows a desktop notification
+(Wayland) once no modifier key is held, or leaves it on the clipboard with a notification when one is still held 3 s
+after the text was ready, and a `toggle` run without `--no-print` also prints it; `copper-dictate cancel` discards the
+dictation, and at the recording limit the microphone stops and the dictation waits for one of the two. When the final
+server fails, nothing is inserted, the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and
+`copper-dictate retry` sends it again; every failed dictation and refused `toggle` shows a desktop notification
 (`org.freedesktop.Notifications`), the one of a failed final server with a Retry action when its recording is kept; the
 Retry action puts the final text on the clipboard instead of pasting it, as the click takes the focus, and says so, or
 offers the Retry action again when it cannot; a daemon that starts with a kept recording shows one with the Retry action

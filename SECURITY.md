@@ -83,9 +83,11 @@ copper-dictate runs as a daemon under your user and records from the default mic
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after
-  the paste key. Those previous contents (the types and the limit [the README](README.md#insertion-at-the-cursor) names)
-  stay in the daemon's memory, offered again, until another application sets that selection; contents marked for
-  password managers are neither kept nor offered again.
+  the paste key. When a modifier key is still held 3 seconds after the text was ready, no key is sent: the text is set
+  as the clipboard alone, without the Klipper mark, and stays there, as the Retry action's text does, until another
+  application sets the clipboard. Those previous contents (the types and the limit
+  [the README](README.md#insertion-at-the-cursor) names) stay in the daemon's memory, offered again, until another
+  application sets that selection; contents marked for password managers are neither kept nor offered again.
 - **Overlay** (KDE Plasma on Wayland): the daemon runs `copper-dictate overlay` as its child and writes to its standard
   input, a pipe only the two share, which step a dictation is at and, about 30 times a second while the microphone
   records, its loudness, and with the live preview on, the end of the live text: up to the last 400 characters of its
@@ -98,12 +100,15 @@ copper-dictate runs as a daemon under your user and records from the default mic
   Klipper mark, so Klipper's history keeps it as it keeps anything copied. A later insertion puts it back as the
   clipboard's previous contents.
 - **Remote control**: the paste key goes through the desktop's RemoteDesktop portal, over the session bus, as a session
-  that may emulate a keyboard while the daemon runs; the daemon sends Shift+Insert and no other key. Plasma shows no
-  "End" for this session in its tray: the remote control ends when the daemon stops. Started by the systemd user unit
-  `install-desktop` sets up, the daemon, and with it the remote control, lasts until the desktop session ends. With
-  "Allow restoring on future sessions", the portal's token lies in the state directory
-  [the README](README.md#insertion-at-the-cursor) names, a file and directory only your user can open; it lets a later
-  start open a session without asking. Without the file, the next start asks again. After the portal ended the session
-  itself (when it restarts, for one) or the permission was denied, the daemon deletes the file, so the next dictation
-  asks again, after a restart as well; a deletion that fails is said on stderr, and the file left behind may let the
-  daemon's next start restore the permission without asking.
+  that may emulate a keyboard while the daemon runs; the daemon sends Shift+Insert and no other key. Through that
+  session KWin reports the state of the modifier keys on the whole seat (Shift, Ctrl, Alt, Meta, the locks) and which
+  keyboard layout is active whenever it changes; the daemon keeps only which modifier keys are held, in memory, to wait
+  with the paste key until none is, and never sees which other keys are pressed. A dictation that starts while no
+  session is open opens one. Plasma shows no "End" for this session in its tray: the remote control ends when the daemon
+  stops. Started by the systemd user unit `install-desktop` sets up, the daemon, and with it the remote control, lasts
+  until the desktop session ends. With "Allow restoring on future sessions", the portal's token lies in the state
+  directory [the README](README.md#insertion-at-the-cursor) names, a file and directory only your user can open; it lets
+  a later start open a session without asking. Without the file, the next start asks again. After the portal ended the
+  session itself (when it restarts, for one) or the permission was denied, the daemon deletes the file, so the next
+  dictation asks again, after a restart as well; a deletion that fails is said on stderr, and the file left behind may
+  let the daemon's next start restore the permission without asking.

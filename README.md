@@ -49,7 +49,9 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   and its live text is inserted, corrected first when the correction is on; when the live server failed on speech no
   later window covered, a desktop notification says the text may miss words
 - **Insertion at the cursor on KDE Plasma (Wayland)** — the final text is pasted into the focused window through the
-  clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back
+  clipboard, so umlauts and every keyboard layout work, and the clipboard gets its previous content back; the paste
+  waits until you let go of the shortcut's Meta, and a text whose keys are still held after 3 seconds stays on the
+  clipboard and a desktop notification says so
 - **A retry instead of a lost dictation** — when the transcription server cannot be reached or answers with an error,
   nothing is inserted, a desktop notification names the server and the reason, and the recording is kept until
   `copper-dictate retry` or the notification's Retry action sends it again (the Retry action puts the text on the
@@ -250,24 +252,27 @@ transcription runs. Of these failures, only one of the final server offers a Ret
 is kept; when it could not be kept, the notification says why instead. Two notifications follow a text that did go in,
 at the cursor or, from the Retry action, on the clipboard: "Final text not corrected", when the correction failed or ran
 out of time, and "Text may miss words", when without a final server the live server failed on speech no later window
-held; each gives the reason. Clicking a notification moves the keyboard focus to it, so the Retry action does not
-insert: it sends the recording again and puts the final text, as an insertion would paste it, on the clipboard, a
-notification "Final text copied" says to paste it with Ctrl+V, and the kept recording is deleted. A final text that
-comes back blank is copied nowhere and deletes the recording too, and a notification "Retry gave no text" says so. When
-the text cannot be put on the clipboard, the daemon's log gives the reason, the recording is kept, and a notification
-"Final text not copied" says why and offers the Retry action again; when the recording is no longer kept by then (a
-newer failure replaced it, say), that notification says the text could not be kept either and offers no Retry action. A
-notification with the Retry action does not expire, so KDE Plasma keeps it with its action in the notification history
-once the popup is gone; it closes once its recording is retried, or at the next failure of the final server. Every
-notification names the desktop entry `install-desktop` writes, since Plasma keeps notifications without an installed
-desktop entry out of its history: they reach the history once `install-desktop` has run, and without that entry the
-Retry action stays in the popup only. Since Plasma removes the actions of a notification whose daemon stopped, a daemon
-that starts with a kept recording it can read shows a notification with the Retry action for it, and one with a kept
-recording it cannot read names the file and the reason only in its log. A recording without speech is no failure and
-shows none, and neither does a `retry` with nothing to retry, which the Retry action says in the daemon's log; when the
-Retry action finds a kept recording it cannot read, a notification names the file and the reason. `enabled = false` in
-`[notifications]` turns the notifications off; `retry` works all the same. Without a session bus, the daemon says at
-start that it cannot show notifications and dictates on; a notification the desktop does not take is named on stderr.
+held; each gives the reason. A final text that is not pasted because a modifier key was still held 3 seconds after it
+was ready stays on the clipboard, and a notification "Final text not pasted" says why and to paste it with Ctrl+V, or
+"Final text not inserted" when it could not be put on the clipboard either, with the reason. Clicking a notification
+moves the keyboard focus to it, so the Retry action does not insert: it sends the recording again and puts the final
+text, as an insertion would paste it, on the clipboard, a notification "Final text copied" says to paste it with Ctrl+V,
+and the kept recording is deleted. A final text that comes back blank is copied nowhere and deletes the recording too,
+and a notification "Retry gave no text" says so. When the text cannot be put on the clipboard, the daemon's log gives
+the reason, the recording is kept, and a notification "Final text not copied" says why and offers the Retry action
+again; when the recording is no longer kept by then (a newer failure replaced it, say), that notification says the text
+could not be kept either and offers no Retry action. A notification with the Retry action does not expire, so KDE Plasma
+keeps it with its action in the notification history once the popup is gone; it closes once its recording is retried, or
+at the next failure of the final server. Every notification names the desktop entry `install-desktop` writes, since
+Plasma keeps notifications without an installed desktop entry out of its history: they reach the history once
+`install-desktop` has run, and without that entry the Retry action stays in the popup only. Since Plasma removes the
+actions of a notification whose daemon stopped, a daemon that starts with a kept recording it can read shows a
+notification with the Retry action for it, and one with a kept recording it cannot read names the file and the reason
+only in its log. A recording without speech is no failure and shows none, and neither does a `retry` with nothing to
+retry, which the Retry action says in the daemon's log; when the Retry action finds a kept recording it cannot read, a
+notification names the file and the reason. `enabled = false` in `[notifications]` turns the notifications off; `retry`
+works all the same. Without a session bus, the daemon says at start that it cannot show notifications and dictates on; a
+notification the desktop does not take is named on stderr.
 
 ### Shortcuts and autostart
 
@@ -299,13 +304,18 @@ On KDE Plasma (Wayland), the daemon inserts the final text at the cursor of the 
 without `--no-print` still prints it. Line breaks in the text become spaces and other control characters are dropped, so
 a dictation never presses Enter or sends an escape sequence; a text of whitespace alone is not pasted. The daemon sets
 the text as the clipboard and the primary selection, marked so Klipper keeps no copy, and sends Shift+Insert, which
-pastes in terminals and in GUI text fields alike. It then puts back what the clipboard and the primary selection held
-before (text, HTML, file lists and one image type, up to 64 MiB per selection), 200 ms after the window read the text or
-after `restore_timeout_ms` when nothing read it. Contents a password manager marked are not kept, so that selection is
-left empty, and a selection another application set in the meantime is left as it is. Of the types it keeps, one that
-does not come back is named on stderr with the reason. The final text of a notification's Retry action is set as the
-clipboard alone and without that mark, so Klipper's history keeps it, and it stays there until another application sets
-the clipboard; a dictation in between puts it back like any previous contents.
+pastes in terminals and in GUI text fields alike. The key waits until the desktop reports no modifier key held (Shift,
+Ctrl, Alt, Meta and the like; Caps Lock or Num Lock turned on do not count): a text ready while you still hold the Meta
+of Meta+H would otherwise reach the window as Meta+Shift+Insert, which pastes nothing. When a modifier key is still held
+3 seconds after the text was ready, the daemon does not paste: it sets the text as the clipboard alone, without the
+Klipper mark, leaves it there instead of putting the previous contents back, and a notification says so. It then puts
+back what the clipboard and the primary selection held before (text, HTML, file lists and one image type, up to 64 MiB
+per selection), 200 ms after the window read the text or after `restore_timeout_ms` when nothing read it. Contents a
+password manager marked are not kept, so that selection is left empty, and a selection another application set in the
+meantime is left as it is. Of the types it keeps, one that does not come back is named on stderr with the reason. The
+final text of a notification's Retry action is set as the clipboard alone and without that mark, so Klipper's history
+keeps it, and it stays there until another application sets the clipboard; a dictation in between puts it back like any
+previous contents.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon
@@ -317,10 +327,11 @@ final text that ends while the daemon's first remote-control session starts is n
 Retry action during that start is copied once the start is done. When one insertion fails, the daemon puts the previous
 contents back where it can, says on stderr what failed and whether the paste key had been sent (then the text may be at
 the cursor all the same), and tries again with the next dictation. If the remote-control session has ended, that
-dictation opens a new one with the saved token. Plasma shows no "End" for this session in its tray: the remote control
-ends when the daemon stops. After the portal ended the session itself (when it restarts, for one) or the permission was
-denied, also at the daemon's start, the daemon deletes the token, so the next dictation shows the dialog again, after a
-restart of the daemon as well.
+dictation opens a new one with the saved token as it starts, since the desktop reports a modifier key only when it
+changes, and a session opened at the paste would not know of the Meta still held. Plasma shows no "End" for this session
+in its tray: the remote control ends when the daemon stops. After the portal ended the session itself (when it restarts,
+for one) or the permission was denied, also at the daemon's start, the daemon deletes the token, so the next dictation
+shows the dialog again, after a restart of the daemon as well.
 
 ### Overlay
 
