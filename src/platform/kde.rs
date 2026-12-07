@@ -302,7 +302,8 @@ impl<D: Desktop> Worker<D> {
             self.forget_what_failed(&error);
             log::eprint(format_args!(
                 "the insertion at the cursor did not start for this dictation: {error}; its final \
-                 text is not pasted, only put on the clipboard"
+                 text is not pasted, and goes on the clipboard only if the insertion connects at the \
+                 final text"
             ));
         }
     }
