@@ -14,8 +14,8 @@ use crate::audio::microphone;
 use crate::config::{ApiKey, FinalServerConfig, LiveServerConfig, LiveServerKind};
 use crate::session::{
     AudioSource, BoxError, Capture, Copying, Failure, FinalServer, Insertion, KeptRecording,
-    NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
-    Replacement, ServerFailure, Session, SpeechDetector, Stopped,
+    NoPaste, NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
+    Replacement, ServerFailure, Session, SpeechDetector, Stopped, Unpasted,
 };
 
 #[derive(Clone, Default)]
@@ -409,13 +409,15 @@ impl FinalServer for FakeFinalServer {
 }
 
 /// Takes every final text it inserts or copies; copies each unless made with
-/// [`FakeInsertion::not_copying`].
+/// [`FakeInsertion::not_copying`], and says each inserted one is on the clipboard instead when
+/// made with [`FakeInsertion::not_pasting`].
 #[derive(Clone, Default)]
 pub(crate) struct FakeInsertion {
     pub(crate) prepared: Arc<Mutex<usize>>,
     pub(crate) inserted: Arc<Mutex<Vec<String>>>,
     copied: Arc<Mutex<Vec<String>>>,
     not_copying: bool,
+    not_pasting: Option<NoPaste>,
 }
 
 impl FakeInsertion {
@@ -427,6 +429,13 @@ impl FakeInsertion {
             ..Self::default()
         }
     }
+
+    pub(crate) fn not_pasting(why: NoPaste) -> Self {
+        Self {
+            not_pasting: Some(why),
+            ..Self::default()
+        }
+    }
 }
 
 impl Insertion for FakeInsertion {
@@ -434,8 +443,11 @@ impl Insertion for FakeInsertion {
         *self.prepared.lock().unwrap() += 1;
     }
 
-    fn insert(&self, text: String) {
+    fn insert(&self, text: String, unpasted: Unpasted) {
         self.inserted.lock().unwrap().push(text);
+        if let Some(why) = self.not_pasting {
+            unpasted(why, Ok(()));
+        }
     }
 }
 
@@ -500,8 +512,8 @@ pub(crate) enum Notice {
     Kept,
     Uncorrected(String),
     Incomplete(String),
-    ModifiersHeld {
-        seconds: u64,
+    NotPasted {
+        why: NoPaste,
         copied: Result<(), String>,
     },
 }
@@ -570,9 +582,9 @@ impl Notifier for FakeNotifier {
             .push(Notice::Incomplete(reason.to_owned()));
     }
 
-    fn modifiers_held(&self, seconds: u64, copied: Result<(), &str>) {
-        self.notices.lock().unwrap().push(Notice::ModifiersHeld {
-            seconds,
+    fn not_pasted(&self, why: NoPaste, copied: Result<(), &str>) {
+        self.notices.lock().unwrap().push(Notice::NotPasted {
+            why,
             copied: copied.map_err(str::to_owned),
         });
     }
@@ -719,20 +731,20 @@ pub(crate) struct Watched {
 
 impl Watched {
     pub(crate) fn build(
-        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Arc<dyn Notifier>) -> Arc<Session>,
+        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
     ) -> Self {
         Self::inserting_with(FakeInsertion::default(), build)
     }
 
     fn inserting_with(
         insertion: FakeInsertion,
-        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Arc<dyn Notifier>) -> Arc<Session>,
+        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
     ) -> Self {
         let notifier = FakeNotifier::default();
         let session = build(
             Box::new(insertion.clone()),
             Box::new(insertion.clone()),
-            Arc::new(notifier.clone()),
+            Box::new(notifier.clone()),
         );
         Self {
             session,
@@ -823,7 +835,7 @@ pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServ
         insertion: Box::new(FakeInsertion::default()),
         copying: Box::new(FakeInsertion::default()),
         kept: Box::new(FakeKeptRecording::default()),
-        notifier: Arc::new(FakeNotifier::default()),
+        notifier: Box::new(FakeNotifier::default()),
         overlay: Box::new(FakeOverlay::default()),
     }
 }

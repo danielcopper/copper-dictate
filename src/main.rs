@@ -125,11 +125,11 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     let config = config::load(&config::path(env)?, env)?;
     let socket = protocol::socket_path(env)?;
     let listener = daemon::bind(&socket)?;
+    let (insertion, copying) = platform::insertion(env, &config.insertion);
     let (notifier, retries) = platform::notifications(
         &config.notifications,
         config.final_server.as_ref().map(|server| &server.endpoint),
     );
-    let (insertion, copying) = platform::insertion(env, &config.insertion, Arc::clone(&notifier));
     let overlay = platform::overlay(env, std::env::current_exe());
     let session = session(
         config,
@@ -171,7 +171,7 @@ fn session(
     insertion: Box<dyn Insertion>,
     copying: Box<dyn Copying>,
     kept: Box<dyn KeptRecording>,
-    notifier: Arc<dyn Notifier>,
+    notifier: Box<dyn Notifier>,
     overlay: Box<dyn Overlay>,
 ) -> Arc<Session> {
     let session = Session::new(
@@ -242,7 +242,7 @@ mod tests {
             Box::new(FakeInsertion::default()),
             Box::new(FakeInsertion::default()),
             Box::new(FakeKeptRecording::default()),
-            Arc::new(FakeNotifier::default()),
+            Box::new(FakeNotifier::default()),
             Box::new(FakeOverlay::default()),
         )
     }
@@ -304,7 +304,7 @@ mod tests {
             | Notice::Kept
             | Notice::Uncorrected(_)
             | Notice::Incomplete(_)
-            | Notice::ModifiersHeld { .. } => None,
+            | Notice::NotPasted { .. } => None,
         }
     }
 
@@ -376,7 +376,7 @@ mod tests {
                 Box::new(insertion.clone()),
                 Box::new(FakeInsertion::default()),
                 Box::new(FakeKeptRecording::default()),
-                Arc::new(FakeNotifier::default()),
+                Box::new(FakeNotifier::default()),
                 Box::new(OverlayProcess::start(overlay)),
             );
 
@@ -543,7 +543,7 @@ mod tests {
             Box::new(insertion.clone()),
             Box::new(FakeInsertion::default()),
             Box::new(FakeKeptRecording::default()),
-            Arc::new(FakeNotifier::default()),
+            Box::new(FakeNotifier::default()),
             Box::new(overlay.clone()),
         );
         (session, insertion, overlay, events)

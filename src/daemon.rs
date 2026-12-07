@@ -128,7 +128,7 @@ fn went_away(request: &Request, transcript: Transcript, session: &Session) -> St
     }
 }
 
-pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Session, out: &mut dyn Write) {
+pub(crate) fn serve_retries(retries: &Receiver<()>, session: &Arc<Session>, out: &mut dyn Write) {
     for () in retries {
         if let Some(logged) = logged_after_an_action_retry(session.retry(RetryBy::Notification)) {
             let _ = log::write(out, format_args!("the notification's retry {logged}"));
@@ -1011,7 +1011,7 @@ mod tests {
         );
     }
 
-    fn logged_by_an_action_retry(session: &Session) -> String {
+    fn logged_by_an_action_retry(session: &Arc<Session>) -> String {
         let (retries, requested) = std::sync::mpsc::channel();
         retries.send(()).unwrap();
         drop(retries);

@@ -139,7 +139,7 @@ impl<P> Keyboard<P> {
 
     /// Asks the compositor to answer once it has handled everything before, so that what it sent
     /// before the answer, such as the modifier keys held, has arrived by [`Self::synced`].
-    pub(crate) fn sync(&mut self) -> Result<(), KeyboardError> {
+    pub(crate) fn request_sync(&mut self) -> Result<(), KeyboardError> {
         let synced = Rc::new(Cell::new(false));
         let callback = self.connection.connection().sync(ei::Callback::VERSION);
         self.converter.add_callback_handler(callback, {
@@ -154,7 +154,8 @@ impl<P> Keyboard<P> {
         self.synced.get()
     }
 
-    /// Whether the seat holds a modifier key down; locks such as Caps Lock do not count.
+    /// Whether the seat holds a modifier key down. A lock turned on, such as Caps Lock, does not
+    /// count.
     pub(crate) fn modifiers_held(&self) -> bool {
         self.depressed != 0
     }
@@ -330,6 +331,7 @@ mod tests {
             locked: u32,
         },
         Pause,
+        Remove,
         /// Holds the client's next sync request back until `AnswerSync`.
         AwaitSync,
         AnswerSync,
@@ -375,6 +377,7 @@ mod tests {
                     });
                 }
                 Step::Pause => device.paused(),
+                Step::Remove => device.remove(),
                 Step::AwaitSync => loop {
                     let request = next_request(&context);
                     if matches!(
@@ -399,7 +402,7 @@ mod tests {
     }
 
     fn synced(keyboard: &mut Keyboard<()>) {
-        keyboard.sync().unwrap();
+        keyboard.request_sync().unwrap();
         while !keyboard.synced() {
             rustix::event::poll(&mut [PollFd::new(&keyboard.fd(), PollFlags::IN)], None).unwrap();
             keyboard.dispatch().unwrap();
@@ -468,6 +471,26 @@ mod tests {
         synced(&mut keyboard);
 
         assert!(before_the_pause);
+        assert!(!keyboard.modifiers_held());
+        compositor.join().unwrap();
+    }
+
+    #[test]
+    fn a_removed_keyboard_forgets_the_modifiers_held_before() {
+        let (mut keyboard, compositor) = connected(vec![
+            Step::AwaitSync,
+            held(META),
+            Step::AnswerSync,
+            Step::AwaitSync,
+            Step::Remove,
+            Step::AnswerSync,
+        ]);
+
+        synced(&mut keyboard);
+        let before_the_removal = keyboard.modifiers_held();
+        synced(&mut keyboard);
+
+        assert!(before_the_removal);
         assert!(!keyboard.modifiers_held());
         compositor.join().unwrap();
     }

@@ -559,9 +559,9 @@ fn without_a_session_bus_the_daemon_starts_and_says_it_cannot_show_notifications
 
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(
-        lines.iter().any(|line| line.starts_with(
+        lines[1].starts_with(
             "copper-dictate: cannot show desktop notifications: the session bus cannot be reached: "
-        )),
+        ),
         "{lines:?}"
     );
 }
