@@ -412,6 +412,7 @@ impl FinalServer for FakeFinalServer {
 /// [`FakeInsertion::not_copying`].
 #[derive(Clone, Default)]
 pub(crate) struct FakeInsertion {
+    pub(crate) prepared: Arc<Mutex<usize>>,
     pub(crate) inserted: Arc<Mutex<Vec<String>>>,
     copied: Arc<Mutex<Vec<String>>>,
     not_copying: bool,
@@ -429,6 +430,10 @@ impl FakeInsertion {
 }
 
 impl Insertion for FakeInsertion {
+    fn prepare(&self) {
+        *self.prepared.lock().unwrap() += 1;
+    }
+
     fn insert(&self, text: String) {
         self.inserted.lock().unwrap().push(text);
     }
@@ -487,11 +492,18 @@ pub(crate) enum Notice {
     Retrying,
     Unreadable(String),
     Copied,
-    NotCopied { reason: String, kept: bool },
+    NotCopied {
+        reason: String,
+        kept: bool,
+    },
     Blank,
     Kept,
     Uncorrected(String),
     Incomplete(String),
+    ModifiersHeld {
+        seconds: u64,
+        copied: Result<(), String>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -556,6 +568,13 @@ impl Notifier for FakeNotifier {
             .lock()
             .unwrap()
             .push(Notice::Incomplete(reason.to_owned()));
+    }
+
+    fn modifiers_held(&self, seconds: u64, copied: Result<(), &str>) {
+        self.notices.lock().unwrap().push(Notice::ModifiersHeld {
+            seconds,
+            copied: copied.map_err(str::to_owned),
+        });
     }
 }
 
@@ -700,20 +719,20 @@ pub(crate) struct Watched {
 
 impl Watched {
     pub(crate) fn build(
-        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
+        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Arc<dyn Notifier>) -> Arc<Session>,
     ) -> Self {
         Self::inserting_with(FakeInsertion::default(), build)
     }
 
     fn inserting_with(
         insertion: FakeInsertion,
-        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
+        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Arc<dyn Notifier>) -> Arc<Session>,
     ) -> Self {
         let notifier = FakeNotifier::default();
         let session = build(
             Box::new(insertion.clone()),
             Box::new(insertion.clone()),
-            Box::new(notifier.clone()),
+            Arc::new(notifier.clone()),
         );
         Self {
             session,
@@ -804,7 +823,7 @@ pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServ
         insertion: Box::new(FakeInsertion::default()),
         copying: Box::new(FakeInsertion::default()),
         kept: Box::new(FakeKeptRecording::default()),
-        notifier: Box::new(FakeNotifier::default()),
+        notifier: Arc::new(FakeNotifier::default()),
         overlay: Box::new(FakeOverlay::default()),
     }
 }

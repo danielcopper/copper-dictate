@@ -98,6 +98,8 @@ pub(crate) enum ServerFailure {
 /// Puts a final text at the cursor, which reaches it without control characters and never
 /// blank; returns at once and inserts on its own thread.
 pub(crate) trait Insertion: Send + Sync {
+    /// A dictation started, whose final text may follow; returns at once.
+    fn prepare(&self);
     fn insert(&self, text: String);
 }
 
@@ -196,6 +198,9 @@ pub(crate) trait Notifier: Send + Sync {
     /// The live text inserted in the final text's place may miss words, as the live server
     /// failed on the way, with the reason.
     fn incomplete(&self, reason: &str);
+    /// The final text was not pasted, as a modifier key was still held `seconds` after it came;
+    /// it is on the clipboard, or not, with the reason.
+    fn modifiers_held(&self, seconds: u64, copied: Result<(), &str>);
 }
 
 /// What the overlay shows of a dictation.
@@ -568,7 +573,7 @@ pub(crate) struct Parts {
     pub(crate) insertion: Box<dyn Insertion>,
     pub(crate) copying: Box<dyn Copying>,
     pub(crate) kept: Box<dyn KeptRecording>,
-    pub(crate) notifier: Box<dyn Notifier>,
+    pub(crate) notifier: Arc<dyn Notifier>,
     pub(crate) overlay: Box<dyn Overlay>,
 }
 
@@ -797,6 +802,7 @@ impl Session {
                 shared.state = State::Recording { id, capture };
                 self.parts.overlay.show(OverlayEvent::Recording);
                 drop(shared);
+                self.parts.insertion.prepare();
                 let session = Arc::clone(self);
                 thread::spawn(move || session.watch_recording(id));
                 if self.parts.live_server.is_some() {
@@ -1264,6 +1270,27 @@ mod tests {
             events.try_iter().collect::<Vec<_>>(),
             ["start", "stop", "start", "stop"]
         );
+    }
+
+    #[test]
+    fn a_dictation_that_starts_gets_the_insertion_ready_for_its_final_text() {
+        let (microphone, _events) = FakeMicrophone::new(vec![7; 100]);
+        let insertion = FakeInsertion::default();
+        let prepared = insertion.prepared.clone();
+        let session = test_session_inserting(
+            Box::new(microphone),
+            Box::new(FakeFinalServer::answering(&[Ok("fine")])),
+            insertion,
+            Duration::from_secs(3600),
+        );
+
+        let before = *prepared.lock().unwrap();
+        session.toggle();
+        let started = *prepared.lock().unwrap();
+        session.toggle();
+
+        assert_eq!((before, started), (0, 1));
+        assert_eq!(*prepared.lock().unwrap(), 1);
     }
 
     #[test]

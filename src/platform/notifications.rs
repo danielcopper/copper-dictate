@@ -113,6 +113,10 @@ impl Notifier for Notifications {
     fn incomplete(&self, reason: &str) {
         self.send(Command::Show(incomplete(reason)));
     }
+
+    fn modifiers_held(&self, seconds: u64, copied: Result<(), &str>) {
+        self.send(Command::Show(modifiers_held(seconds, copied)));
+    }
 }
 
 impl Notifications {
@@ -151,6 +155,8 @@ impl Notifier for NoNotifications {
     fn uncorrected(&self, _reason: &str) {}
 
     fn incomplete(&self, _reason: &str) {}
+
+    fn modifiers_held(&self, _seconds: u64, _copied: Result<(), &str>) {}
 }
 
 /// The notifications, and the retries their action asks for; without a session bus the
@@ -158,7 +164,7 @@ impl Notifier for NoNotifications {
 pub(crate) fn start(
     config: &NotificationConfig,
     endpoint: Option<&Uri>,
-) -> (Box<dyn Notifier>, Receiver<()>) {
+) -> (Arc<dyn Notifier>, Receiver<()>) {
     start_with(config, endpoint, || zbus::block_on(Connection::session()))
 }
 
@@ -166,10 +172,10 @@ fn start_with(
     config: &NotificationConfig,
     endpoint: Option<&Uri>,
     connect: impl FnOnce() -> zbus::Result<Connection>,
-) -> (Box<dyn Notifier>, Receiver<()>) {
+) -> (Arc<dyn Notifier>, Receiver<()>) {
     let (retries, requested) = mpsc::channel();
     if !config.enabled {
-        return (Box::new(NoNotifications), requested);
+        return (Arc::new(NoNotifications), requested);
     }
     match connect() {
         Ok(connection) => {
@@ -183,13 +189,13 @@ fn start_with(
             spawn("notifications", move || {
                 run(Bus { connection }, &received, &shown);
             });
-            (Box::new(Notifications::new(endpoint, commands)), requested)
+            (Arc::new(Notifications::new(endpoint, commands)), requested)
         }
         Err(error) => {
             log::eprint(format_args!(
                 "cannot show desktop notifications: the session bus cannot be reached: {error}"
             ));
-            (Box::new(NoNotifications), requested)
+            (Arc::new(NoNotifications), requested)
         }
     }
 }
@@ -335,6 +341,25 @@ fn incomplete(reason: &str) -> Message {
         ),
         false,
     )
+}
+
+fn modifiers_held(seconds: u64, copied: Result<(), &str>) -> Message {
+    let held = format!(
+        "A modifier key such as Meta was still held {seconds} seconds after the final text was \
+         ready, so it was not pasted"
+    );
+    match copied {
+        Ok(()) => message(
+            "Final text not pasted",
+            &format!("{held}. It is on the clipboard: paste it with Ctrl+V."),
+            false,
+        ),
+        Err(reason) => message(
+            "Final text not inserted",
+            &format!("{held}, and it could not be put on the clipboard: {reason}."),
+            false,
+        ),
+    }
 }
 
 fn cut(answer: &str) -> String {
@@ -734,6 +759,32 @@ mod tests {
         );
         assert!(!message.retry);
         assert!(!shows.shown.offers_retry(102));
+    }
+
+    #[test]
+    fn a_text_not_pasted_for_a_held_modifier_says_why_and_where_it_is() {
+        let shows = Shows::new();
+
+        shows.notifications.modifiers_held(3, Ok(()));
+        shows
+            .notifications
+            .modifiers_held(3, Err("the compositor ended the clipboard device"));
+
+        let messages = shows.messages(2);
+        assert_eq!(messages[0].summary, "Final text not pasted");
+        assert_eq!(
+            messages[0].body,
+            "A modifier key such as Meta was still held 3 seconds after the final text was ready, \
+             so it was not pasted. It is on the clipboard: paste it with Ctrl+V."
+        );
+        assert_eq!(messages[1].summary, "Final text not inserted");
+        assert_eq!(
+            messages[1].body,
+            "A modifier key such as Meta was still held 3 seconds after the final text was ready, \
+             so it was not pasted, and it could not be put on the clipboard: the compositor ended \
+             the clipboard device."
+        );
+        assert!(messages.iter().all(|message| !message.retry));
     }
 
     #[test]

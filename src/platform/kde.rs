@@ -15,7 +15,7 @@ use crate::platform::contents::{self, Previous, RestoreClock, Snapshot};
 use crate::platform::data_control::{Clipboard, ClipboardError, Incoming, SELECTIONS, Selection};
 use crate::platform::keyboard::{Keyboard, KeyboardError};
 use crate::platform::remote_desktop::{self, PortalError, RemoteDesktop, Started};
-use crate::session::{Copying, Insertion};
+use crate::session::{Copying, Insertion, Notifier};
 use crate::xdg;
 
 #[derive(Debug, Error)]
@@ -57,11 +57,27 @@ enum Trouble {
     AfterTheKey(PasteError),
     #[error("the {0}'s previous contents do not come back after the insertion: {1}")]
     NotRestored(Selection, ClipboardError),
+    #[error(
+        "a modifier key is still held {seconds} s after this final text came, so it is not pasted \
+         and stays on the clipboard",
+        seconds = MODIFIERS_WAIT.as_secs()
+    )]
+    Held,
+    #[error(
+        "a modifier key is still held {seconds} s after this final text came, so it is not pasted, \
+         and it cannot go on the clipboard: {0}; it reaches only {output}",
+        seconds = MODIFIERS_WAIT.as_secs(),
+        output = platform::PRINTING_OUTPUT
+    )]
+    HeldNotCopied(ClipboardError),
 }
+
+const MODIFIERS_WAIT: Duration = Duration::from_secs(3);
 
 const STOPPED: &str = "the insertion at the cursor has stopped; the daemon's log says why";
 
 enum Job {
+    Prepare,
     Paste(String),
     Copy(String, Sender<Result<(), String>>),
 }
@@ -87,6 +103,10 @@ impl Paste {
 }
 
 impl Insertion for Paste {
+    fn prepare(&self) {
+        self.send(Job::Prepare);
+    }
+
     fn insert(&self, text: String) {
         self.send(Job::Paste(text));
     }
@@ -102,7 +122,11 @@ impl Copying for Paste {
 
 /// Sets the insertion up on a thread of its own, since the portal may wait for the user's
 /// permission.
-pub(crate) fn start(config: &InsertionConfig, token_file: Option<PathBuf>) -> io::Result<Paste> {
+pub(crate) fn start(
+    config: &InsertionConfig,
+    token_file: Option<PathBuf>,
+    notifier: Arc<dyn Notifier>,
+) -> io::Result<Paste> {
     let restore_timeout = config.restore_timeout;
     let (woken, wake) = io::pipe()?;
     let desktop = Kde {
@@ -113,7 +137,7 @@ pub(crate) fn start(config: &InsertionConfig, token_file: Option<PathBuf>) -> io
     thread::Builder::new()
         .name("insertion".to_owned())
         .spawn(move || {
-            let worker = Worker::new(desktop, restore_timeout, token_file);
+            let worker = Worker::new(desktop, restore_timeout, token_file, notifier);
             run(worker, &received);
         })?;
     Ok(Paste {
@@ -139,6 +163,7 @@ fn run<D: Desktop>(mut worker: Worker<D>, jobs: &Receiver<Job>) {
     let mut missed = 0;
     for job in jobs.try_iter() {
         match job {
+            Job::Prepare => {}
             Job::Paste(_) => missed += 1,
             Job::Copy(text, copied) => worker.copy(&text, &copied),
         }
@@ -161,6 +186,7 @@ fn run<D: Desktop>(mut worker: Worker<D>, jobs: &Receiver<Job>) {
         }
         for job in jobs.try_iter() {
             match job {
+                Job::Prepare => worker.prepare(),
                 Job::Paste(text) => {
                     for trouble in worker.insert(&text) {
                         log::eprint(format_args!("{trouble}"));
@@ -187,6 +213,9 @@ trait Selections {
 
 trait PasteKey {
     fn press(&mut self) -> Result<(), KeyboardError>;
+    fn sync(&mut self) -> Result<(), KeyboardError>;
+    fn synced(&self) -> bool;
+    fn modifiers_held(&self) -> bool;
 }
 
 type Answer<S> = Receiver<Result<Started<S>, PortalError>>;
@@ -217,19 +246,44 @@ trait Desktop {
 struct Worker<D: Desktop> {
     desktop: D,
     restore_timeout: Duration,
+    modifiers_wait: Duration,
     token: SavedToken,
     clipboard: Option<D::Clipboard>,
     keyboard: Option<D::Keyboard>,
+    notifier: Arc<dyn Notifier>,
 }
 
 impl<D: Desktop> Worker<D> {
-    fn new(desktop: D, restore_timeout: Duration, token_file: Option<PathBuf>) -> Self {
+    fn new(
+        desktop: D,
+        restore_timeout: Duration,
+        token_file: Option<PathBuf>,
+        notifier: Arc<dyn Notifier>,
+    ) -> Self {
         Self {
             desktop,
             restore_timeout,
+            modifiers_wait: MODIFIERS_WAIT,
             token: SavedToken::read(token_file),
             clipboard: None,
             keyboard: None,
+            notifier,
+        }
+    }
+
+    /// Connects the keyboard when a dictation starts, unless it is connected: the compositor
+    /// reports a modifier key only when it changes, so a keyboard connected at the paste misses
+    /// the one still held from the shortcut that stopped the dictation.
+    fn prepare(&mut self) {
+        if self.keyboard.is_some() {
+            return;
+        }
+        if let Some(error) = self.open().err() {
+            self.forget_what_failed(&error);
+            log::eprint(format_args!(
+                "the insertion at the cursor did not start for this dictation: {error}; its final \
+                 text tries again"
+            ));
         }
     }
 
@@ -249,10 +303,10 @@ impl<D: Desktop> Worker<D> {
     }
 
     fn insert(&mut self, text: &str) -> Vec<Trouble> {
-        let timeout = self.restore_timeout;
+        let timeouts = (self.modifiers_wait, self.restore_timeout);
         let troubles = match self.open() {
             Ok((desktop, clipboard, keyboard)) => {
-                paste(desktop, clipboard, keyboard, text, timeout)
+                paste(desktop, clipboard, keyboard, text, timeouts)
             }
             Err(error) => vec![Trouble::NotPasted(error)],
         };
@@ -262,6 +316,14 @@ impl<D: Desktop> Worker<D> {
                     self.forget_what_failed(error);
                 }
                 Trouble::NotRestored(..) => self.clipboard = None,
+                Trouble::Held => self
+                    .notifier
+                    .modifiers_held(MODIFIERS_WAIT.as_secs(), Ok(())),
+                Trouble::HeldNotCopied(error) => {
+                    self.notifier
+                        .modifiers_held(MODIFIERS_WAIT.as_secs(), Err(&error.to_string()));
+                    self.clipboard = None;
+                }
             }
         }
         troubles
@@ -270,10 +332,8 @@ impl<D: Desktop> Worker<D> {
     /// Offers the text on the clipboard, where this connection serves it until another client
     /// sets the clipboard.
     fn copy(&mut self, text: &str, copied: &Sender<Result<(), String>>) {
-        let offered = connected(&mut self.desktop, &mut self.clipboard).and_then(|clipboard| {
-            clipboard.offer(Selection::Clipboard, Arc::new(contents::copied_text(text)))?;
-            clipboard.sync()
-        });
+        let offered = connected(&mut self.desktop, &mut self.clipboard)
+            .and_then(|clipboard| copy_to(clipboard, text));
         if offered.is_err() {
             self.clipboard = None;
         }
@@ -365,15 +425,31 @@ impl SavedToken {
     }
 }
 
-/// Pastes the text and puts back what each selection held, wherever the final text still
-/// stands; the troubles come in the order they happened.
+fn copy_to(clipboard: &mut impl Selections, text: &str) -> Result<(), ClipboardError> {
+    clipboard.offer(Selection::Clipboard, Arc::new(contents::copied_text(text)))?;
+    clipboard.sync()
+}
+
+/// Pastes the text once no modifier key is held and puts back what each selection held,
+/// wherever the final text still stands; the troubles come in the order they happened. While
+/// a modifier key is still held at the end of its wait, the text goes on the clipboard instead.
 fn paste<D: Desktop>(
     desktop: &mut D,
     clipboard: &mut D::Clipboard,
     keyboard: &mut D::Keyboard,
     text: &str,
-    timeout: Duration,
+    (modifiers_wait, timeout): (Duration, Duration),
 ) -> Vec<Trouble> {
+    match modifiers_released(desktop, clipboard, keyboard, modifiers_wait) {
+        Ok(true) => {}
+        Ok(false) => {
+            return vec![match copy_to(clipboard, text) {
+                Ok(()) => Trouble::Held,
+                Err(error) => Trouble::HeldNotCopied(error),
+            }];
+        }
+        Err(error) => return vec![Trouble::NotPasted(error)],
+    }
     let previous = match snapshots(clipboard) {
         Ok(previous) => previous,
         Err(error) => return vec![Trouble::NotPasted(error.into())],
@@ -403,6 +479,25 @@ fn paste<D: Desktop>(
         }
     }
     troubles
+}
+
+/// Whether no modifier key is held within the wait, once the compositor has answered for all
+/// it sent before.
+fn modifiers_released<D: Desktop>(
+    desktop: &mut D,
+    clipboard: &mut D::Clipboard,
+    keyboard: &mut D::Keyboard,
+    wait: Duration,
+) -> Result<bool, PasteError> {
+    let deadline = Instant::now() + wait;
+    keyboard.sync()?;
+    while !keyboard.synced() || keyboard.modifiers_held() {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        desktop.wait(Some(&mut *clipboard), Some(&mut *keyboard), Some(deadline))?;
+    }
+    Ok(true)
 }
 
 fn snapshots(clipboard: &mut impl Selections) -> Result<[Previous; 2], ClipboardError> {
@@ -530,6 +625,18 @@ impl PasteKey for Keyboard {
     fn press(&mut self) -> Result<(), KeyboardError> {
         self.paste()
     }
+
+    fn sync(&mut self) -> Result<(), KeyboardError> {
+        Keyboard::sync(self)
+    }
+
+    fn synced(&self) -> bool {
+        Keyboard::synced(self)
+    }
+
+    fn modifiers_held(&self) -> bool {
+        Keyboard::modifiers_held(self)
+    }
 }
 
 struct Kde {
@@ -635,7 +742,7 @@ mod tests {
     use crate::platform::keyboard::KeyboardError;
     use crate::platform::remote_desktop::{self, PortalError, Started};
     use crate::session::Copying;
-    use crate::test_support::TempDir;
+    use crate::test_support::{FakeNotifier, Notice, TempDir};
     use crate::xdg;
 
     #[derive(Debug, Clone, Copy)]
@@ -700,6 +807,13 @@ mod tests {
         /// Under `run`: the job each wait between dictations brings, until none is left.
         dictations: Option<(Sender<Job>, Vec<Job>)>,
         offered: Vec<(Selection, Snapshot)>,
+        /// The waits a modifier key stays held through; `usize::MAX` holds it through every wait,
+        /// which then lasts until its deadline.
+        held_for: usize,
+        /// The waits after a sync before the compositor's answer arrives.
+        answer_after: usize,
+        unanswered_for: usize,
+        notifier: FakeNotifier,
     }
 
     impl Script {
@@ -731,7 +845,15 @@ mod tests {
             pending_answer: None,
             dictations: None,
             offered: Vec::new(),
+            held_for: 0,
+            answer_after: 0,
+            unanswered_for: 0,
+            notifier: FakeNotifier::default(),
         }))
+    }
+
+    fn notices(script: &Shared) -> Vec<Notice> {
+        script.borrow().notifier.notices.lock().unwrap().clone()
     }
 
     fn failing(script: &Shared, step: &str, failure: Failure) {
@@ -759,11 +881,14 @@ mod tests {
     }
 
     fn worker(script: &Shared, token_file: Option<PathBuf>) -> Worker<FakeDesktop> {
-        Worker::new(
+        let mut worker = Worker::new(
             FakeDesktop(Rc::clone(script)),
             Duration::from_millis(5),
             token_file,
-        )
+            Arc::new(script.borrow().notifier.clone()),
+        );
+        worker.modifiers_wait = Duration::from_millis(5);
+        worker
     }
 
     fn saved_token(dir: &TempDir, token: &str) -> PathBuf {
@@ -907,6 +1032,16 @@ mod tests {
                     .step("wait between dictations".to_owned())
                     .map_err(Failure::paste);
             };
+            if keyboard.is_some() && (script.unanswered_for > 0 || script.held_for > 0) {
+                script.happened.push("wait for the modifiers".to_owned());
+                script.unanswered_for = script.unanswered_for.saturating_sub(1);
+                if script.held_for == usize::MAX {
+                    thread::sleep(until.saturating_duration_since(Instant::now()));
+                } else {
+                    script.held_for = script.held_for.saturating_sub(1);
+                }
+                return Ok(());
+            }
             let step = if keyboard.is_some() {
                 "wait"
             } else {
@@ -989,6 +1124,20 @@ mod tests {
                 .borrow_mut()
                 .step("press Shift+Insert".to_owned())
                 .map_err(Failure::keyboard)
+        }
+
+        fn sync(&mut self) -> Result<(), KeyboardError> {
+            let mut script = self.0.borrow_mut();
+            script.unanswered_for = script.answer_after;
+            Ok(())
+        }
+
+        fn synced(&self) -> bool {
+            self.0.borrow().unanswered_for == 0
+        }
+
+        fn modifiers_held(&self) -> bool {
+            self.0.borrow().held_for > 0
         }
     }
 
@@ -1859,5 +2008,167 @@ mod tests {
             happened(&script)
         );
         assert!(!token_file.exists());
+    }
+
+    #[test]
+    fn a_final_text_that_comes_while_a_modifier_is_held_is_pasted_once_it_is_released() {
+        let script = script([text("copied"), text("selected")]);
+        script.borrow_mut().held_for = 2;
+
+        inserted(&mut worker(&script, None), "pasted");
+
+        assert_eq!(
+            happened(&script),
+            steps(&[
+                &OPENED,
+                &["wait for the modifiers", "wait for the modifiers"],
+                &TAKEN,
+                &[
+                    "offer the clipboard: pasted",
+                    "offer the primary selection: pasted",
+                    "sync",
+                    "press Shift+Insert",
+                    "wait",
+                    "offer the clipboard: copied",
+                    "offer the primary selection: selected",
+                ],
+            ])
+        );
+        assert_eq!(notices(&script), []);
+    }
+
+    #[test]
+    fn the_paste_key_waits_for_the_compositors_answer_on_the_modifiers() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        script.borrow_mut().answer_after = 1;
+
+        inserted(&mut worker(&script, None), "pasted");
+
+        assert_eq!(
+            happened(&script)[..4],
+            [
+                "connect the clipboard",
+                "open a session without a token",
+                "wait for the modifiers",
+                "take the clipboard",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_final_text_whose_modifiers_are_still_held_after_the_wait_stays_on_the_clipboard() {
+        let script = script([text("copied"), text("selected")]);
+        script.borrow_mut().held_for = usize::MAX;
+
+        let troubles = worker(&script, None).insert("held");
+
+        assert!(matches!(troubles[..], [Trouble::Held]), "{troubles:?}");
+        assert_eq!(
+            happened(&script),
+            steps(&[
+                &OPENED,
+                &[
+                    "wait for the modifiers",
+                    "offer the clipboard: held",
+                    "sync"
+                ],
+            ])
+        );
+        assert_eq!(
+            script.borrow().offered,
+            [(Selection::Clipboard, contents::copied_text("held"))]
+        );
+        assert_eq!(
+            notices(&script),
+            [Notice::ModifiersHeld {
+                seconds: 3,
+                copied: Ok(())
+            }]
+        );
+    }
+
+    #[test]
+    fn a_held_final_text_the_clipboard_cannot_take_is_notified_with_the_reason() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        script.borrow_mut().held_for = 1;
+        failing(&script, "offer the clipboard: held", Failure::Clipboard);
+        let mut worker = worker(&script, None);
+        worker.modifiers_wait = Duration::ZERO;
+
+        let troubles = worker.insert("held");
+        script.borrow_mut().held_for = 0;
+        inserted(&mut worker, "pasted");
+
+        assert!(
+            matches!(
+                troubles[..],
+                [Trouble::HeldNotCopied(ClipboardError::Finished)]
+            ),
+            "{troubles:?}"
+        );
+        assert_eq!(
+            notices(&script),
+            [Notice::ModifiersHeld {
+                seconds: 3,
+                copied: Err("the compositor ended the clipboard device".to_owned())
+            }]
+        );
+        assert_eq!(
+            opened(&script),
+            [
+                "connect the clipboard",
+                "open a session without a token",
+                "connect the clipboard",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dictation_that_starts_connects_the_keyboard_before_its_final_text_comes() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        let mut worker = worker(&script, None);
+
+        worker.prepare();
+        let at_the_start = happened(&script);
+        inserted(&mut worker, "pasted");
+
+        assert_eq!(at_the_start, OPENED);
+        assert_eq!(opened(&script), OPENED);
+    }
+
+    #[test]
+    fn a_dictation_that_starts_with_the_keyboard_connected_opens_nothing() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        let mut worker = worker(&script, None);
+        worker.open().unwrap();
+
+        worker.prepare();
+
+        assert_eq!(happened(&script), OPENED);
+    }
+
+    #[test]
+    fn a_session_lost_between_dictations_is_opened_again_when_the_next_one_starts() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        failing(&script, "wait between dictations", Failure::SessionEnded);
+
+        run_jobs(
+            &script,
+            None,
+            Vec::new(),
+            vec![Job::Prepare, Job::Paste("pasted".to_owned())],
+        );
+
+        assert_eq!(
+            happened(&script)[..6],
+            [
+                "connect the clipboard",
+                "open a session without a token",
+                "wait between dictations",
+                "open a session without a token",
+                "wait between dictations",
+                "take the clipboard",
+            ]
+        );
     }
 }

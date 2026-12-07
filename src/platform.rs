@@ -12,6 +12,7 @@ mod shortcuts;
 use std::fmt::Display;
 use std::io;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 use rustix::event::{PollFd, Timespec, poll};
@@ -19,7 +20,7 @@ use rustix::event::{PollFd, Timespec, poll};
 use crate::config::InsertionConfig;
 use crate::daemon::overlay::OverlayProcess;
 use crate::log;
-use crate::session::{BoxError, Copying, Insertion, Overlay, OverlayEvent};
+use crate::session::{BoxError, Copying, Insertion, Notifier, Overlay, OverlayEvent};
 use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
@@ -35,6 +36,8 @@ pub(crate) const PRINTING_OUTPUT: &str = "the output of a toggle or retry run wi
 struct NoInsertion(String);
 
 impl Insertion for NoInsertion {
+    fn prepare(&self) {}
+
     fn insert(&self, _text: String) {}
 }
 
@@ -51,9 +54,10 @@ impl Copying for NoInsertion {
 pub(crate) fn insertion(
     env: Env<'_>,
     config: &InsertionConfig,
+    notifier: Arc<dyn Notifier>,
 ) -> (Box<dyn Insertion>, Box<dyn Copying>) {
     let reason = if wayland_session(env) {
-        match kde::start(config, remote_desktop::token_path(env)) {
+        match kde::start(config, remote_desktop::token_path(env), notifier) {
             Ok(paste) => return (Box::new(paste.clone()), Box::new(paste)),
             Err(error) => format!("the insertion does not start: {error}"),
         }
@@ -149,6 +153,7 @@ mod tests {
     use std::io::{self, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -157,7 +162,7 @@ mod tests {
     use super::{insertion, overlay, poll_until};
     use crate::config::InsertionConfig;
     use crate::session::OverlayEvent;
-    use crate::test_support::{TempDir, wait_until};
+    use crate::test_support::{FakeNotifier, TempDir, wait_until};
 
     #[test]
     fn without_a_wayland_session_a_copy_fails_with_the_reason() {
@@ -165,7 +170,8 @@ mod tests {
             restore_timeout: Duration::from_secs(1),
         };
 
-        let (_insertion, copying) = insertion(&|_| None, &config);
+        let (_insertion, copying) =
+            insertion(&|_| None, &config, Arc::new(FakeNotifier::default()));
 
         assert_eq!(
             copying.copy("text".to_owned()),
