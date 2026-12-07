@@ -828,7 +828,7 @@ mod tests {
         /// Set from a session's start until its keyboard connects.
         portal_waits: bool,
         pending_answer: Option<(Sender<Answered>, Answered)>,
-        /// Under `run`: the job each wait between dictations brings, until none is left.
+        /// Under `run`: the job each wait without a deadline brings, until none is left.
         dictations: Option<(Sender<Job>, Vec<Job>)>,
         offered: Vec<(Selection, Snapshot)>,
         /// The waits a modifier key stays held through; `usize::MAX` holds it through every wait,

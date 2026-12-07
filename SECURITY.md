@@ -76,10 +76,11 @@ copper-dictate runs as a daemon under your user and records from the default mic
   written the desktop entry `copper-dictate` they name): why a dictation failed or a `toggle` was refused, with the
   final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer, that a text went in
   uncorrected with the reason the correction gave (up to 200 characters of it, an error's answer included), that a text
-  from the live server alone may miss words, with the live server's failure (up to 200 characters of it), and at the
-  daemon's start that a recording is kept for a retry. The ones that offer a retry are marked resident and do not
-  expire, so the service keeps them until the daemon closes them. They carry no dictated text. `enabled = false` in
-  `[notifications]` turns them off.
+  from the live server alone may miss words, with the live server's failure (up to 200 characters of it), that a text
+  was not pasted and why (a modifier key still held, or the key state unknown), with the reason it could not go on the
+  clipboard, and at the daemon's start that a recording is kept for a retry. The ones that offer a retry are marked
+  resident and do not expire, so the service keeps them until the daemon closes them. They carry no dictated text.
+  `enabled = false` in `[notifications]` turns them off.
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after

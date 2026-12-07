@@ -103,7 +103,7 @@ max_seconds = 900 # a recording stops by itself after this long; 15 minutes when
 restore_timeout_ms = 1000 # the previous clipboard comes back after this long when nothing pastes; 1000 when left out
 
 [notifications]
-enabled = true # a notification per failed dictation, uncorrected text or text that may miss words; true when left out
+enabled = true # a notification per failed dictation, uncorrected text, text that may miss words or text not pasted; true when left out
 
 # [live] # the live preview; without this section there is none
 # kind = "transcription" # a server the client sends windows of the recording to
