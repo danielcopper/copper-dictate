@@ -345,15 +345,13 @@ fn incomplete(reason: &str) -> Message {
 
 fn not_pasted(why: NoPaste, copied: Result<(), &str>) -> Message {
     let why = match why {
-        NoPaste::ModifierHeld { waited } => format!(
-            "A modifier key such as Meta was still held {} seconds after the final text was \
-             ready, so it was not pasted",
-            waited.as_secs()
+        NoPaste::ModifierHeld { seconds } => format!(
+            "A modifier key such as Meta was still held {seconds} seconds after the final text \
+             was ready, so it was not pasted"
         ),
-        NoPaste::NoAnswer { waited } => format!(
-            "The desktop did not say within {} seconds whether a modifier key such as Meta was \
-             held, so the final text was not pasted",
-            waited.as_secs()
+        NoPaste::NoAnswer { seconds } => format!(
+            "The desktop did not say within {seconds} seconds whether a modifier key such as Meta \
+             was held, so the final text was not pasted"
         ),
         NoPaste::KeysUnknown => "Whether a modifier key such as Meta was held was unknown, as the \
              remote control connected only once the final text was ready, so it was not pasted"
@@ -523,7 +521,6 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
 
     use ureq::http::Uri;
     use zbus::wire::Variant;
@@ -776,18 +773,18 @@ mod tests {
     #[test]
     fn a_text_not_pasted_says_why_and_where_it_is() {
         let shows = Shows::new();
-        let waited = Duration::from_secs(3);
+        let seconds = 3;
 
         shows
             .notifications
-            .not_pasted(NoPaste::ModifierHeld { waited }, Ok(()));
+            .not_pasted(NoPaste::ModifierHeld { seconds }, Ok(()));
         shows.notifications.not_pasted(
-            NoPaste::ModifierHeld { waited },
+            NoPaste::ModifierHeld { seconds },
             Err("the compositor ended the clipboard device"),
         );
         shows
             .notifications
-            .not_pasted(NoPaste::NoAnswer { waited }, Ok(()));
+            .not_pasted(NoPaste::NoAnswer { seconds }, Ok(()));
         shows.notifications.not_pasted(NoPaste::KeysUnknown, Ok(()));
 
         let messages = shows.messages(4);

@@ -103,17 +103,17 @@ pub(crate) trait Insertion: Send + Sync {
     fn insert(&self, text: String, unpasted: Unpasted);
 }
 
-/// Hears, at most once, why the paste key was not sent and whether the text reached the
-/// clipboard instead.
+/// Hears why the insertion held the paste key back and whether the text reached the clipboard
+/// instead.
 pub(crate) type Unpasted = Box<dyn FnOnce(NoPaste, Result<(), String>) + Send>;
 
-/// Why the insertion did not send the paste key.
+/// Why the insertion held the paste key back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPaste {
-    /// A modifier key was still held this long after the text came.
-    ModifierHeld { waited: Duration },
-    /// The desktop had not said within this long whether a modifier key is held.
-    NoAnswer { waited: Duration },
+    /// A modifier key was still held this many seconds after the text came.
+    ModifierHeld { seconds: u64 },
+    /// The desktop had not said within this many seconds whether a modifier key is held.
+    NoAnswer { seconds: u64 },
     /// The input emulation connected only once the text came, too late to know of a modifier
     /// key held before.
     KeysUnknown,
@@ -1321,9 +1321,7 @@ mod tests {
     #[test]
     fn a_final_text_the_insertion_leaves_on_the_clipboard_is_notified_with_the_reason() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
-        let held = NoPaste::ModifierHeld {
-            waited: Duration::from_secs(3),
-        };
+        let held = NoPaste::ModifierHeld { seconds: 3 };
         let watched = Watched::of_inserting(
             FakeInsertion::not_pasting(held),
             parts(

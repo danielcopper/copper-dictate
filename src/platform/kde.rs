@@ -15,7 +15,7 @@ use crate::platform::contents::{self, Previous, RestoreClock, Snapshot};
 use crate::platform::data_control::{Clipboard, ClipboardError, Incoming, SELECTIONS, Selection};
 use crate::platform::keyboard::{Keyboard, KeyboardError};
 use crate::platform::remote_desktop::{self, PortalError, RemoteDesktop, Started};
-use crate::session::{Copying, Insertion, NoPaste, Unpasted};
+use crate::session::{self, Copying, Insertion, NoPaste, Unpasted};
 use crate::xdg;
 
 #[derive(Debug, Error)]
@@ -80,14 +80,12 @@ impl Trouble {
 
 fn no_paste(why: &NoPaste) -> String {
     match why {
-        NoPaste::ModifierHeld { waited } => format!(
-            "a modifier key is still held {} s after this final text came",
-            waited.as_secs()
-        ),
-        NoPaste::NoAnswer { waited } => format!(
-            "the desktop has not said within {} s whether a modifier key is held",
-            waited.as_secs()
-        ),
+        NoPaste::ModifierHeld { seconds } => {
+            format!("a modifier key is still held {seconds} s after this final text came")
+        }
+        NoPaste::NoAnswer { seconds } => {
+            format!("the desktop has not said within {seconds} s whether a modifier key is held")
+        }
         NoPaste::KeysUnknown => "the input emulation connected only once this final text came, \
              too late to know whether a modifier key is held"
             .to_owned(),
@@ -304,7 +302,7 @@ impl<D: Desktop> Worker<D> {
             self.forget_what_failed(&error);
             log::eprint(format_args!(
                 "the insertion at the cursor did not start for this dictation: {error}; its final \
-                 text tries again"
+                 text is not pasted, only put on the clipboard"
             ));
         }
     }
@@ -501,12 +499,13 @@ fn held_back<D: Desktop>(
     waited: Duration,
 ) -> Result<Option<NoPaste>, PasteError> {
     let deadline = Instant::now() + waited;
+    let seconds = session::whole_seconds(waited);
     keyboard.request_sync()?;
     loop {
         let why = if !keyboard.synced() {
-            NoPaste::NoAnswer { waited }
+            NoPaste::NoAnswer { seconds }
         } else if keyboard.modifiers_held() {
-            NoPaste::ModifierHeld { waited }
+            NoPaste::ModifierHeld { seconds }
         } else {
             return Ok(None);
         };
@@ -1359,7 +1358,11 @@ mod tests {
     fn a_text_that_may_not_be_at_the_cursor_is_said_to_reach_only_a_printing_toggle_or_retry() {
         let failed = || PasteError::from(KeyboardError::Paused);
 
-        for trouble in [Trouble::NotPasted(failed()), Trouble::AfterTheKey(failed())] {
+        for trouble in [
+            Trouble::NotPasted(failed()),
+            Trouble::AfterTheKey(failed()),
+            Trouble::NotCopied(NoPaste::KeysUnknown, ClipboardError::Finished),
+        ] {
             let message = trouble.to_string();
             assert!(
                 message.contains("only the output of a toggle or retry run without --no-print"),
@@ -1385,6 +1388,28 @@ mod tests {
         assert!(
             not_restored.starts_with("the primary selection's previous contents"),
             "{not_restored}"
+        );
+    }
+
+    #[test]
+    fn a_final_text_left_on_the_clipboard_says_why_it_was_not_pasted() {
+        let left = |why| Trouble::LeftOnTheClipboard(why).to_string();
+
+        assert_eq!(
+            left(NoPaste::ModifierHeld { seconds: 3 }),
+            "a modifier key is still held 3 s after this final text came, so this final text is \
+             not pasted and stays on the clipboard"
+        );
+        assert_eq!(
+            left(NoPaste::NoAnswer { seconds: 3 }),
+            "the desktop has not said within 3 s whether a modifier key is held, so this final \
+             text is not pasted and stays on the clipboard"
+        );
+        assert_eq!(
+            left(NoPaste::KeysUnknown),
+            "the input emulation connected only once this final text came, too late to know \
+             whether a modifier key is held, so this final text is not pasted and stays on the \
+             clipboard"
         );
     }
 
@@ -2094,6 +2119,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_paste_key_waits_three_seconds_for_held_modifiers() {
+        let worker = Worker::new(
+            FakeDesktop(script([Previous::Empty, Previous::Empty])),
+            Duration::from_millis(5),
+            None,
+        );
+
+        assert_eq!(worker.waits.modifiers, Duration::from_secs(3));
+    }
+
     fn unpasted(troubles: &[Trouble]) -> Vec<Option<(NoPaste, Result<(), String>)>> {
         troubles.iter().map(Trouble::unpasted).collect()
     }
@@ -2107,7 +2143,7 @@ mod tests {
 
         assert_eq!(
             unpasted(&troubles),
-            [Some((NoPaste::ModifierHeld { waited: WAITED }, Ok(())))]
+            [Some((NoPaste::ModifierHeld { seconds: 1 }, Ok(())))]
         );
         assert_eq!(
             happened(&script),
@@ -2148,9 +2184,7 @@ mod tests {
         assert_eq!(
             unpasted(&troubles),
             [Some((
-                NoPaste::ModifierHeld {
-                    waited: Duration::ZERO
-                },
+                NoPaste::ModifierHeld { seconds: 0 },
                 Err("the compositor ended the clipboard device".to_owned())
             ))]
         );
@@ -2173,7 +2207,7 @@ mod tests {
 
         assert_eq!(
             unpasted(&troubles),
-            [Some((NoPaste::NoAnswer { waited: WAITED }, Ok(())))]
+            [Some((NoPaste::NoAnswer { seconds: 1 }, Ok(())))]
         );
         assert_eq!(
             script.borrow().offered,
