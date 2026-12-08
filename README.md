@@ -173,11 +173,12 @@ The model first checks each cue word in one short line, then writes the correcte
 The request carries the standard fields `model`, `temperature` (0) and `messages` only, so a model that thinks by
 default needs an alias without thinking on the server's side. The text between the last `<text>` and `</text>` of the
 answer is then inserted, and the rest of the answer is dropped. When the correction cannot be reached, answers with an
-error, without a text, without one between `<text>` and `</text>` or with one it did not finish (a `finish_reason` other
-than `stop`, such as `length`), or takes longer than `timeout_ms`, the uncorrected text is inserted, and once it is in,
-a desktop notification says why, so you can raise the limit or fix the endpoint; the daemon's log gives the reason too,
-also with the notifications off; a `timeout_ms` of 0 stops the daemon at start. The correction runs on every text a
-dictation or a retry inserts or copies, before the replacement list and the filter for a repeated last sentence.
+error, without a text, without one between `<text>` and `</text>`, with a stray `</text>` after it or with one it did
+not finish (a `finish_reason` other than `stop`, such as `length`), or takes longer than `timeout_ms`, the uncorrected
+text is inserted, and once it is in, a desktop notification says why, so you can raise the limit or fix the endpoint;
+the daemon's log gives the reason too, also with the notifications off; a `timeout_ms` of 0 stops the daemon at start.
+The correction runs on every text a dictation or a retry inserts or copies, before the replacement list and the filter
+for a repeated last sentence.
 
 `terms` in `[text]` is the term list. With it, every request to the final server carries a vocabulary prompt, the
 sentence `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them

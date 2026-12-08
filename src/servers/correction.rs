@@ -158,7 +158,8 @@ impl HttpCorrection {
             return Err("the correction server answered without a text".to_owned());
         }
         tagged_text(&answered).map(str::to_owned).ok_or_else(|| {
-            "the correction server's answer holds no text between <text> and </text>".to_owned()
+            "the correction server's answer holds no usable text between <text> and </text>"
+                .to_owned()
         })
     }
 }
@@ -291,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_without_a_text_between_text_tags_is_a_failure_saying_so() {
+    fn an_answer_without_a_usable_text_between_text_tags_is_a_failure_saying_so() {
         for answer in [
             "Am Donnerstag.",
             "<text> \n </text>",
@@ -307,7 +308,7 @@ mod tests {
             assert_eq!(
                 result,
                 Err(
-                    "the correction server's answer holds no text between <text> and </text>"
+                    "the correction server's answer holds no usable text between <text> and </text>"
                         .to_owned()
                 ),
                 "{answer:?}"
