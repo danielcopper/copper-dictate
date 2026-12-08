@@ -166,7 +166,7 @@ impl HttpCorrection {
 fn tagged_text(answer: &str) -> Option<&str> {
     let (before_end, _) = answer.rsplit_once("</text>")?;
     let (_, text) = before_end.rsplit_once("<text>")?;
-    Some(text.trim()).filter(|text| !text.is_empty())
+    Some(text.trim()).filter(|text| !text.is_empty() && !text.contains("</text>"))
 }
 
 #[cfg(test)]
@@ -298,6 +298,7 @@ mod tests {
             "<text>Am Donnerstag.",
             "Am Donnerstag.</text>",
             "</text>Am Donnerstag.<text>",
+            "<text>Am Donnerstag.</text>\nI closed it with </text> as asked.",
         ] {
             let fake = FakeHttpServer::start(vec![answering(&json!(answer))]);
 

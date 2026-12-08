@@ -54,8 +54,8 @@ copper-dictate runs as a daemon under your user and records from the default mic
   correction endpoint in your configuration as a chat completions request in JSON, with its `model`, `temperature` 0,
   instructions to correct what the recognizer misheard and apply a spoken self-correction, and the whole term list from
   `[text]`; no audio goes there. The text between `<text>` and `</text>` in the answer stays in the daemon's memory and
-  takes the place of the text inserted; the rest of the answer, the model's check of each cue word, is dropped. Without
-  the section, or with it turned off, no text goes to a language model.
+  takes the place of the text inserted; the rest of the answer, such as the model's check of each cue word, is dropped.
+  Without the section, or with it turned off, no text goes to a language model.
 - **Network connections** go to the final endpoint, with the live preview on the live endpoint, and with the correction
   on the correction endpoint only: proxy variables are ignored, redirects are not followed, and there is no telemetry.
   With an `http://` endpoint, the audio, the vocabulary prompt, the text sent for correction, the term list and the key
