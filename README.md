@@ -19,10 +19,11 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 > **Pre-1.0 (v0.x).** A daemon records from the default microphone when you press Meta+H (or run
 > `copper-dictate toggle`), and the second press inserts the text your transcription server returned at the cursor (KDE
 > Plasma on Wayland), or, with only a live server configured, the live text at stop; Meta+Shift+H cancels the dictation.
-> Optionally a language model on a chat endpoint you configure corrects that text first. Meanwhile an overlay at the
-> bottom of the screen shows that the microphone records, the time left near the recording limit and that the final text
-> follows, and, with a live server configured, the live text while you speak. When the transcription server fails, a
-> desktop notification says why and the recording is kept for a retry. A realtime WebSocket live server is planned.
+> Optionally a language model on a chat endpoint you configure corrects that text first, also dropping a slip you take
+> back while speaking ("am Freitag, nee, ich meinte am Donnerstag"). Meanwhile an overlay at the bottom of the screen
+> shows that the microphone records, the time left near the recording limit and that the final text follows, and, with a
+> live server configured, the live text while you speak. When the transcription server fails, a desktop notification
+> says why and the recording is kept for a retry. A realtime WebSocket live server is planned.
 
 ---
 
@@ -42,9 +43,9 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   a last sentence the model repeats is kept once
 - **Correction with context** — optionally, a language model on an OpenAI-compatible chat endpoint you configure
   (`/v1/chat/completions`) gets the final text and your whole term list and returns the text with misheard words, the
-  spelling of your terms, punctuation and sentences a pause split repaired and filler sounds dropped; when it fails or
-  takes longer than its time limit (3 seconds by default), the uncorrected text is inserted and a desktop notification
-  and the daemon's log say why
+  spelling of your terms, punctuation and sentences a pause split repaired, filler sounds dropped, and a few words you
+  take back with a cue while speaking replaced by the words after it; when it fails or takes longer than its time limit
+  (3 seconds by default), the uncorrected text is inserted and a desktop notification and the daemon's log say why
 - **Dictation with only a live server** — without a final server, the live server gets one last window after you stop
   and its live text is inserted, corrected first when the correction is on; when the live server failed on speech no
   later window covered, a desktop notification says the text may miss words
@@ -163,14 +164,20 @@ kept recording to; a recording kept before is named with its path in the daemon'
 chat completions URL (`/v1/chat/completions`), such as a LiteLLM proxy or Ollama. When the final text is back, the
 client sends it with the whole term list, also the terms the vocabulary prompt leaves out, and the instructions to fix
 only what was misheard, spell the terms as listed, fix punctuation and capitalisation, join sentences a pause split,
-drop filler sounds and change nothing else, never translating; the request carries the standard fields `model`,
-`temperature` (0) and `messages` only, so a model that thinks by default needs an alias without thinking on the server's
-side. The text the model returns is then inserted. When the correction cannot be reached, answers with an error, without
-a text or with one it did not finish (a `finish_reason` other than `stop`, such as `length`), or takes longer than
-`timeout_ms`, the uncorrected text is inserted, and once it is in, a desktop notification says why, so you can raise the
-limit or fix the endpoint; the daemon's log gives the reason too, also with the notifications off; a `timeout_ms` of 0
-stops the daemon at start. The correction runs on every text a dictation or a retry inserts or copies, before the
-replacement list and the filter for a repeated last sentence.
+drop filler sounds, apply an explicit spoken self-correction and change nothing else, never translating. A spoken
+self-correction is a few words, a cue that takes them back ("nee, ich meinte", "Moment", "no wait", "I mean" and the
+like) and the words that replace them: "am Freitag, nee, ich meinte am Donnerstag" goes in as "am Donnerstag". A cue
+that takes nothing back ("Nein, das geht nicht.", "im Moment"), a cancel without a replacement ("streich das", "scratch
+that"), a sentence restarted without a cue and every unclear case stay as spoken; to throw a dictation away, cancel it.
+The model first checks each cue word in one short line, then writes the corrected text between `<text>` and `</text>`.
+The request carries the standard fields `model`, `temperature` (0) and `messages` only, so a model that thinks by
+default needs an alias without thinking on the server's side. The text between the last `<text>` and `</text>` of the
+answer is then inserted, and the rest of the answer is dropped. When the correction cannot be reached, answers with an
+error, without a text, without one between `<text>` and `</text>` or with one it did not finish (a `finish_reason` other
+than `stop`, such as `length`), or takes longer than `timeout_ms`, the uncorrected text is inserted, and once it is in,
+a desktop notification says why, so you can raise the limit or fix the endpoint; the daemon's log gives the reason too,
+also with the notifications off; a `timeout_ms` of 0 stops the daemon at start. The correction runs on every text a
+dictation or a retry inserts or copies, before the replacement list and the filter for a repeated last sentence.
 
 `terms` in `[text]` is the term list. With it, every request to the final server carries a vocabulary prompt, the
 sentence `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them

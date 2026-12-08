@@ -7,7 +7,8 @@ the final-text path works: `copper-dictate daemon` records from the default micr
 `copper-dictate toggle`, and the next `toggle` trims the recording to its speech (detected in the client with `earshot`)
 and sends it to an OpenAI-compatible transcription server with a vocabulary prompt built from the term list in the
 configuration, or discards a recording without speech; with a `[correction]` section, a language model on an
-OpenAI-compatible chat endpoint corrects the text first, given the whole term list, and when it fails or runs past its
+OpenAI-compatible chat endpoint corrects the text first, given the whole term list, and applies a spoken self-correction
+(words a cue such as "nee, ich meinte" takes back, replaced by the words after it), and when it fails or runs past its
 time limit the text goes in uncorrected and a notification says why; the daemon applies the replacement list in the
 configuration to the text, keeps a repeated last sentence of it once, pastes the text at the cursor on KDE Plasma
 (Wayland) once no modifier key is held, or leaves it on the clipboard with a notification when one is still held 3 s
