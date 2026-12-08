@@ -39,9 +39,16 @@ _Avoid_: final transcript, result
 **Correction**:\
 The optional repair of the final text by a language model with its context, the whole text and the term list: words
 misheard where the context makes the right one clear, the spelling of terms from the term list, punctuation, sentences a
-pause split, and filler sounds dropped. It never replaces a word heard right, rephrases, translates, adds or drops
-anything else. When it fails or runs past its time limit, the final text is inserted uncorrected.\
+pause split, filler sounds dropped, and a spoken self-correction applied. It never replaces a word heard right,
+rephrases, translates, adds or drops anything else. When it fails or runs past its time limit, the final text is
+inserted uncorrected.\
 _Avoid_: post-processing, cleanup, rewrite
+
+**Spoken self-correction**:\
+A few words the user takes back while speaking, with a cue ("nee, ich meinte", "no wait") and the words that replace
+them; the correction keeps only the replacement. A cue that takes nothing back, a cancel without a replacement ("streich
+das", "scratch that"), a sentence restarted without a cue and every unclear case stay as spoken.\
+_Avoid_: self-repair, retraction
 
 **Retry**:\
 Sending the recording of a dictation whose final text failed to the final server again, and inserting the final text it
