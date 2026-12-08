@@ -77,19 +77,22 @@ copper-dictate runs as a daemon under your user and records from the default mic
   written the desktop entry `copper-dictate` they name): why a dictation failed or a `toggle` was refused, with the
   final endpoint's host and port, the error, and up to 200 characters of an HTTP error's answer, that a text went in
   uncorrected with the reason the correction gave (up to 200 characters of it, an error's answer included), that a text
-  from the live server alone may miss words, with the live server's failure (up to 200 characters of it), that a text
-  was not pasted and why (a modifier key still held, or the key state unknown), with the reason it could not go on the
-  clipboard, and at the daemon's start that a recording is kept for a retry. The ones that offer a retry are marked
-  resident and do not expire, so the service keeps them until the daemon closes them. They carry no dictated text.
-  `enabled = false` in `[notifications]` turns them off.
+  from the live server alone may miss words, with the live server's failure (up to 200 characters of it), that a text,
+  or the rest of a text pasted in pieces, was not pasted and why (a modifier key still held, the key state unknown, or a
+  piece that failed), with the reason it could not go on the clipboard, and at the daemon's start that a recording is
+  kept for a retry. The ones that offer a retry are marked resident and do not expire, so the service keeps them until
+  the daemon closes them. They carry no dictated text. `enabled = false` in `[notifications]` turns them off.
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after
-  the paste key. Those previous contents (the types and the limit [the README](README.md#insertion-at-the-cursor) names)
-  stay in the daemon's memory, offered again, until another application sets that selection; contents marked for
-  password managers are neither kept nor offered again. When a modifier key is still held 3 seconds after the text was
-  ready, or the daemon cannot tell whether one is, no key is sent: the text is set as the clipboard alone, without the
-  Klipper mark, and stays there, as the Retry action's text does, until another application sets the clipboard.
+  the paste key; a text over `piece_max_chars` goes there piece by piece, each up to `restore_timeout_ms` after its
+  paste key, and the previous contents come back after the last. Those previous contents (the types and the limit
+  [the README](README.md#insertion-at-the-cursor) names) stay in the daemon's memory, offered again, until another
+  application sets that selection; contents marked for password managers are neither kept nor offered again. When a
+  modifier key is still held 3 seconds after the text was ready, or the daemon cannot tell whether one is, no key is
+  sent: the text is set as the clipboard alone, without the Klipper mark, and stays there, as the Retry action's text
+  does, until another application sets the clipboard; the rest of a text pasted in pieces does the same when a modifier
+  key is still held 3 seconds before a later piece or a later piece fails.
 - **Overlay** (KDE Plasma on Wayland): the daemon runs `copper-dictate overlay` as its child and writes to its standard
   input, a pipe only the two share, which step a dictation is at and, about 30 times a second while the microphone
   records, its loudness, and with the live preview on, the end of the live text: up to the last 400 characters of its

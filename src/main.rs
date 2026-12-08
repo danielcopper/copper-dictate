@@ -825,6 +825,7 @@ mod tests {
             max_recording,
             insertion: InsertionConfig {
                 restore_timeout: Duration::from_secs(1),
+                piece_max_chars: 800,
             },
             notifications: NotificationConfig { enabled: true },
         }

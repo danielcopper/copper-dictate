@@ -165,6 +165,7 @@ mod tests {
     fn without_a_wayland_session_a_copy_fails_with_the_reason() {
         let config = InsertionConfig {
             restore_timeout: Duration::from_secs(1),
+            piece_max_chars: 800,
         };
 
         let (_insertion, copying) = insertion(&|_| None, &config);
