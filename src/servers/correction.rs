@@ -16,8 +16,10 @@ Rules:
 2. Spell terms from the term list exactly as listed, but only where the text has words that sound like the term.
 3. Fix punctuation and capitalisation, and join sentences that a pause split.
 4. Drop filler sounds such as \"äh\", \"ähm\", \"hm\", \"uh\", \"um\".
-5. Never rephrase, never replace a word that was heard right, never add or drop anything else. Keep each sentence in its language; never translate.
-Answer with the corrected text only, without any explanation.";
+5. Apply an explicit spoken self-correction. It has three parts in this order: a few words, a cue that takes them back (\"nee\", \"ach nee\", \"nein, ich meinte\", \"sorry\", \"Moment\", \"Korrektur\", \"Quatsch\", \"was sag ich\", \"no wait\", \"I mean\", \"sorry\", \"actually no\"), and the words that replace them (\"am Freitag, nee, ich meinte am Donnerstag\" becomes \"am Donnerstag\"). Drop the taken-back words and the cue, and keep the replacement. Drop only the words the replacement stands for, a time for a time, a name for a name; the words before them stay (\"morgen um zehn, nein, um halb elf\" becomes \"morgen um halb elf\"). A pause may have put the cue in a sentence of its own.
+6. When a cue word has no words before it that it takes back, it is part of what was said and stays: at the start of a text or sentence (\"Nee, lass mal, …\", \"Moment mal, …\", \"Ich meine, …\", \"Nein, das geht nicht.\"), as content (\"im Moment\", \"das ist Quatsch\", \"sorry für die Verspätung\", \"No, thanks\", \"I mean it\"), or inside a quote. A cue that cancels without a replacement (\"streich das\", \"vergiss das\", \"scratch that\"), a sentence restarted without a cue and every unclear case also stay as spoken.
+7. Apart from that, never rephrase, never replace a word that was heard right, never add or drop anything else. Keep each sentence in its language; never translate.
+First check each cue word against rules 5 and 6 in one short line each. Then write the corrected text between <text> and </text>; only that part reaches the user.";
 
 /// An OpenAI-compatible `/v1/chat/completions` endpoint, asked with standard fields only.
 pub(crate) struct HttpCorrection {
@@ -151,12 +153,20 @@ impl HttpCorrection {
                 choice.finish_reason.as_deref().unwrap_or("missing")
             ));
         }
-        let corrected = choice.message.content.unwrap_or_default();
-        if corrected.trim().is_empty() {
+        let answered = choice.message.content.unwrap_or_default();
+        if answered.trim().is_empty() {
             return Err("the correction server answered without a text".to_owned());
         }
-        Ok(corrected.trim().to_owned())
+        tagged_text(&answered).map(str::to_owned).ok_or_else(|| {
+            "the correction server's answer holds no text between <text> and </text>".to_owned()
+        })
     }
+}
+
+fn tagged_text(answer: &str) -> Option<&str> {
+    let (before_end, _) = answer.rsplit_once("</text>")?;
+    let (_, text) = before_end.rsplit_once("<text>")?;
+    Some(text.trim()).filter(|text| !text.is_empty())
 }
 
 #[cfg(test)]
@@ -207,7 +217,9 @@ mod tests {
 
     #[test]
     fn the_request_carries_the_model_temperature_zero_the_instructions_and_the_whole_term_list() {
-        let fake = FakeHttpServer::start(vec![answering(&json!("Ich nutze Claude Code."))]);
+        let fake = FakeHttpServer::start(vec![answering(&json!(
+            "<text>Ich nutze Claude Code.</text>"
+        ))]);
         let terms: Vec<String> = (0..60).map(|n| format!("Term {n}")).collect();
         let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
 
@@ -245,12 +257,61 @@ mod tests {
 
     #[test]
     fn without_a_term_list_the_request_holds_only_the_text() {
-        let fake = FakeHttpServer::start(vec![answering(&json!("Hallo."))]);
+        let fake = FakeHttpServer::start(vec![answering(&json!("<text>Hallo.</text>"))]);
 
         correction(&fake.url, &[]).correct("hallo").unwrap();
 
         let body: Value = serde_json::from_slice(&fake.requests.recv().unwrap().body).unwrap();
         assert_eq!(body["messages"][1]["content"], "Text:\nhallo");
+    }
+
+    #[test]
+    fn only_the_trimmed_text_between_the_last_text_tags_is_inserted() {
+        for (answer, inserted) in [
+            (
+                "\"nee, ich meinte\" takes back \"am Freitag\": rule 5.\n<text>\n Am Donnerstag. \n</text>",
+                "Am Donnerstag.",
+            ),
+            (
+                "<text>Am Freitag, nee, am Donnerstag.</text>\nWait, I should clarify: <text>Am Donnerstag.</text>",
+                "Am Donnerstag.",
+            ),
+            (
+                "<text>Am Donnerstag.</text>\nWait, I should clarify the cue.",
+                "Am Donnerstag.",
+            ),
+        ] {
+            let fake = FakeHttpServer::start(vec![answering(&json!(answer))]);
+
+            let corrected =
+                correction(&fake.url, &[]).correct("am freitag nee ich meinte am donnerstag");
+
+            assert_eq!(corrected.as_deref(), Ok(inserted), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_text_between_text_tags_is_a_failure_saying_so() {
+        for answer in [
+            "Am Donnerstag.",
+            "<text> \n </text>",
+            "<text>Am Donnerstag.",
+            "Am Donnerstag.</text>",
+            "</text>Am Donnerstag.<text>",
+        ] {
+            let fake = FakeHttpServer::start(vec![answering(&json!(answer))]);
+
+            let result = correction(&fake.url, &[]).correct("am donnerstag");
+
+            assert_eq!(
+                result,
+                Err(
+                    "the correction server's answer holds no text between <text> and </text>"
+                        .to_owned()
+                ),
+                "{answer:?}"
+            );
+        }
     }
 
     #[test]
