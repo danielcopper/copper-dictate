@@ -1,4 +1,5 @@
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -549,48 +550,24 @@ fn paste<D: Desktop>(
             break;
         }
         let (piece, after) = rest.split_at(piece_end(rest, piece_max_chars));
-        let in_pieces = !first || !after.is_empty();
-        let piece = Arc::new(contents::final_text(piece));
-        offered.push(Arc::clone(&piece));
-        if let Err(error) = offer_and_press(clipboard, keyboard, &piece) {
-            if first {
-                troubles.push(Trouble::NotInserted(error));
-            } else {
-                troubles.push(Trouble::PieceNotInserted(error));
-                troubles.push(left_on_the_clipboard(
-                    clipboard,
-                    rest,
-                    NotPasted::RestAfterAFailure,
-                ));
-            }
-            break;
-        }
-        let waited = wait_for_the_read(desktop, clipboard, keyboard, waits.restore);
-        if !waited.errors.is_empty() {
-            let after_the_key: fn(PasteError) -> Trouble = if in_pieces {
-                Trouble::PieceAfterTheKey
-            } else {
-                Trouble::AfterTheKey
-            };
-            troubles.extend(waited.errors.into_iter().map(after_the_key));
-            if !after.is_empty() {
-                troubles.push(left_on_the_clipboard(
-                    clipboard,
-                    after,
-                    NotPasted::RestAfterAFailure,
-                ));
-            }
-            break;
-        }
-        if !waited.read && in_pieces {
-            let millis = u64::try_from(waits.restore.as_millis()).unwrap_or(u64::MAX);
-            let what = if first {
-                NotPasted::WholeUnread { millis }
-            } else {
-                troubles.push(Trouble::PieceUnread { millis });
-                NotPasted::RestAfterAFailure
-            };
-            troubles.push(left_on_the_clipboard(clipboard, rest, what));
+        let snapshot = Arc::new(contents::final_text(piece));
+        offered.push(Arc::clone(&snapshot));
+        let piece = Piece {
+            snapshot: &snapshot,
+            rest,
+            after,
+            first,
+        };
+        if paste_piece(
+            desktop,
+            clipboard,
+            keyboard,
+            &piece,
+            waits.restore,
+            &mut troubles,
+        )
+        .is_break()
+        {
             break;
         }
         rest = after;
@@ -605,6 +582,68 @@ fn paste<D: Desktop>(
         }
     }
     troubles
+}
+
+struct Piece<'a> {
+    snapshot: &'a Arc<Snapshot>,
+    /// The text from this piece on.
+    rest: &'a str,
+    /// The text after this piece.
+    after: &'a str,
+    first: bool,
+}
+
+fn paste_piece<D: Desktop>(
+    desktop: &mut D,
+    clipboard: &mut D::Clipboard,
+    keyboard: &mut D::Keyboard,
+    piece: &Piece<'_>,
+    restore: Duration,
+    troubles: &mut Vec<Trouble>,
+) -> ControlFlow<()> {
+    let in_pieces = !piece.first || !piece.after.is_empty();
+    if let Err(error) = offer_and_press(clipboard, keyboard, piece.snapshot) {
+        if piece.first {
+            troubles.push(Trouble::NotInserted(error));
+        } else {
+            troubles.push(Trouble::PieceNotInserted(error));
+            troubles.push(left_on_the_clipboard(
+                clipboard,
+                piece.rest,
+                NotPasted::RestAfterAFailure,
+            ));
+        }
+        return ControlFlow::Break(());
+    }
+    let waited = wait_for_the_read(desktop, clipboard, keyboard, restore);
+    if !waited.errors.is_empty() {
+        let after_the_key: fn(PasteError) -> Trouble = if in_pieces {
+            Trouble::PieceAfterTheKey
+        } else {
+            Trouble::AfterTheKey
+        };
+        troubles.extend(waited.errors.into_iter().map(after_the_key));
+        if !piece.after.is_empty() {
+            troubles.push(left_on_the_clipboard(
+                clipboard,
+                piece.after,
+                NotPasted::RestAfterAFailure,
+            ));
+        }
+        return ControlFlow::Break(());
+    }
+    if !waited.read && in_pieces {
+        let millis = u64::try_from(restore.as_millis()).unwrap_or(u64::MAX);
+        let what = if piece.first {
+            NotPasted::WholeUnread { millis }
+        } else {
+            troubles.push(Trouble::PieceUnread { millis });
+            NotPasted::RestAfterAFailure
+        };
+        troubles.push(left_on_the_clipboard(clipboard, piece.rest, what));
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
 }
 
 /// A clipboard another application set is reported before a modifier key still held, as the
