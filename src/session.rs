@@ -114,14 +114,17 @@ pub(crate) enum NotPasted {
     Whole(NoPaste),
     /// The rest after the pieces already pasted, as the paste key was held back before the next.
     Rest(NoPaste),
-    /// The rest after the pieces already pasted, as pasting a piece failed.
+    /// The rest after the pieces already pasted, as a piece failed or no window read it.
     RestAfterAFailure,
+    /// The rest after the pieces already pasted, as another application set the clipboard
+    /// meanwhile.
+    RestAfterTheClipboardChanged,
 }
 
 /// Why the insertion held the paste key back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPaste {
-    /// A modifier key was still held this many seconds after the text came.
+    /// A modifier key was still held this many seconds into the wait before the paste key.
     ModifierHeld { seconds: u64 },
     /// The desktop had not said within this many seconds whether a modifier key is held.
     NoAnswer { seconds: u64 },

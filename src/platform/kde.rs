@@ -48,15 +48,26 @@ enum Trouble {
          dictation tries again",
         output = platform::PRINTING_OUTPUT
     )]
-    NotPasted(PasteError),
+    NotInserted(PasteError),
     #[error(
         "the paste key was sent, but then {0}; if the final text is not at the cursor, only \
          {output} has it",
         output = platform::PRINTING_OUTPUT
     )]
     AfterTheKey(PasteError),
+    #[error(
+        "the paste key of a piece of this final text was sent, but then {0}; if that piece is not \
+         at the cursor, only {output} has it",
+        output = platform::PRINTING_OUTPUT
+    )]
+    PieceAfterTheKey(PasteError),
     #[error("cannot paste a piece of this final text at the cursor: {0}")]
     PieceNotPasted(PasteError),
+    #[error(
+        "no window read a piece of this final text within {} ms of its paste key",
+        .0.as_millis()
+    )]
+    PieceUnread(Duration),
     #[error("the {0}'s previous contents do not come back after the insertion: {1}")]
     NotRestored(Selection, ClipboardError),
     #[error(
@@ -80,9 +91,11 @@ impl Trouble {
         match self {
             Self::LeftOnTheClipboard(what) => Some((*what, Ok(()))),
             Self::NotCopied(what, error) => Some((*what, Err(error.to_string()))),
-            Self::NotPasted(_)
+            Self::NotInserted(_)
             | Self::AfterTheKey(_)
+            | Self::PieceAfterTheKey(_)
             | Self::PieceNotPasted(_)
+            | Self::PieceUnread(_)
             | Self::NotRestored(..) => None,
         }
     }
@@ -91,24 +104,31 @@ impl Trouble {
 fn what_not_pasted(what: &NotPasted) -> &'static str {
     match what {
         NotPasted::Whole(_) => "this final text",
-        NotPasted::Rest(_) | NotPasted::RestAfterAFailure => "the rest of this final text",
+        NotPasted::Rest(_)
+        | NotPasted::RestAfterAFailure
+        | NotPasted::RestAfterTheClipboardChanged => "the rest of this final text",
     }
 }
 
 fn why_not_pasted(what: &NotPasted) -> String {
-    match what {
-        NotPasted::Rest(NoPaste::ModifierHeld { seconds }) => format!(
-            "a modifier key is still held {seconds} s after a piece of this final text was pasted"
+    let (why, wait) = match what {
+        NotPasted::Whole(why) => (why, "after this final text came"),
+        NotPasted::Rest(why) => (
+            why,
+            "into the wait before the next piece of this final text",
         ),
-        NotPasted::Whole(why) | NotPasted::Rest(why) => no_paste(why),
-        NotPasted::RestAfterAFailure => "a piece of this final text failed".to_owned(),
-    }
-}
-
-fn no_paste(why: &NoPaste) -> String {
+        NotPasted::RestAfterAFailure => {
+            return "the pieces of this final text stopped at a failure".to_owned();
+        }
+        NotPasted::RestAfterTheClipboardChanged => {
+            return "another application set the clipboard while this final text was pasted in \
+                    pieces"
+                .to_owned();
+        }
+    };
     match why {
         NoPaste::ModifierHeld { seconds } => {
-            format!("a modifier key is still held {seconds} s after this final text came")
+            format!("a modifier key is still held {seconds} s {wait}")
         }
         NoPaste::NoAnswer { seconds } => {
             format!("the desktop has not said within {seconds} s whether a modifier key is held")
@@ -365,17 +385,18 @@ impl<D: Desktop> Worker<D> {
                 text,
                 NotPasted::Whole(NoPaste::KeysUnknown),
             )],
-            Err(error) => vec![Trouble::NotPasted(error)],
+            Err(error) => vec![Trouble::NotInserted(error)],
         };
         for trouble in &troubles {
             match trouble {
-                Trouble::NotPasted(error)
+                Trouble::NotInserted(error)
                 | Trouble::AfterTheKey(error)
+                | Trouble::PieceAfterTheKey(error)
                 | Trouble::PieceNotPasted(error) => {
                     self.forget_what_failed(error);
                 }
                 Trouble::NotRestored(..) | Trouble::NotCopied(..) => self.clipboard = None,
-                Trouble::LeftOnTheClipboard(_) => {}
+                Trouble::LeftOnTheClipboard(_) | Trouble::PieceUnread(_) => {}
             }
         }
         troubles
@@ -482,8 +503,6 @@ fn copy_to(clipboard: &mut impl Selections, text: &str) -> Result<(), ClipboardE
     clipboard.sync()
 }
 
-/// Pastes the text piece by piece and puts back what each selection held, wherever a piece
-/// still stands; the troubles come in the order they happened.
 fn paste<D: Desktop>(
     desktop: &mut D,
     clipboard: &mut D::Clipboard,
@@ -501,45 +520,41 @@ fn paste<D: Desktop>(
                 NotPasted::Whole(why),
             )];
         }
-        Err(error) => return vec![Trouble::NotPasted(error)],
+        Err(error) => return vec![Trouble::NotInserted(error)],
     }
     let previous = match snapshots(clipboard) {
         Ok(previous) => previous,
-        Err(error) => return vec![Trouble::NotPasted(error.into())],
+        Err(error) => return vec![Trouble::NotInserted(error.into())],
     };
-    for (selection, previous) in SELECTIONS.iter().zip(&previous) {
-        if let Previous::Kept { lost, .. } = previous {
-            for (mime, why) in lost {
-                log::eprint(format_args!(
-                    "the {selection}'s {mime} does not come back after the insertion: {why}"
-                ));
-            }
-        }
-    }
     let mut troubles = Vec::new();
-    let mut offered = Vec::new();
+    let mut offered: Vec<Arc<Snapshot>> = Vec::new();
+    let mut taken = [false; 2];
     let mut rest = text;
     while !rest.is_empty() {
-        if !offered.is_empty() {
-            let stopped = match held_back(desktop, clipboard, keyboard, waits.modifiers) {
-                Ok(None) => None,
-                Ok(Some(why)) => Some(NotPasted::Rest(why)),
-                Err(error) => {
-                    troubles.push(Trouble::PieceNotPasted(error));
-                    Some(NotPasted::RestAfterAFailure)
-                }
-            };
+        if let Some(last) = offered.last() {
+            let mut stopped = clipboard_changed(clipboard, last, &mut taken);
+            if stopped.is_none() {
+                stopped = match held_back(desktop, clipboard, keyboard, waits.modifiers) {
+                    Ok(None) => clipboard_changed(clipboard, last, &mut taken),
+                    Ok(Some(why)) => Some(NotPasted::Rest(why)),
+                    Err(error) => {
+                        troubles.push(Trouble::PieceNotPasted(error));
+                        Some(NotPasted::RestAfterAFailure)
+                    }
+                };
+            }
             if let Some(what) = stopped {
                 troubles.push(left_on_the_clipboard(clipboard, rest, what));
                 break;
             }
         }
         let (piece, after) = rest.split_at(piece_end(rest, piece_max_chars));
+        let in_pieces = !offered.is_empty() || !after.is_empty();
         let piece = Arc::new(contents::final_text(piece));
         offered.push(Arc::clone(&piece));
         if let Err(error) = offer_and_press(clipboard, keyboard, &piece) {
             if offered.len() == 1 {
-                troubles.push(Trouble::NotPasted(error));
+                troubles.push(Trouble::NotInserted(error));
             } else {
                 troubles.push(Trouble::PieceNotPasted(error));
                 troubles.push(left_on_the_clipboard(
@@ -550,9 +565,14 @@ fn paste<D: Desktop>(
             }
             break;
         }
-        let errors = wait_for_the_read(desktop, clipboard, keyboard, waits.restore);
-        if !errors.is_empty() {
-            troubles.extend(errors.into_iter().map(Trouble::AfterTheKey));
+        let waited = wait_for_the_read(desktop, clipboard, keyboard, waits.restore);
+        if !waited.errors.is_empty() {
+            let after_the_key: fn(PasteError) -> Trouble = if in_pieces {
+                Trouble::PieceAfterTheKey
+            } else {
+                Trouble::AfterTheKey
+            };
+            troubles.extend(waited.errors.into_iter().map(after_the_key));
             if !after.is_empty() {
                 troubles.push(left_on_the_clipboard(
                     clipboard,
@@ -562,12 +582,22 @@ fn paste<D: Desktop>(
             }
             break;
         }
+        if !waited.read && !after.is_empty() {
+            troubles.push(Trouble::PieceUnread(waits.restore));
+            troubles.push(left_on_the_clipboard(
+                clipboard,
+                rest,
+                NotPasted::RestAfterAFailure,
+            ));
+            break;
+        }
         rest = after;
     }
     for (selection, previous) in SELECTIONS.into_iter().zip(previous) {
-        if offered
-            .iter()
-            .any(|piece| clipboard.offers(selection, piece))
+        if !taken[selection as usize]
+            && offered
+                .iter()
+                .any(|piece| clipboard.offers(selection, piece))
             && let Err(error) = restore(clipboard, selection, previous)
         {
             troubles.push(Trouble::NotRestored(selection, error));
@@ -576,7 +606,22 @@ fn paste<D: Desktop>(
     troubles
 }
 
-/// The limit counts UTF-16 code units, as Claude Code does.
+/// Notes each selection another application set since the piece was offered; a changed
+/// clipboard stops the pieces, a changed primary selection only keeps its previous contents
+/// from coming back.
+fn clipboard_changed(
+    clipboard: &impl Selections,
+    piece: &Arc<Snapshot>,
+    taken: &mut [bool; 2],
+) -> Option<NotPasted> {
+    for selection in SELECTIONS {
+        if !clipboard.offers(selection, piece) {
+            taken[selection as usize] = true;
+        }
+    }
+    taken[Selection::Clipboard as usize].then_some(NotPasted::RestAfterTheClipboardChanged)
+}
+
 fn piece_end(text: &str, max_chars: usize) -> usize {
     if max_chars == 0 || text.encode_utf16().count() <= max_chars {
         return text.len();
@@ -637,10 +682,20 @@ fn left_on_the_clipboard(clipboard: &mut impl Selections, text: &str, what: NotP
 }
 
 fn snapshots(clipboard: &mut impl Selections) -> Result<[Previous; 2], ClipboardError> {
-    Ok([
+    let previous = [
         clipboard.snapshot(Selection::Clipboard)?,
         clipboard.snapshot(Selection::Primary)?,
-    ])
+    ];
+    for (selection, previous) in SELECTIONS.iter().zip(&previous) {
+        if let Previous::Kept { lost, .. } = previous {
+            for (mime, why) in lost {
+                log::eprint(format_args!(
+                    "the {selection}'s {mime} does not come back after the insertion: {why}"
+                ));
+            }
+        }
+    }
+    Ok(previous)
 }
 
 fn offer_and_press(
@@ -681,14 +736,19 @@ fn wait_for_the_session<D: Desktop>(
         .map_err(PasteError::from)
 }
 
-/// Serves the final text until the restore is due; once the key is sent, a failed input
-/// emulation does not cut this short, as the window may still be reading the text.
+struct Waited {
+    errors: Vec<PasteError>,
+    read: bool,
+}
+
+/// Serves a pasted text or piece until its restore clock runs out; once the key is sent, a failed
+/// input emulation does not cut this short, as the window may still be reading it.
 fn wait_for_the_read<D: Desktop>(
     desktop: &mut D,
     clipboard: &mut D::Clipboard,
     keyboard: &mut D::Keyboard,
     timeout: Duration,
-) -> Vec<PasteError> {
+) -> Waited {
     let mut errors = Vec::new();
     let mut keyboard = Some(keyboard);
     let mut clock = RestoreClock::started(Instant::now(), timeout);
@@ -698,7 +758,7 @@ fn wait_for_the_read<D: Desktop>(
         }
         let restore_at = clock.restore_at();
         if Instant::now() >= restore_at {
-            return errors;
+            break;
         }
         if let Err(error) = desktop.wait(
             Some(&mut *clipboard),
@@ -708,9 +768,13 @@ fn wait_for_the_read<D: Desktop>(
             let clipboard_failed = matches!(error, PasteError::Clipboard(_));
             errors.push(error);
             if clipboard_failed || keyboard.take().is_none() {
-                return errors;
+                break;
             }
         }
+    }
+    Waited {
+        errors,
+        read: clock.was_read(),
     }
 }
 
@@ -952,6 +1016,10 @@ mod tests {
         unanswered_for: usize,
         /// The `held_for` each sync sets, in order, while any is left.
         holds: Vec<usize>,
+        /// Whether a window reads what each press pastes, in order; once none is left, every
+        /// press is read.
+        reads: Vec<bool>,
+        read_pending: bool,
     }
 
     impl Script {
@@ -987,6 +1055,8 @@ mod tests {
             answer_after: 0,
             unanswered_for: 0,
             holds: Vec::new(),
+            reads: Vec::new(),
+            read_pending: false,
         }))
     }
 
@@ -1184,7 +1254,9 @@ mod tests {
                 return script.step(step.to_owned()).map_err(Failure::paste);
             };
             if keyboard.is_some() && (script.unanswered_for > 0 || script.held_for > 0) {
-                script.happened.push("wait for the modifiers".to_owned());
+                script
+                    .step("wait for the modifiers".to_owned())
+                    .map_err(Failure::paste)?;
                 if script.unanswered_for == usize::MAX || script.held_for == usize::MAX {
                     thread::sleep(until.saturating_duration_since(Instant::now()));
                 } else {
@@ -1265,16 +1337,23 @@ mod tests {
         }
 
         fn take_reads(&mut self) -> Vec<(String, Instant)> {
-            Vec::new()
+            let mut script = self.script.borrow_mut();
+            if !script.read_pending {
+                return Vec::new();
+            }
+            script.read_pending = false;
+            vec![("text/plain;charset=utf-8".to_owned(), Instant::now())]
         }
     }
 
     impl PasteKey for FakeKeyboard {
         fn press(&mut self) -> Result<(), KeyboardError> {
-            self.0
-                .borrow_mut()
+            let mut script = self.0.borrow_mut();
+            script
                 .step("press Shift+Insert".to_owned())
-                .map_err(Failure::keyboard)
+                .map_err(Failure::keyboard)?;
+            script.read_pending = script.reads.is_empty() || script.reads.remove(0);
+            Ok(())
         }
 
         fn request_sync(&mut self) -> Result<(), KeyboardError> {
@@ -1344,7 +1423,7 @@ mod tests {
         assert!(
             matches!(
                 troubles[..],
-                [Trouble::NotPasted(PasteError::Keyboard(
+                [Trouble::NotInserted(PasteError::Keyboard(
                     KeyboardError::Paused
                 ))]
             ),
@@ -1423,7 +1502,10 @@ mod tests {
         let troubles = dictated(&mut worker(&script, None), "lost");
 
         assert!(
-            matches!(troubles[..], [Trouble::NotPasted(PasteError::Clipboard(_))]),
+            matches!(
+                troubles[..],
+                [Trouble::NotInserted(PasteError::Clipboard(_))]
+            ),
             "{troubles:?}"
         );
         assert_eq!(
@@ -1451,7 +1533,7 @@ mod tests {
             matches!(
                 troubles[..],
                 [
-                    Trouble::NotPasted(PasteError::Keyboard(KeyboardError::Paused)),
+                    Trouble::NotInserted(PasteError::Keyboard(KeyboardError::Paused)),
                     Trouble::NotRestored(Selection::Clipboard, _),
                 ]
             ),
@@ -1479,7 +1561,7 @@ mod tests {
         let failed = || PasteError::from(KeyboardError::Paused);
 
         for trouble in [
-            Trouble::NotPasted(failed()),
+            Trouble::NotInserted(failed()),
             Trouble::AfterTheKey(failed()),
             Trouble::NotCopied(
                 NotPasted::Whole(NoPaste::KeysUnknown),
@@ -1498,7 +1580,7 @@ mod tests {
     fn each_failure_says_whether_the_paste_key_was_sent() {
         let failed = || PasteError::from(KeyboardError::Paused);
 
-        let not_pasted = Trouble::NotPasted(failed()).to_string();
+        let not_pasted = Trouble::NotInserted(failed()).to_string();
         let after_the_key = Trouble::AfterTheKey(failed()).to_string();
         let not_restored =
             Trouble::NotRestored(Selection::Primary, ClipboardError::Finished).to_string();
@@ -1686,7 +1768,9 @@ mod tests {
         assert!(
             matches!(
                 troubles[..],
-                [Trouble::NotPasted(PasteError::Portal(PortalError::Denied))]
+                [Trouble::NotInserted(PasteError::Portal(
+                    PortalError::Denied
+                ))]
             ),
             "{troubles:?}"
         );
@@ -1759,7 +1843,9 @@ mod tests {
         assert!(
             matches!(
                 first[..],
-                [Trouble::NotPasted(PasteError::Portal(PortalError::Denied))]
+                [Trouble::NotInserted(PasteError::Portal(
+                    PortalError::Denied
+                ))]
             ),
             "{first:?}"
         );
@@ -2448,8 +2534,15 @@ mod tests {
     }
 
     fn with_pieces(script: &Shared, piece_max_chars: usize) -> Worker<FakeDesktop> {
-        let mut worker = worker(script, None);
-        worker.piece_max_chars = piece_max_chars;
+        let mut worker = Worker::new(
+            FakeDesktop(Rc::clone(script)),
+            &InsertionConfig {
+                piece_max_chars,
+                ..INSERTION
+            },
+            None,
+        );
+        worker.waits.modifiers = WAITED;
         worker
     }
 
@@ -2613,7 +2706,9 @@ mod tests {
             matches!(
                 troubles[..],
                 [
-                    Trouble::AfterTheKey(PasteError::Keyboard(KeyboardError::Disconnected(None))),
+                    Trouble::PieceAfterTheKey(PasteError::Keyboard(KeyboardError::Disconnected(
+                        None
+                    ))),
                     Trouble::LeftOnTheClipboard(NotPasted::RestAfterAFailure),
                 ]
             ),
@@ -2631,7 +2726,8 @@ mod tests {
     }
 
     #[test]
-    fn a_first_piece_that_fails_leaves_nothing_on_the_clipboard_as_a_whole_text_does() {
+    fn a_first_piece_that_fails_before_its_key_leaves_nothing_on_the_clipboard_as_a_whole_text_does()
+     {
         let script = script([text("copied"), text("selected")]);
         failing(&script, "press Shift+Insert", Failure::Paused);
 
@@ -2640,7 +2736,7 @@ mod tests {
         assert!(
             matches!(
                 troubles[..],
-                [Trouble::NotPasted(PasteError::Keyboard(
+                [Trouble::NotInserted(PasteError::Keyboard(
                     KeyboardError::Paused
                 ))]
             ),
@@ -2662,19 +2758,158 @@ mod tests {
         let piece_failed =
             Trouble::PieceNotPasted(PasteError::from(KeyboardError::Paused)).to_string();
 
+        let piece_after_the_key =
+            Trouble::PieceAfterTheKey(PasteError::from(KeyboardError::Paused)).to_string();
+        let unread = Trouble::PieceUnread(Duration::from_millis(1000)).to_string();
+
         assert_eq!(
             left(NotPasted::Rest(NoPaste::ModifierHeld { seconds: 3 })),
-            "a modifier key is still held 3 s after a piece of this final text was pasted, so \
-             the rest of this final text is not pasted and stays on the clipboard"
+            "a modifier key is still held 3 s into the wait before the next piece of this final \
+             text, so the rest of this final text is not pasted and stays on the clipboard"
         );
         assert_eq!(
             left(NotPasted::RestAfterAFailure),
-            "a piece of this final text failed, so the rest of this final text is not pasted and \
-             stays on the clipboard"
+            "the pieces of this final text stopped at a failure, so the rest of this final text \
+             is not pasted and stays on the clipboard"
+        );
+        assert_eq!(
+            left(NotPasted::RestAfterTheClipboardChanged),
+            "another application set the clipboard while this final text was pasted in pieces, so \
+             the rest of this final text is not pasted and stays on the clipboard"
         );
         assert!(
             piece_failed.starts_with("cannot paste a piece of this final text"),
             "{piece_failed}"
+        );
+        assert!(
+            piece_after_the_key.starts_with("the paste key of a piece of this final text was sent")
+                && piece_after_the_key.contains("if that piece is not at the cursor"),
+            "{piece_after_the_key}"
+        );
+        assert_eq!(
+            unread,
+            "no window read a piece of this final text within 1000 ms of its paste key"
+        );
+    }
+
+    #[test]
+    fn a_held_back_wait_that_fails_before_a_later_piece_leaves_the_rest_from_it_on_the_clipboard() {
+        let script = script([text("copied"), text("selected")]);
+        script.borrow_mut().holds = vec![0, 1];
+        failing(&script, "wait for the modifiers", Failure::SessionEnded);
+
+        let troubles = dictated(&mut with_pieces(&script, 20), TWO_SENTENCES);
+
+        assert!(
+            matches!(
+                troubles[..],
+                [
+                    Trouble::PieceNotPasted(PasteError::Keyboard(KeyboardError::Disconnected(
+                        None
+                    ))),
+                    Trouble::LeftOnTheClipboard(NotPasted::RestAfterAFailure),
+                ]
+            ),
+            "{troubles:?}"
+        );
+        assert_eq!(
+            happened(&script)[9..],
+            [
+                "wait for the modifiers",
+                "offer the clipboard:  Bis morgen früh.",
+                "sync",
+                "offer the primary selection: selected",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_question_mark_and_an_exclamation_mark_before_a_space_end_a_piece() {
+        let lead = script([Previous::Empty, Previous::Empty]);
+        let question = script([Previous::Empty, Previous::Empty]);
+
+        inserted(&mut with_pieces(&lead, 12), "Wirklich? Ja! eins zwei");
+        inserted(&mut with_pieces(&question, 12), "Na? eins zwei drei");
+
+        assert_eq!(pasted(&lead), ["Wirklich?", " Ja!", " eins zwei"]);
+        assert_eq!(pasted(&question), ["Na?", " eins zwei", " drei"]);
+    }
+
+    #[test]
+    fn a_character_longer_than_the_limit_is_a_piece_of_its_own() {
+        let script = script([Previous::Empty, Previous::Empty]);
+
+        inserted(&mut with_pieces(&script, 1), "😀😀");
+
+        assert_eq!(pasted(&script), ["😀", "😀"]);
+    }
+
+    #[test]
+    fn a_piece_no_window_reads_stops_the_pieces_and_goes_on_the_clipboard_with_the_rest() {
+        let script = script([Previous::Empty, Previous::Empty]);
+        script.borrow_mut().reads = vec![true, false];
+
+        let troubles = dictated(&mut with_pieces(&script, 6), "Eins. Zwei. Drei.");
+
+        assert!(
+            matches!(
+                troubles[..],
+                [
+                    Trouble::PieceUnread(_),
+                    Trouble::LeftOnTheClipboard(NotPasted::RestAfterAFailure),
+                ]
+            ),
+            "{troubles:?}"
+        );
+        assert_eq!(pasted(&script), ["Eins.", " Zwei."]);
+        assert_eq!(
+            script.borrow().offered.last(),
+            Some(&(Selection::Clipboard, contents::copied_text(" Zwei. Drei.")))
+        );
+    }
+
+    #[test]
+    fn a_clipboard_another_application_sets_between_pieces_stops_them_and_takes_the_rest() {
+        let script = script([text("copied"), text("selected")]);
+        script.borrow_mut().taken_during_the_wait = Some(Selection::Clipboard);
+
+        let troubles = dictated(&mut with_pieces(&script, 20), TWO_SENTENCES);
+
+        assert_eq!(
+            unpasted(&troubles),
+            [Some((NotPasted::RestAfterTheClipboardChanged, Ok(())))]
+        );
+        assert_eq!(
+            happened(&script)[8..],
+            [
+                "wait",
+                "someone else sets the clipboard",
+                "offer the clipboard:  Bis morgen früh.",
+                "sync",
+                "offer the primary selection: selected",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_primary_selection_another_application_sets_between_pieces_stays_after_them() {
+        let script = script([text("copied"), text("selected")]);
+        script.borrow_mut().taken_during_the_wait = Some(Selection::Primary);
+
+        inserted(&mut with_pieces(&script, 20), TWO_SENTENCES);
+
+        assert_eq!(
+            happened(&script)[8..],
+            [
+                "wait",
+                "someone else sets the primary selection",
+                "offer the clipboard:  Bis morgen früh.",
+                "offer the primary selection:  Bis morgen früh.",
+                "sync",
+                "press Shift+Insert",
+                "wait",
+                "offer the clipboard: copied",
+            ]
         );
     }
 }

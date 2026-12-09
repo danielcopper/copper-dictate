@@ -170,8 +170,9 @@ pub(crate) fn final_text(text: &str) -> Snapshot {
     snapshot
 }
 
-/// When the previous contents come back after the paste key was sent: [`GRACE`] after the
-/// target's first read of the final text, at the latest after the timeout.
+/// When a pasted text or piece is done after its paste key, and the previous contents come back
+/// or the next piece follows: [`GRACE`] after the target's first read of it, at the latest
+/// after the timeout.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RestoreClock {
     latest: Instant,
@@ -192,6 +193,10 @@ impl RestoreClock {
         if TEXT_TYPES.contains(&mime) && self.first_read.is_none() {
             self.first_read = Some(at);
         }
+    }
+
+    pub(crate) fn was_read(&self) -> bool {
+        self.first_read.is_some()
     }
 
     pub(crate) fn restore_at(&self) -> Instant {

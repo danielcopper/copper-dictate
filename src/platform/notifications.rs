@@ -115,15 +115,7 @@ impl Notifier for Notifications {
     }
 
     fn not_pasted(&self, what: NotPasted, copied: Result<(), &str>) {
-        self.send(Command::Show(match what {
-            NotPasted::Whole(why) => not_pasted(why, copied),
-            NotPasted::Rest(why) => pasted_in_part(&rest_held_back(why), copied),
-            NotPasted::RestAfterAFailure => pasted_in_part(
-                "Pasting a piece of the final text failed, as the daemon's log says, so the rest \
-                 of it was not pasted",
-                copied,
-            ),
-        }));
+        self.send(Command::Show(not_pasted(what, copied)));
     }
 }
 
@@ -351,56 +343,67 @@ fn incomplete(reason: &str) -> Message {
     )
 }
 
-fn not_pasted(why: NoPaste, copied: Result<(), &str>) -> Message {
-    let why = match why {
-        NoPaste::ModifierHeld { seconds } => format!(
-            "A modifier key such as Meta was still held {seconds} seconds after the final text \
-             was ready, so it was not pasted"
-        ),
-        NoPaste::NoAnswer { seconds } => format!(
-            "The desktop did not say within {seconds} seconds whether a modifier key such as Meta \
-             was held, so the final text was not pasted"
-        ),
-        NoPaste::KeysUnknown => "Whether a modifier key such as Meta was held was unknown, as the \
-             remote control connected only once the final text was ready, so it was not pasted"
+fn not_pasted(what: NotPasted, copied: Result<(), &str>) -> Message {
+    let why = match what {
+        NotPasted::Whole(why) => held_back(why, false),
+        NotPasted::Rest(why) => held_back(why, true),
+        NotPasted::RestAfterAFailure => {
+            "Pasting a piece of the final text failed, as the daemon's \
+             log says, so the rest of it was not pasted"
+                .to_owned()
+        }
+        NotPasted::RestAfterTheClipboardChanged => "Another application set the clipboard while \
+             the final text was pasted in pieces, so the rest of it was not pasted"
             .to_owned(),
     };
-    match copied {
-        Ok(()) => message(
+    match (what, copied) {
+        (NotPasted::Whole(_), Ok(())) => message(
             "Final text not pasted",
             &format!("{why}. It is on the clipboard: paste it with Ctrl+V."),
             false,
         ),
-        Err(reason) => message(
+        (NotPasted::Whole(_), Err(reason)) => message(
             "Final text not inserted",
+            &format!("{why}, and it could not be put on the clipboard: {reason}."),
+            false,
+        ),
+        (_, Ok(())) => message(
+            "Final text pasted in part",
+            &format!("{why}. The rest is on the clipboard: paste it with Ctrl+V."),
+            false,
+        ),
+        (_, Err(reason)) => message(
+            "Final text pasted in part",
             &format!("{why}, and it could not be put on the clipboard: {reason}."),
             false,
         ),
     }
 }
 
-fn rest_held_back(why: NoPaste) -> String {
+fn held_back(why: NoPaste, before_a_later_piece: bool) -> String {
+    let (since, it, text) = if before_a_later_piece {
+        (
+            "a piece of the final text was pasted",
+            "the rest of it",
+            "the rest of the final text",
+        )
+    } else {
+        ("the final text was ready", "it", "the final text")
+    };
     match why {
         NoPaste::ModifierHeld { seconds } => format!(
-            "A modifier key such as Meta was still held {seconds} seconds after a piece of the \
-             final text was pasted, so the rest of it was not pasted"
+            "A modifier key such as Meta was still held {seconds} seconds after {since}, so {it} \
+             was not pasted"
         ),
         NoPaste::NoAnswer { seconds } => format!(
             "The desktop did not say within {seconds} seconds whether a modifier key such as Meta \
-             was held, so the rest of the final text was not pasted"
+             was held, so {text} was not pasted"
         ),
-        NoPaste::KeysUnknown => "Whether a modifier key such as Meta was held was unknown, so the \
-             rest of the final text was not pasted"
-            .to_owned(),
+        NoPaste::KeysUnknown => format!(
+            "Whether a modifier key such as Meta was held was unknown, as the remote control \
+             connected only once the final text was ready, so {it} was not pasted"
+        ),
     }
-}
-
-fn pasted_in_part(why: &str, copied: Result<(), &str>) -> Message {
-    let body = match copied {
-        Ok(()) => format!("{why}. The rest is on the clipboard: paste it with Ctrl+V."),
-        Err(reason) => format!("{why}, and it could not be put on the clipboard: {reason}."),
-    };
-    message("Final text pasted in part", &body, false)
 }
 
 fn cut(answer: &str) -> String {
@@ -878,8 +881,11 @@ mod tests {
             NotPasted::RestAfterAFailure,
             Err("the compositor ended the clipboard device"),
         );
+        shows
+            .notifications
+            .not_pasted(NotPasted::RestAfterTheClipboardChanged, Ok(()));
 
-        let messages = shows.messages(4);
+        let messages = shows.messages(5);
         assert!(
             messages
                 .iter()
@@ -908,6 +914,11 @@ mod tests {
             "Pasting a piece of the final text failed, as the daemon's log says, so the rest of it \
              was not pasted, and it could not be put on the clipboard: the compositor ended the \
              clipboard device."
+        );
+        assert_eq!(
+            messages[4].body,
+            "Another application set the clipboard while the final text was pasted in pieces, so \
+             the rest of it was not pasted. The rest is on the clipboard: paste it with Ctrl+V."
         );
     }
 

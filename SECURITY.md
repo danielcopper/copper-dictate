@@ -85,14 +85,16 @@ copper-dictate runs as a daemon under your user and records from the default mic
 - **Insertion at the cursor** (KDE Plasma on Wayland): the final text, without its control characters, is set as the
   clipboard and the primary selection through the compositor's `ext-data-control`, marked so Klipper keeps no copy. Any
   application on the desktop can read it there until the previous contents come back, at most `restore_timeout_ms` after
-  the paste key; a text over `piece_max_chars` goes there piece by piece, each up to `restore_timeout_ms` after its
-  paste key, and the previous contents come back after the last. Those previous contents (the types and the limit
+  the paste key; a text over `piece_max_chars` goes there piece by piece, each until the next piece replaces it: up to
+  `restore_timeout_ms` after its paste key, and up to 3 seconds more while a modifier key is still held before the next
+  piece; the previous contents come back after the last. Those previous contents (the types and the limit
   [the README](README.md#insertion-at-the-cursor) names) stay in the daemon's memory, offered again, until another
   application sets that selection; contents marked for password managers are neither kept nor offered again. When a
   modifier key is still held 3 seconds after the text was ready, or the daemon cannot tell whether one is, no key is
   sent: the text is set as the clipboard alone, without the Klipper mark, and stays there, as the Retry action's text
-  does, until another application sets the clipboard; the rest of a text pasted in pieces does the same when a modifier
-  key is still held 3 seconds before a later piece or a later piece fails.
+  does, until another application sets the clipboard; the rest of a text pasted in pieces does the same when the pieces
+  stop before the last: a modifier key still held, or the key state unknown, 3 seconds into the wait for a later piece,
+  a piece that fails or that no window reads, or another application setting the clipboard between pieces.
 - **Overlay** (KDE Plasma on Wayland): the daemon runs `copper-dictate overlay` as its child and writes to its standard
   input, a pipe only the two share, which step a dictation is at and, about 30 times a second while the microphone
   records, its loudness, and with the live preview on, the end of the live text: up to the last 400 characters of its

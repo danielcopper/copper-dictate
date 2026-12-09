@@ -47,7 +47,8 @@ pub(crate) struct NotificationConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InsertionConfig {
-    /// How long the previous clipboard waits for the target to read the final text.
+    /// How long a pasted text or piece waits for the target to read it before the previous
+    /// contents come back or the next piece follows.
     pub(crate) restore_timeout: Duration,
     /// The most UTF-16 code units one piece of a final text holds; 0 pastes every text whole.
     pub(crate) piece_max_chars: usize,
@@ -1180,7 +1181,7 @@ api_key_file = \"absent.key\"
     }
 
     #[test]
-    fn the_piece_limit_is_configurable_and_zero_turns_the_pieces_off() {
+    fn the_piece_limit_is_read_from_the_insertion_section_zero_included() {
         let dir = TempDir::new();
         let limited = write_config(
             &dir,
