@@ -343,15 +343,15 @@ before the first piece and come back after the last; each piece waits, as the fi
 and the next follows once the window has read it. When the pieces stop early, the ones already pasted stay, the rest of
 the text is set as the clipboard alone, as above, and a notification "Final text pasted in part" says why. They stop
 before a later piece when a modifier key is still held 3 seconds into the wait for it, or the desktop has not said by
-then whether one is, or when that piece fails before its paste key: the rest then starts with that piece, and a
-clipboard another application set meanwhile is what the notification names. When no window reads a piece within
-`restore_timeout_ms`, the last one included, the rest starts with that piece too; when it is the first, the whole text
-goes on the clipboard instead and the notification is "Final text not pasted". They stop after a piece when something
-fails once its paste key was sent, or another application sets the clipboard meanwhile: the rest then starts with the
-next piece, and after the last piece there is none. A first piece that fails before its paste key leaves nothing on the
-clipboard, as a text pasted whole does. A primary selection another application sets between pieces is kept and comes
-back at the end in place of the previous contents, while the later pieces still go there for the paste key.
-`piece_max_chars = 0` pastes every text in one piece.
+then whether one is, or when that piece fails before its paste key: the rest then starts with that piece, and when a
+modifier key was held or its state unknown, a clipboard another application set meanwhile is what the notification
+names. When no window reads a piece within `restore_timeout_ms`, the last one included, the rest starts with that piece
+too; when it is the first, the whole text goes on the clipboard instead and the notification is "Final text not pasted".
+They stop after a piece when something fails once its paste key was sent, or another application sets the clipboard
+meanwhile: the rest then starts with the next piece, and after the last piece there is none. A first piece that fails
+before its paste key leaves nothing on the clipboard, as a text pasted whole does. A primary selection another
+application sets between pieces is kept and comes back at the end in place of the previous contents, while the later
+pieces still go there for the paste key. `piece_max_chars = 0` pastes every text in one piece.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon
