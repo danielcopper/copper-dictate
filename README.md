@@ -264,30 +264,30 @@ is kept; when it could not be kept, the notification says why instead. Two notif
 at the cursor or, from the Retry action, on the clipboard: "Final text not corrected", when the correction failed or ran
 out of time, and "Text may miss words", when without a final server the live server failed on speech no later window
 held; each gives the reason. A final text that is not pasted, because a modifier key was still held 3 seconds after it
-was ready or the daemon could not tell whether one was, stays on the clipboard, and a notification "Final text not
-pasted" says why and to paste it with Ctrl+V, or "Final text not inserted" when it could not be put on the clipboard
-either, with the reason. A text pasted in pieces that stops before its last piece (a modifier key still held, a piece
-that fails or that no window reads, or another application setting the clipboard; "Insertion at the cursor" below has
-the details) leaves the rest on the clipboard, and a notification "Final text pasted in part" says why and to paste the
-rest with Ctrl+V, or that the rest could not be put on the clipboard, with the reason. Clicking a notification moves the
-keyboard focus to it, so the Retry action does not insert: it sends the recording again and puts the final text, as an
-insertion would paste it, on the clipboard, a notification "Final text copied" says to paste it with Ctrl+V, and the
-kept recording is deleted. A final text that comes back blank is copied nowhere and deletes the recording too, and a
-notification "Retry gave no text" says so. When the text cannot be put on the clipboard, the daemon's log gives the
-reason, the recording is kept, and a notification "Final text not copied" says why and offers the Retry action again;
-when the recording is no longer kept by then (a newer failure replaced it, say), that notification says the text could
-not be kept either and offers no Retry action. A notification with the Retry action does not expire, so KDE Plasma keeps
-it with its action in the notification history once the popup is gone; it closes once its recording is retried, or at
-the next failure of the final server. Every notification names the desktop entry `install-desktop` writes, since Plasma
-keeps notifications without an installed desktop entry out of its history: they reach the history once `install-desktop`
-has run, and without that entry the Retry action stays in the popup only. Since Plasma removes the actions of a
-notification whose daemon stopped, a daemon that starts with a kept recording it can read shows a notification with the
-Retry action for it, and one with a kept recording it cannot read names the file and the reason only in its log. A
-recording without speech is no failure and shows none, and neither does a `retry` with nothing to retry, which the Retry
-action says in the daemon's log; when the Retry action finds a kept recording it cannot read, a notification names the
-file and the reason. `enabled = false` in `[notifications]` turns the notifications off; `retry` works all the same.
-Without a session bus, the daemon says at start that it cannot show notifications and dictates on; a notification the
-desktop does not take is named on stderr.
+was ready, the daemon could not tell whether one was, or no window read the first piece of a text pasted in pieces,
+stays on the clipboard, and a notification "Final text not pasted" says why and to paste it with Ctrl+V, or "Final text
+not inserted" when it could not be put on the clipboard either, with the reason. A text pasted in pieces that stops
+before its last piece (a modifier key still held, a piece that fails or that no window reads, or another application
+setting the clipboard; "Insertion at the cursor" below has the details) leaves the rest on the clipboard, and a
+notification "Final text pasted in part" says why and to paste the rest with Ctrl+V, or that the rest could not be put
+on the clipboard, with the reason. Clicking a notification moves the keyboard focus to it, so the Retry action does not
+insert: it sends the recording again and puts the final text, as an insertion would paste it, on the clipboard, a
+notification "Final text copied" says to paste it with Ctrl+V, and the kept recording is deleted. A final text that
+comes back blank is copied nowhere and deletes the recording too, and a notification "Retry gave no text" says so. When
+the text cannot be put on the clipboard, the daemon's log gives the reason, the recording is kept, and a notification
+"Final text not copied" says why and offers the Retry action again; when the recording is no longer kept by then (a
+newer failure replaced it, say), that notification says the text could not be kept either and offers no Retry action. A
+notification with the Retry action does not expire, so KDE Plasma keeps it with its action in the notification history
+once the popup is gone; it closes once its recording is retried, or at the next failure of the final server. Every
+notification names the desktop entry `install-desktop` writes, since Plasma keeps notifications without an installed
+desktop entry out of its history: they reach the history once `install-desktop` has run, and without that entry the
+Retry action stays in the popup only. Since Plasma removes the actions of a notification whose daemon stopped, a daemon
+that starts with a kept recording it can read shows a notification with the Retry action for it, and one with a kept
+recording it cannot read names the file and the reason only in its log. A recording without speech is no failure and
+shows none, and neither does a `retry` with nothing to retry, which the Retry action says in the daemon's log; when the
+Retry action finds a kept recording it cannot read, a notification names the file and the reason. `enabled = false` in
+`[notifications]` turns the notifications off; `retry` works all the same. Without a session bus, the daemon says at
+start that it cannot show notifications and dictates on; a notification the desktop does not take is named on stderr.
 
 ### Shortcuts and autostart
 
@@ -342,9 +342,11 @@ piece waits, as the first does, until no modifier key is held, and the next foll
 the pieces stop early, the ones already pasted stay, the rest of the text is set as the clipboard alone, as above, and a
 notification "Final text pasted in part" says why. They stop before a later piece when a modifier key is still held 3
 seconds into the wait for it, or the desktop has not said by then whether one is, or when that piece fails before its
-paste key, and after a piece no window reads within `restore_timeout_ms`: the rest then starts with that piece. They
-stop after a piece when something fails once its paste key was sent, or another application sets the clipboard
-meanwhile: the rest then starts with the next piece. `piece_max_chars = 0` pastes every text in one piece.
+paste key, and after a later piece no window reads within `restore_timeout_ms`: the rest then starts with that piece.
+When no window reads the first piece within `restore_timeout_ms`, the whole text goes on the clipboard instead, and the
+notification is "Final text not pasted". They stop after a piece when something fails once its paste key was sent, or
+another application sets the clipboard meanwhile: the rest then starts with the next piece. `piece_max_chars = 0` pastes
+every text in one piece.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon

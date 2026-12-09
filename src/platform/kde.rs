@@ -136,6 +136,9 @@ fn why_not_pasted(what: &NotPasted) -> String {
         NoPaste::KeysUnknown => "the input emulation connected only once this final text came, \
              too late to know whether a modifier key is held"
             .to_owned(),
+        NoPaste::FirstPieceUnread { millis } => format!(
+            "no window read the first piece of this final text within {millis} ms of its paste key"
+        ),
     }
 }
 
@@ -583,12 +586,8 @@ fn paste<D: Desktop>(
             break;
         }
         if !waited.read && !after.is_empty() {
-            troubles.push(Trouble::PieceUnread(waits.restore));
-            troubles.push(left_on_the_clipboard(
-                clipboard,
-                rest,
-                NotPasted::RestAfterAFailure,
-            ));
+            let first = offered.len() == 1;
+            troubles.extend(left_unread(clipboard, rest, first, waits.restore));
             break;
         }
         rest = after;
@@ -604,6 +603,26 @@ fn paste<D: Desktop>(
         }
     }
     troubles
+}
+
+fn left_unread(
+    clipboard: &mut impl Selections,
+    rest: &str,
+    first: bool,
+    timeout: Duration,
+) -> Vec<Trouble> {
+    if first {
+        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        return vec![left_on_the_clipboard(
+            clipboard,
+            rest,
+            NotPasted::Whole(NoPaste::FirstPieceUnread { millis }),
+        )];
+    }
+    vec![
+        Trouble::PieceUnread(timeout),
+        left_on_the_clipboard(clipboard, rest, NotPasted::RestAfterAFailure),
+    ]
 }
 
 /// Notes each selection another application set since the piece was offered; a changed
@@ -2909,6 +2928,36 @@ mod tests {
                 "press Shift+Insert",
                 "wait",
                 "offer the clipboard: copied",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_first_piece_no_window_reads_leaves_the_whole_text_on_the_clipboard() {
+        let script = script([text("copied"), text("selected")]);
+        script.borrow_mut().reads = vec![false];
+
+        let troubles = dictated(&mut with_pieces(&script, 20), TWO_SENTENCES);
+
+        assert_eq!(
+            unpasted(&troubles),
+            [Some((
+                NotPasted::Whole(NoPaste::FirstPieceUnread { millis: 5 }),
+                Ok(())
+            ))]
+        );
+        assert_eq!(
+            troubles[0].to_string(),
+            "no window read the first piece of this final text within 5 ms of its paste key, so \
+             this final text is not pasted and stays on the clipboard"
+        );
+        assert_eq!(
+            happened(&script)[8..],
+            [
+                "wait",
+                "offer the clipboard: Grüße aus Köln. Bis morgen früh.",
+                "sync",
+                "offer the primary selection: selected",
             ]
         );
     }

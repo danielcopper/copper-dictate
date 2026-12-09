@@ -345,8 +345,8 @@ fn incomplete(reason: &str) -> Message {
 
 fn not_pasted(what: NotPasted, copied: Result<(), &str>) -> Message {
     let why = match what {
-        NotPasted::Whole(why) => held_back(why, false),
-        NotPasted::Rest(why) => held_back(why, true),
+        NotPasted::Whole(why) => reason(why, false),
+        NotPasted::Rest(why) => reason(why, true),
         NotPasted::RestAfterAFailure => {
             "Pasting a piece of the final text failed, as the daemon's \
              log says, so the rest of it was not pasted"
@@ -380,7 +380,7 @@ fn not_pasted(what: NotPasted, copied: Result<(), &str>) -> Message {
     }
 }
 
-fn held_back(why: NoPaste, before_a_later_piece: bool) -> String {
+fn reason(why: NoPaste, before_a_later_piece: bool) -> String {
     let (since, it, text) = if before_a_later_piece {
         (
             "a piece of the final text was pasted",
@@ -402,6 +402,10 @@ fn held_back(why: NoPaste, before_a_later_piece: bool) -> String {
         NoPaste::KeysUnknown => format!(
             "Whether a modifier key such as Meta was held was unknown, as the remote control \
              connected only once the final text was ready, so {it} was not pasted"
+        ),
+        NoPaste::FirstPieceUnread { millis } => format!(
+            "No window read the first piece of the final text within {millis} ms of its paste \
+             key, so {it} was not pasted"
         ),
     }
 }
@@ -861,6 +865,24 @@ mod tests {
              clipboard: paste it with Ctrl+V."
         );
         assert!(messages.iter().all(|message| !message.retry));
+    }
+
+    #[test]
+    fn a_text_whose_first_piece_no_window_read_is_not_pasted_and_on_the_clipboard() {
+        let shows = Shows::new();
+
+        shows.notifications.not_pasted(
+            NotPasted::Whole(NoPaste::FirstPieceUnread { millis: 1000 }),
+            Ok(()),
+        );
+
+        let message = shows.messages(1).pop().unwrap();
+        assert_eq!(message.summary, "Final text not pasted");
+        assert_eq!(
+            message.body,
+            "No window read the first piece of the final text within 1000 ms of its paste key, so \
+             it was not pasted. It is on the clipboard: paste it with Ctrl+V."
+        );
     }
 
     #[test]

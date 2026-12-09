@@ -121,7 +121,7 @@ pub(crate) enum NotPasted {
     RestAfterTheClipboardChanged,
 }
 
-/// Why the insertion held the paste key back.
+/// Why the insertion did not paste a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPaste {
     /// A modifier key was still held this many seconds into the wait before the paste key.
@@ -131,6 +131,9 @@ pub(crate) enum NoPaste {
     /// The input emulation connected only once the text came, too late to know of a modifier
     /// key held before.
     KeysUnknown,
+    /// No window read the first piece of a text pasted in pieces within this many
+    /// milliseconds of its paste key.
+    FirstPieceUnread { millis: u64 },
 }
 
 /// Puts a final text on the clipboard, where it stays until something else takes its place;
