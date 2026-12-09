@@ -13,21 +13,22 @@ the daemon applies the replacement list in the configuration to the text, keeps 
 pastes the text at the cursor on KDE Plasma (Wayland) once no modifier key is held, or leaves it on the clipboard with a
 notification when one is still held 3 s after the text was ready or the key state is unknown; a text over
 `piece_max_chars` (800 by default) goes in as pieces Claude Code shows in full, pasted one after another, and when a
-modifier key is still held or unknown before a later piece, a piece fails or no window reads it, or another application
-sets the clipboard meanwhile, the rest goes on the clipboard with a notification (the whole text when no window read the
-first piece); a `toggle` run without `--no-print` also prints it; `copper-dictate cancel` discards the dictation, and at
-the recording limit the microphone stops and the dictation waits for one of the two. When the final server fails,
-nothing is inserted, the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `copper-dictate retry`
-sends it again; every failed dictation and refused `toggle` shows a desktop notification
-(`org.freedesktop.Notifications`), the one of a failed final server with a Retry action when its recording is kept; the
-Retry action puts the final text on the clipboard instead of pasting it, as the click takes the focus, and says so, or
-offers the Retry action again when it cannot; a daemon that starts with a kept recording shows one with the Retry action
-for it. While a dictation runs, the overlay shows it: the daemon starts `copper-dictate overlay` as its child with
-itself and writes it the events of `docs/overlay-protocol.md` (recording, the microphone's loudness, the live text, the
-time left near the limit, at the limit, the final text on the way, and the dictation's end) as JSON lines on its
-standard input, and the overlay draws them on KDE Plasma on a layer-shell surface that takes neither focus nor clicks,
-in Rust (`docs/adr/0002-draw-the-overlay-in-rust.md`); a missing overlay costs a log line and the next dictation starts
-it again. With a `[live]` section in the configuration, the daemon sends a window of the recording's speech, its pauses
+modifier key is still held or unknown before a later piece, a later piece fails before its paste key, a piece fails
+after it or no window reads it, or another application sets the clipboard meanwhile, the rest goes on the clipboard with
+a notification (the whole text when no window read the first piece, nothing when the first fails before its paste key);
+a `toggle` run without `--no-print` also prints it; `copper-dictate cancel` discards the dictation, and at the recording
+limit the microphone stops and the dictation waits for one of the two. When the final server fails, nothing is inserted,
+the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `copper-dictate retry` sends it again; every
+failed dictation and refused `toggle` shows a desktop notification (`org.freedesktop.Notifications`), the one of a
+failed final server with a Retry action when its recording is kept; the Retry action puts the final text on the
+clipboard instead of pasting it, as the click takes the focus, and says so, or offers the Retry action again when it
+cannot; a daemon that starts with a kept recording shows one with the Retry action for it. While a dictation runs, the
+overlay shows it: the daemon starts `copper-dictate overlay` as its child with itself and writes it the events of
+`docs/overlay-protocol.md` (recording, the microphone's loudness, the live text, the time left near the limit, at the
+limit, the final text on the way, and the dictation's end) as JSON lines on its standard input, and the overlay draws
+them on KDE Plasma on a layer-shell surface that takes neither focus nor clicks, in Rust
+(`docs/adr/0002-draw-the-overlay-in-rust.md`); a missing overlay costs a log line and the next dictation starts it
+again. With a `[live]` section in the configuration, the daemon sends a window of the recording's speech, its pauses
 shortened, to the live server at the set interval (`interval_ms`, one second by default) while new speech comes and
 until the live server has answered for the last of it, and the overlay shows the live text above its wave: the agreed
 text, the words two windows agree on and the oldest words of a tentative text that, with two seconds before it, or

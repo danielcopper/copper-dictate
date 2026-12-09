@@ -267,8 +267,10 @@ held; each gives the reason. A final text that is not pasted, because a modifier
 was ready, the daemon could not tell whether one was, or no window read the first piece of a text pasted in pieces,
 stays on the clipboard, and a notification "Final text not pasted" says why and to paste it with Ctrl+V, or "Final text
 not inserted" when it could not be put on the clipboard either, with the reason. A text pasted in pieces that stops
-before its last piece (a modifier key still held, a piece that fails or that no window reads, or another application
-setting the clipboard; "Insertion at the cursor" below has the details) leaves the rest on the clipboard, and a
+early leaves the rest on the clipboard: from a later piece on when a modifier key is still held before it or it fails
+before its paste key, from a later piece on that no window reads, the last one included, and after a piece once
+something fails after its paste key or another application sets the clipboard ("Insertion at the cursor" below has the
+details; a first piece that fails before its paste key leaves nothing there, as a text pasted whole does), and a
 notification "Final text pasted in part" says why and to paste the rest with Ctrl+V, or that the rest could not be put
 on the clipboard, with the reason. Clicking a notification moves the keyboard focus to it, so the Retry action does not
 insert: it sends the recording again and puts the final text, as an insertion would paste it, on the clipboard, a
@@ -335,18 +337,21 @@ application sets the clipboard; a dictation in between puts it back like any pre
 A text longer than `piece_max_chars` (800 by default) is pasted in pieces, one after another, since Claude Code shows a
 paste of more than 800 characters only as "[Pasted text #N]" and judges each paste alone. The limit counts UTF-16 code
 units, as Claude Code does, so an umlaut counts once and an emoji twice. A piece ends after the last sentence end (".",
-"!" or "?" before a space) within the limit, or else before the last space, or, within a longer word, at the limit; the
-space at a cut starts the next piece, so the pieces together are the text. The previous contents are kept once before
-the first piece and come back after the last, except in a primary selection another application set meanwhile; each
-piece waits, as the first does, until no modifier key is held, and the next follows once the window has read it. When
-the pieces stop early, the ones already pasted stay, the rest of the text is set as the clipboard alone, as above, and a
-notification "Final text pasted in part" says why. They stop before a later piece when a modifier key is still held 3
-seconds into the wait for it, or the desktop has not said by then whether one is, or when that piece fails before its
-paste key, and after a later piece no window reads within `restore_timeout_ms`: the rest then starts with that piece.
-When no window reads the first piece within `restore_timeout_ms`, the whole text goes on the clipboard instead, and the
-notification is "Final text not pasted". They stop after a piece when something fails once its paste key was sent, or
-another application sets the clipboard meanwhile: the rest then starts with the next piece. `piece_max_chars = 0` pastes
-every text in one piece.
+"!", "?" or "…" before a space) within the limit, or else before the last space, or, within a longer word, at the limit;
+the space at a cut starts the next piece, so the pieces together are the text. The previous contents are kept once
+before the first piece and come back after the last; each piece waits, as the first does, until no modifier key is held,
+and the next follows once the window has read it. When the pieces stop early, the ones already pasted stay, the rest of
+the text is set as the clipboard alone, as above, and a notification "Final text pasted in part" says why. They stop
+before a later piece when a modifier key is still held 3 seconds into the wait for it, or the desktop has not said by
+then whether one is, or when that piece fails before its paste key: the rest then starts with that piece, and a
+clipboard another application set meanwhile is what the notification names. When no window reads a piece within
+`restore_timeout_ms`, the last one included, the rest starts with that piece too; when it is the first, the whole text
+goes on the clipboard instead and the notification is "Final text not pasted". They stop after a piece when something
+fails once its paste key was sent, or another application sets the clipboard meanwhile: the rest then starts with the
+next piece, and after the last piece there is none. A first piece that fails before its paste key leaves nothing on the
+clipboard, as a text pasted whole does. A primary selection another application sets between pieces is kept and comes
+back at the end in place of the previous contents, while the later pieces still go there for the paste key.
+`piece_max_chars = 0` pastes every text in one piece.
 
 The key goes through the desktop's remote-control portal. At the first start Plasma asks for the permission in a "Remote
 Control" dialog; with "Allow restoring on future sessions" ticked, later starts only show a notification, as the daemon

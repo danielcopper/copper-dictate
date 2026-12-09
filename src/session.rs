@@ -112,16 +112,20 @@ pub(crate) type Unpasted = Box<dyn FnOnce(NotPasted, Result<(), String>) + Send>
 pub(crate) enum NotPasted {
     /// The whole text, as the paste key was held back.
     Whole(NoPaste),
+    /// The whole text, as no window read its first piece within this many milliseconds of its
+    /// paste key.
+    WholeUnread { millis: u64 },
     /// The rest after the pieces already pasted, as the paste key was held back before the next.
     Rest(NoPaste),
-    /// The rest after the pieces already pasted, as a piece failed or no window read it.
+    /// The rest from a piece that failed before its paste key or that no window read, or after
+    /// one that failed once its paste key was sent.
     RestAfterAFailure,
     /// The rest after the pieces already pasted, as another application set the clipboard
     /// meanwhile.
     RestAfterTheClipboardChanged,
 }
 
-/// Why the insertion did not paste a text.
+/// Why the insertion held the paste key back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPaste {
     /// A modifier key was still held this many seconds into the wait before the paste key.
@@ -131,9 +135,6 @@ pub(crate) enum NoPaste {
     /// The input emulation connected only once the text came, too late to know of a modifier
     /// key held before.
     KeysUnknown,
-    /// No window read the first piece of a text pasted in pieces within this many
-    /// milliseconds of its paste key.
-    FirstPieceUnread { millis: u64 },
 }
 
 /// Puts a final text on the clipboard, where it stays until something else takes its place;
@@ -357,7 +358,7 @@ fn insertable(text: &str) -> Option<String> {
     (!inserted.trim().is_empty()).then_some(inserted)
 }
 
-const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
+pub(crate) const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Replacement {
