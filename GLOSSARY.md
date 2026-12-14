@@ -88,6 +88,11 @@ The small window that shows a dictation while it runs: that it is recording, the
 final text follows. It takes neither focus nor clicks.\
 _Avoid_: popup, HUD
 
+**Piece**:\
+One paste of a final text too long for a single one: the insertion pastes such a text in pieces, one after another, each
+short enough that Claude Code shows it in full, cut at a sentence end where one fits.\
+_Avoid_: chunk, part
+
 ### Spelling
 
 **Term list**:\

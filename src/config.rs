@@ -22,6 +22,8 @@ const DEFAULT_LIVE_WINDOW_MS: u64 = 15_000;
 const DEFAULT_LIVE_SETTLED_AFTER_MS: u64 = 1000;
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
+/// Claude Code shows a paste of more UTF-16 code units than this only as "[Pasted text #N]".
+const DEFAULT_PIECE_MAX_CHARS: usize = 800;
 const DEFAULT_ANSWER_TIMEOUT_SECONDS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +47,11 @@ pub(crate) struct NotificationConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InsertionConfig {
-    /// How long the previous clipboard waits for the target to read the final text.
+    /// How long a pasted text or piece waits for the target to read it before the previous
+    /// contents come back or the next piece follows.
     pub(crate) restore_timeout: Duration,
+    /// The most UTF-16 code units one piece of a final text holds; 0 pastes every text whole.
+    pub(crate) piece_max_chars: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,12 +293,14 @@ impl Default for RecordingSection {
 #[serde(default, deny_unknown_fields)]
 struct InsertionSection {
     restore_timeout_ms: u64,
+    piece_max_chars: usize,
 }
 
 impl Default for InsertionSection {
     fn default() -> Self {
         Self {
             restore_timeout_ms: DEFAULT_RESTORE_TIMEOUT_MS,
+            piece_max_chars: DEFAULT_PIECE_MAX_CHARS,
         }
     }
 }
@@ -370,6 +377,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         max_recording: Duration::from_secs(file.recording.max_seconds),
         insertion: InsertionConfig {
             restore_timeout: Duration::from_millis(file.insertion.restore_timeout_ms),
+            piece_max_chars: file.insertion.piece_max_chars,
         },
         notifications: NotificationConfig {
             enabled: file.notifications.enabled,
@@ -675,6 +683,7 @@ mod tests {
                 max_recording: Duration::from_mins(15),
                 insertion: InsertionConfig {
                     restore_timeout: Duration::from_secs(1),
+                    piece_max_chars: 800,
                 },
                 notifications: NotificationConfig { enabled: true },
             }
@@ -1169,6 +1178,23 @@ api_key_file = \"absent.key\"
             config.insertion.restore_timeout,
             Duration::from_millis(2500)
         );
+    }
+
+    #[test]
+    fn the_piece_limit_is_read_from_the_insertion_section_zero_included() {
+        let dir = TempDir::new();
+        let limited = write_config(
+            &dir,
+            &format!("{MINIMAL}\n[insertion]\npiece_max_chars = 300\n"),
+        );
+        let limit = load(&limited, &env(&[])).unwrap().insertion.piece_max_chars;
+        let off = write_config(
+            &dir,
+            &format!("{MINIMAL}\n[insertion]\npiece_max_chars = 0\n"),
+        );
+        let without = load(&off, &env(&[])).unwrap().insertion.piece_max_chars;
+
+        assert_eq!((limit, without), (300, 0));
     }
 
     #[test]

@@ -103,14 +103,32 @@ pub(crate) trait Insertion: Send + Sync {
     fn insert(&self, text: String, unpasted: Unpasted);
 }
 
-/// Hears why the insertion held the paste key back and whether the text reached the clipboard
-/// instead.
-pub(crate) type Unpasted = Box<dyn FnOnce(NoPaste, Result<(), String>) + Send>;
+/// Hears what of the text the insertion did not paste and why, and whether that reached the
+/// clipboard instead.
+pub(crate) type Unpasted = Box<dyn FnOnce(NotPasted, Result<(), String>) + Send>;
+
+/// What of a final text the insertion did not paste, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotPasted {
+    /// The whole text, as the paste key was held back.
+    Whole(NoPaste),
+    /// The whole text, as no window read its first piece within this many milliseconds of its
+    /// paste key.
+    WholeUnread { millis: u64 },
+    /// The rest after the pieces already pasted, as the paste key was held back before the next.
+    Rest(NoPaste),
+    /// The rest from a piece that failed before its paste key or that no window read, or after
+    /// one that failed once its paste key was sent.
+    RestAfterAFailure,
+    /// The rest after the pieces already pasted, as another application set the clipboard
+    /// meanwhile.
+    RestAfterTheClipboardChanged,
+}
 
 /// Why the insertion held the paste key back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPaste {
-    /// A modifier key was still held this many seconds after the text came.
+    /// A modifier key was still held this many seconds into the wait before the paste key.
     ModifierHeld { seconds: u64 },
     /// The desktop had not said within this many seconds whether a modifier key is held.
     NoAnswer { seconds: u64 },
@@ -214,9 +232,9 @@ pub(crate) trait Notifier: Send + Sync {
     /// The live text inserted in the final text's place may miss words, as the live server
     /// failed on the way, with the reason.
     fn incomplete(&self, reason: &str);
-    /// The final text was not pasted, for this reason; it is on the clipboard, or not, with the
-    /// reason.
-    fn not_pasted(&self, why: NoPaste, copied: Result<(), &str>);
+    /// The final text, or the rest of it, was not pasted, for this reason; that is on the
+    /// clipboard, or not, with the reason.
+    fn not_pasted(&self, what: NotPasted, copied: Result<(), &str>);
 }
 
 /// What the overlay shows of a dictation.
@@ -340,7 +358,7 @@ fn insertable(text: &str) -> Option<String> {
     (!inserted.trim().is_empty()).then_some(inserted)
 }
 
-const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
+pub(crate) const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Replacement {
@@ -970,11 +988,11 @@ impl Session {
             let session = Arc::clone(self);
             self.parts.insertion.insert(
                 text,
-                Box::new(move |why, copied| {
+                Box::new(move |what, copied| {
                     session
                         .parts
                         .notifier
-                        .not_pasted(why, copied.as_ref().map(|&()| ()).map_err(String::as_str));
+                        .not_pasted(what, copied.as_ref().map(|&()| ()).map_err(String::as_str));
                 }),
             );
             inserted = true;
@@ -1208,7 +1226,7 @@ mod tests {
 
     use super::{
         AudioSource, Busy, Cancelled, Copying, Correction, EndedLive, Failure, FinalServer,
-        FinalText, KeptRecording, LiveRecording, LiveServer, LiveText, NoPaste, NoText,
+        FinalText, KeptRecording, LiveRecording, LiveServer, LiveText, NoPaste, NoText, NotPasted,
         NotTranscribed, Outcome, OverlayEvent, Parts, Recording, Refusal, Replacement, RetryBy,
         SHOWN_LIVE_TEXT, SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Stopped,
         Transcript, countdown, insertable, replaced, shown_end, without_repeated_last_sentence,
@@ -1321,7 +1339,7 @@ mod tests {
     #[test]
     fn a_final_text_the_insertion_leaves_on_the_clipboard_is_notified_with_the_reason() {
         let (microphone, _events) = FakeMicrophone::new(vec![1]);
-        let held = NoPaste::ModifierHeld { seconds: 3 };
+        let held = NotPasted::Whole(NoPaste::ModifierHeld { seconds: 3 });
         let watched = Watched::of_inserting(
             FakeInsertion::not_pasting(held),
             parts(
@@ -1338,7 +1356,7 @@ mod tests {
         assert_eq!(
             watched.notices(),
             [Notice::NotPasted {
-                why: held,
+                what: held,
                 copied: Ok(())
             }]
         );
@@ -1350,7 +1368,7 @@ mod tests {
         let final_server = FakeFinalServer::answering(&[Err("connection refused"), Ok("back")]);
         let kept = FakeKeptRecording::default();
         let watched = Watched::keeping_inserting(
-            FakeInsertion::not_pasting(NoPaste::KeysUnknown),
+            FakeInsertion::not_pasting(NotPasted::Whole(NoPaste::KeysUnknown)),
             Box::new(microphone),
             Box::new(final_server),
             &kept,
@@ -1365,7 +1383,7 @@ mod tests {
                 Notice::Failed(unreachable("connection refused")),
                 Notice::Retrying,
                 Notice::NotPasted {
-                    why: NoPaste::KeysUnknown,
+                    what: NotPasted::Whole(NoPaste::KeysUnknown),
                     copied: Ok(())
                 },
             ]

@@ -11,34 +11,39 @@ OpenAI-compatible chat endpoint corrects the text first, given the whole term li
 self-correction, and when it fails or runs past its time limit the text goes in uncorrected and a notification says why;
 the daemon applies the replacement list in the configuration to the text, keeps a repeated last sentence of it once,
 pastes the text at the cursor on KDE Plasma (Wayland) once no modifier key is held, or leaves it on the clipboard with a
-notification when one is still held 3 s after the text was ready or the key state is unknown, and a `toggle` run without
-`--no-print` also prints it; `copper-dictate cancel` discards the dictation, and at the recording limit the microphone
-stops and the dictation waits for one of the two. When the final server fails, nothing is inserted, the daemon keeps the
-audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `copper-dictate retry` sends it again; every failed dictation and
-refused `toggle` shows a desktop notification (`org.freedesktop.Notifications`), the one of a failed final server with a
-Retry action when its recording is kept; the Retry action puts the final text on the clipboard instead of pasting it, as
-the click takes the focus, and says so, or offers the Retry action again when it cannot; a daemon that starts with a
-kept recording shows one with the Retry action for it. While a dictation runs, the overlay shows it: the daemon starts
-`copper-dictate overlay` as its child with itself and writes it the events of `docs/overlay-protocol.md` (recording, the
-microphone's loudness, the live text, the time left near the limit, at the limit, the final text on the way, and the
-dictation's end) as JSON lines on its standard input, and the overlay draws them on KDE Plasma on a layer-shell surface
-that takes neither focus nor clicks, in Rust (`docs/adr/0002-draw-the-overlay-in-rust.md`); a missing overlay costs a
-log line and the next dictation starts it again. With a `[live]` section in the configuration, the daemon sends a window
-of the recording's speech, its pauses shortened, to the live server at the set interval (`interval_ms`, one second by
-default) while new speech comes and until the live server has answered for the last of it, and the overlay shows the
-live text above its wave: the agreed text, the words two windows agree on and the oldest words of a tentative text that,
-with two seconds before it, or `context_ms` when that is shorter, no longer fits in one window, and the tentative text
-in grey; with a final server configured the live text is never inserted, and a failing live server costs one log line
-per dictation; without `[final]`, one last window after stop ends the live text, which is then corrected, filtered and
-inserted in place of a final text; when the live server failed on speech no later window covered, a notification says
-the text may miss words. `copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma
-and starts the daemon with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon
-talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is
-`$XDG_CONFIG_HOME/copper-dictate/config.toml`, and each server's API key comes from its `api_key_file` or its variable
-(`COPPER_DICTATE_FINAL_API_KEY`, `COPPER_DICTATE_LIVE_API_KEY`, `COPPER_DICTATE_CORRECTION_API_KEY`), never from that
-file. The session logic in `src/session.rs` is platform-independent, with the audio source, the speech detection, the
-final server, the live server, the correction, the insertion, the copy to the clipboard, the kept recording, the
-notifications and the overlay behind traits. Planned: the live text from a realtime WebSocket server.
+notification when one is still held 3 s after the text was ready or the key state is unknown; a text over
+`piece_max_chars` (800 by default) goes in as pieces Claude Code shows in full, pasted one after another, and when a
+modifier key is still held or unknown before a later piece, a later piece fails before its paste key, a piece fails
+after it or no window reads it, or another application sets the clipboard meanwhile, the rest goes on the clipboard with
+a notification (the whole text when no window read the first piece, nothing when the first fails before its paste key);
+a `toggle` run without `--no-print` also prints it; `copper-dictate cancel` discards the dictation, and at the recording
+limit the microphone stops and the dictation waits for one of the two. When the final server fails, nothing is inserted,
+the daemon keeps the audio it sent in `$XDG_STATE_HOME/copper-dictate/` and `copper-dictate retry` sends it again; every
+failed dictation and refused `toggle` shows a desktop notification (`org.freedesktop.Notifications`), the one of a
+failed final server with a Retry action when its recording is kept; the Retry action puts the final text on the
+clipboard instead of pasting it, as the click takes the focus, and says so, or offers the Retry action again when it
+cannot; a daemon that starts with a kept recording shows one with the Retry action for it. While a dictation runs, the
+overlay shows it: the daemon starts `copper-dictate overlay` as its child with itself and writes it the events of
+`docs/overlay-protocol.md` (recording, the microphone's loudness, the live text, the time left near the limit, at the
+limit, the final text on the way, and the dictation's end) as JSON lines on its standard input, and the overlay draws
+them on KDE Plasma on a layer-shell surface that takes neither focus nor clicks, in Rust
+(`docs/adr/0002-draw-the-overlay-in-rust.md`); a missing overlay costs a log line and the next dictation starts it
+again. With a `[live]` section in the configuration, the daemon sends a window of the recording's speech, its pauses
+shortened, to the live server at the set interval (`interval_ms`, one second by default) while new speech comes and
+until the live server has answered for the last of it, and the overlay shows the live text above its wave: the agreed
+text, the words two windows agree on and the oldest words of a tentative text that, with two seconds before it, or
+`context_ms` when that is shorter, no longer fits in one window, and the tentative text in grey; with a final server
+configured the live text is never inserted, and a failing live server costs one log line per dictation; without
+`[final]`, one last window after stop ends the live text, which is then corrected, filtered and inserted in place of a
+final text; when the live server failed on speech no later window covered, a notification says the text may miss words.
+`copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon
+with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket
+in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and each
+server's API key comes from its `api_key_file` or its variable (`COPPER_DICTATE_FINAL_API_KEY`,
+`COPPER_DICTATE_LIVE_API_KEY`, `COPPER_DICTATE_CORRECTION_API_KEY`), never from that file. The session logic in
+`src/session.rs` is platform-independent, with the audio source, the speech detection, the final server, the live
+server, the correction, the insertion, the copy to the clipboard, the kept recording, the notifications and the overlay
+behind traits. Planned: the live text from a realtime WebSocket server.
 
 ## Where decisions live
 

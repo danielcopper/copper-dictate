@@ -14,7 +14,7 @@ use crate::audio::microphone;
 use crate::config::{ApiKey, FinalServerConfig, LiveServerConfig, LiveServerKind};
 use crate::session::{
     AudioSource, BoxError, Capture, Copying, Failure, FinalServer, Insertion, KeptRecording,
-    NoPaste, NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
+    NotPasted, NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
     Replacement, ServerFailure, Session, SpeechDetector, Stopped, Unpasted,
 };
 
@@ -417,7 +417,7 @@ pub(crate) struct FakeInsertion {
     pub(crate) inserted: Arc<Mutex<Vec<String>>>,
     copied: Arc<Mutex<Vec<String>>>,
     not_copying: bool,
-    not_pasting: Option<NoPaste>,
+    not_pasting: Option<NotPasted>,
 }
 
 impl FakeInsertion {
@@ -430,9 +430,9 @@ impl FakeInsertion {
         }
     }
 
-    pub(crate) fn not_pasting(why: NoPaste) -> Self {
+    pub(crate) fn not_pasting(what: NotPasted) -> Self {
         Self {
-            not_pasting: Some(why),
+            not_pasting: Some(what),
             ..Self::default()
         }
     }
@@ -445,8 +445,8 @@ impl Insertion for FakeInsertion {
 
     fn insert(&self, text: String, unpasted: Unpasted) {
         self.inserted.lock().unwrap().push(text);
-        if let Some(why) = self.not_pasting {
-            unpasted(why, Ok(()));
+        if let Some(what) = self.not_pasting {
+            unpasted(what, Ok(()));
         }
     }
 }
@@ -513,7 +513,7 @@ pub(crate) enum Notice {
     Uncorrected(String),
     Incomplete(String),
     NotPasted {
-        why: NoPaste,
+        what: NotPasted,
         copied: Result<(), String>,
     },
 }
@@ -582,9 +582,9 @@ impl Notifier for FakeNotifier {
             .push(Notice::Incomplete(reason.to_owned()));
     }
 
-    fn not_pasted(&self, why: NoPaste, copied: Result<(), &str>) {
+    fn not_pasted(&self, what: NotPasted, copied: Result<(), &str>) {
         self.notices.lock().unwrap().push(Notice::NotPasted {
-            why,
+            what,
             copied: copied.map_err(str::to_owned),
         });
     }
