@@ -1,6 +1,7 @@
 use std::fmt::Display;
 use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
@@ -20,6 +21,9 @@ Rules:
 6. When a cue word has no words before it that it takes back, it is part of what was said and stays: at the start of a text or sentence (\"Nee, lass mal, …\", \"Moment mal, …\", \"Ich meine, …\", \"Nein, das geht nicht.\"), as content (\"im Moment\", \"das ist Quatsch\", \"sorry für die Verspätung\", \"No, thanks\", \"I mean it\"), or inside a quote. A cue that cancels without a replacement (\"streich das\", \"vergiss das\", \"scratch that\"), a sentence restarted without a cue and every unclear case also stay as spoken.
 7. Apart from that, never rephrase, never replace a word that was heard right, never add or drop anything else. Keep each sentence in its language; never translate.
 First check each cue word against rules 5 and 6 in one short line each. Then write the corrected text between <text> and </text>; only that part reaches the user.";
+
+const CHARS_WITHIN_THE_BASE_LIMIT: usize = 500;
+const MS_PER_FURTHER_CHAR: u64 = 4;
 
 /// An OpenAI-compatible `/v1/chat/completions` endpoint, asked with standard fields only.
 pub(crate) struct HttpCorrection {
@@ -65,6 +69,8 @@ impl HttpCorrection {
 
     fn with(config: CorrectionConfig, terms: Vec<String>, err: Box<dyn Write + Send>) -> Self {
         Self {
+            // Connecting and each write end at timeout_ms; the wait for the answer grows
+            // with the text (`time_limit`).
             agent: servers::agent(&AgentTimeouts {
                 connect: config.timeout,
                 write: config.timeout,
@@ -103,6 +109,7 @@ impl Correction for HttpCorrection {
 impl HttpCorrection {
     fn corrected(&self, text: &str) -> Result<String, String> {
         let asked = self.asked(text);
+        let limit = time_limit(self.config.timeout, text);
         let body = serde_json::to_vec(&Request {
             model: &self.config.model,
             temperature: 0,
@@ -124,24 +131,13 @@ impl HttpCorrection {
             self.config.api_key.as_ref(),
             "application/json",
             &body,
-            |config| config.timeout_global(Some(self.config.timeout)),
+            |config| {
+                config
+                    .timeout_global(Some(limit))
+                    .timeout_recv_body(Some(limit))
+            },
         )
-        .map_err(|failure| match failure {
-            PostFailure::Send(ureq::Error::Timeout(_))
-            | PostFailure::Read(ureq::Error::Timeout(_)) => {
-                format!(
-                    "the correction server did not answer within {} ms",
-                    self.config.timeout.as_millis()
-                )
-            }
-            PostFailure::Send(error) => format!("the correction server cannot be reached: {error}"),
-            PostFailure::Status { status, answer } => {
-                format!("the correction server answered with HTTP status {status}: {answer}")
-            }
-            PostFailure::Read(error) => {
-                format!("the correction server's answer cannot be read: {error}")
-            }
-        })?;
+        .map_err(|failure| failure_reason(failure, self.config.timeout, limit))?;
         let answer: Answer = serde_json::from_str(&answer)
             .map_err(|error| format!("the correction server's answer holds no text: {error}"))?;
         let Some(choice) = answer.choices.into_iter().next() else {
@@ -164,6 +160,39 @@ impl HttpCorrection {
     }
 }
 
+fn failure_reason(failure: PostFailure, connect: Duration, limit: Duration) -> String {
+    match failure {
+        PostFailure::Send(ureq::Error::Timeout(ureq::Timeout::Connect)) => format!(
+            "the correction server could not be connected to within {} ms",
+            connect.as_millis()
+        ),
+        PostFailure::Send(ureq::Error::Timeout(_)) | PostFailure::Read(ureq::Error::Timeout(_)) => {
+            format!(
+                "the correction server did not answer within {} ms",
+                limit.as_millis()
+            )
+        }
+        PostFailure::Send(error) => format!("the correction server cannot be reached: {error}"),
+        PostFailure::Status { status, answer } => {
+            format!("the correction server answered with HTTP status {status}: {answer}")
+        }
+        PostFailure::Read(error) => {
+            format!("the correction server's answer cannot be read: {error}")
+        }
+    }
+}
+
+fn time_limit(base: Duration, text: &str) -> Duration {
+    let further_chars = text
+        .chars()
+        .count()
+        .saturating_sub(CHARS_WITHIN_THE_BASE_LIMIT);
+    let further_ms = u64::try_from(further_chars)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(MS_PER_FURTHER_CHAR);
+    base.saturating_add(Duration::from_millis(further_ms))
+}
+
 fn tagged_text(answer: &str) -> Option<&str> {
     let (before_end, _) = answer.rsplit_once("</text>")?;
     let (_, text) = before_end.rsplit_once("<text>")?;
@@ -172,17 +201,15 @@ fn tagged_text(answer: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufReader;
-    use std::net::TcpListener;
-    use std::thread;
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
 
-    use super::{HttpCorrection, INSTRUCTIONS};
+    use super::{HttpCorrection, INSTRUCTIONS, failure_reason, time_limit};
     use crate::config::{ApiKey, CorrectionConfig};
+    use crate::servers::PostFailure;
     use crate::session::Correction;
-    use crate::test_support::{FakeHttpServer, Log, read_request};
+    use crate::test_support::{FakeHttpServer, HttpAnswer, Log};
 
     fn config(url: &str, timeout: Duration) -> CorrectionConfig {
         CorrectionConfig {
@@ -401,28 +428,123 @@ mod tests {
         }
     }
 
+    fn answered(content: &str) -> HttpAnswer {
+        let (status, body) = answering(&json!(content));
+        HttpAnswer {
+            status,
+            body: body.into_bytes(),
+            ..HttpAnswer::default()
+        }
+    }
+
     #[test]
     fn a_correction_server_that_does_not_answer_fails_once_its_time_limit_ran_out() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            read_request(&mut BufReader::new(&stream));
-            thread::sleep(Duration::from_secs(30));
-        });
-        let limit = Duration::from_millis(300);
+        for (text, limit) in [
+            ("hallo".to_owned(), Duration::from_millis(300)),
+            ("a".repeat(600), Duration::from_millis(700)),
+        ] {
+            let fake = FakeHttpServer::answering(vec![HttpAnswer {
+                before_headers: Duration::from_secs(30),
+                ..answered("<text>Hallo.</text>")
+            }]);
 
-        let started = Instant::now();
-        let result = HttpCorrection::new(config(&url, limit), Vec::new()).correct("hallo");
-        let waited = started.elapsed();
+            let started = Instant::now();
+            let result =
+                HttpCorrection::new(config(&fake.url, Duration::from_millis(300)), Vec::new())
+                    .correct(&text);
+            let waited = started.elapsed();
 
-        assert_eq!(
-            result,
-            Err("the correction server did not answer within 300 ms".to_owned())
-        );
-        assert!((limit..limit * 5).contains(&waited), "waited {waited:?}");
+            assert_eq!(
+                result,
+                Err(format!(
+                    "the correction server did not answer within {} ms",
+                    limit.as_millis()
+                ))
+            );
+            assert!((limit..limit * 5).contains(&waited), "waited {waited:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_text_gets_the_longer_time_limit_for_its_answer() {
+        let fake = FakeHttpServer::answering(vec![HttpAnswer {
+            before_headers: Duration::from_millis(700),
+            ..answered("<text>Lang.</text>")
+        }]);
+        let text = "a".repeat(750);
+
+        let result = HttpCorrection::new(config(&fake.url, Duration::from_millis(200)), Vec::new())
+            .correct(&text);
+
+        assert_eq!(result.as_deref(), Ok("Lang."));
+    }
+
+    #[test]
+    fn a_long_text_gets_the_longer_time_limit_for_an_answer_body_that_comes_late() {
+        let fake = FakeHttpServer::answering(vec![HttpAnswer {
+            before_body: Duration::from_millis(700),
+            ..answered("<text>Lang.</text>")
+        }]);
+        let text = "a".repeat(750);
+
+        let result = HttpCorrection::new(config(&fake.url, Duration::from_millis(200)), Vec::new())
+            .correct(&text);
+
+        assert_eq!(result.as_deref(), Ok("Lang."));
+    }
+
+    #[test]
+    fn a_connect_timeout_names_timeout_ms_and_every_other_timeout_the_grown_limit() {
+        let did_not_answer = "the correction server did not answer within 7000 ms";
+        for (failure, reason) in [
+            (
+                PostFailure::Send(ureq::Error::Timeout(ureq::Timeout::Connect)),
+                "the correction server could not be connected to within 3000 ms",
+            ),
+            (
+                PostFailure::Send(ureq::Error::Timeout(ureq::Timeout::Global)),
+                did_not_answer,
+            ),
+            (
+                PostFailure::Send(ureq::Error::Timeout(ureq::Timeout::RecvResponse)),
+                did_not_answer,
+            ),
+            (
+                PostFailure::Read(ureq::Error::Timeout(ureq::Timeout::RecvBody)),
+                did_not_answer,
+            ),
+            (
+                PostFailure::Read(ureq::Error::Timeout(ureq::Timeout::Global)),
+                did_not_answer,
+            ),
+        ] {
+            assert_eq!(
+                failure_reason(
+                    failure,
+                    Duration::from_millis(3000),
+                    Duration::from_millis(7000)
+                ),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn the_time_limit_grows_by_4_ms_for_every_character_beyond_the_first_500() {
+        let base = Duration::from_millis(3000);
+        for (text, limit_ms) in [
+            (String::new(), 3000),
+            ("a".repeat(500), 3000),
+            ("a".repeat(501), 3004),
+            ("a".repeat(1500), 7000),
+            ("ä".repeat(600), 3400),
+        ] {
+            assert_eq!(
+                time_limit(base, &text),
+                Duration::from_millis(limit_ms),
+                "{} characters",
+                text.chars().count()
+            );
+        }
     }
 }
