@@ -160,10 +160,13 @@ pub(crate) struct FakeHttpServer {
     pub(crate) requests: Receiver<Request>,
 }
 
+#[derive(Default)]
 pub(crate) struct HttpAnswer {
     pub(crate) status: u16,
     pub(crate) headers: Vec<(&'static str, String)>,
     pub(crate) body: Vec<u8>,
+    pub(crate) before_headers: Duration,
+    pub(crate) before_body: Duration,
 }
 
 impl FakeHttpServer {
@@ -173,8 +176,8 @@ impl FakeHttpServer {
                 .into_iter()
                 .map(|(status, body)| HttpAnswer {
                     status,
-                    headers: Vec::new(),
                     body: body.into_bytes(),
+                    ..HttpAnswer::default()
                 })
                 .collect(),
         )
@@ -208,6 +211,7 @@ fn answer(
     let mut reader = BufReader::new(stream);
     requests.send(read_request(&mut reader))?;
     let mut stream = reader.into_inner();
+    thread::sleep(reply.before_headers);
     write!(
         stream,
         "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -219,6 +223,7 @@ fn answer(
         write!(stream, "{name}: {value}\r\n").unwrap();
     }
     stream.write_all(b"\r\n").unwrap();
+    thread::sleep(reply.before_body);
     stream.write_all(&reply.body).unwrap();
     stream.flush().unwrap();
     Ok(())

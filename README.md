@@ -46,7 +46,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   (`/v1/chat/completions`) gets the final text and your whole term list and returns the text with misheard words, the
   spelling of your terms, punctuation and sentences a pause split repaired, filler sounds dropped, and a few words you
   take back with a cue while speaking replaced by the words after it; when it fails or takes longer than its time limit
-  (3 seconds by default), the uncorrected text is inserted and a desktop notification and the daemon's log say why
+  (3 seconds by default, longer for a text over 500 characters), the uncorrected text is inserted and a desktop
+  notification and the daemon's log say why
 - **Dictation with only a live server** — without a final server, the live server gets one last window after you stop
   and its live text is inserted, corrected first when the correction is on; when the live server failed on speech no
   later window covered, a desktop notification says the text may miss words
@@ -124,7 +125,7 @@ enabled = true # a notification per failed dictation, uncorrected text, text tha
 # endpoint = "http://litellm.lan:4000/v1/chat/completions"
 # model = "claude-haiku"
 # api_key_file = "/home/me/.config/copper-dictate/correction.key"
-# timeout_ms = 3000 # how long the correction may take before the text goes in uncorrected; 3000 when left out
+# timeout_ms = 3000 # how long the correction may take before the text goes in uncorrected, plus 4 ms for every character of the text beyond the first 500; 3000 when left out
 # enabled = true # false turns the correction off and keeps the section; true when left out
 ```
 
@@ -177,11 +178,12 @@ The request carries the standard fields `model`, `temperature` (0) and `messages
 default needs an alias without thinking on the server's side. The text between the last `<text>` and `</text>` of the
 answer is then inserted, and the rest of the answer is dropped. When the correction cannot be reached, answers with an
 error, without a text, without one between `<text>` and `</text>`, with a stray `</text>` after it or with one it did
-not finish (a `finish_reason` other than `stop`, such as `length`), or takes longer than `timeout_ms`, the uncorrected
-text is inserted, and once it is in, a desktop notification says why, so you can raise the limit or fix the endpoint;
-the daemon's log gives the reason too, also with the notifications off; a `timeout_ms` of 0 stops the daemon at start.
-The correction runs on every text a dictation or a retry inserts or copies, before the replacement list and the filter
-for a repeated last sentence.
+not finish (a `finish_reason` other than `stop`, such as `length`), or takes longer than its time limit, `timeout_ms`
+plus 4 ms for every character of the text beyond the first 500 (so about 7 seconds by default for a dictation of about
+100 seconds, some 1500 characters), the uncorrected text is inserted, and once it is in, a desktop notification says
+why, so you can raise the limit or fix the endpoint; the daemon's log gives the reason too, also with the notifications
+off; a `timeout_ms` of 0 stops the daemon at start. The correction runs on every text a dictation or a retry inserts or
+copies, before the replacement list and the filter for a repeated last sentence.
 
 `terms` in `[text]` is the term list. With it, every request to the final server carries a vocabulary prompt, the
 sentence `This dictation may mention Claude Code and copper-dictate.` with the terms in their order, which helps them

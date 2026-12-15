@@ -330,6 +330,7 @@ mod tests {
                 format!("http://{}/elsewhere", elsewhere.local_addr().unwrap()),
             )],
             body: b"moved".to_vec(),
+            ..HttpAnswer::default()
         }]);
 
         let result = transcribe_within(
@@ -352,6 +353,7 @@ mod tests {
             status: 502,
             headers: Vec::new(),
             body: vec![0xff, 0xfe, b'x'],
+            ..HttpAnswer::default()
         }]);
 
         let error = server(&fake.url, None)
