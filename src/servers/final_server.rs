@@ -177,17 +177,6 @@ mod tests {
             .expect("the request ended within the limit")
     }
 
-    fn server_that_never_answers() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            read_request(&mut BufReader::new(&stream));
-            thread::sleep(Duration::from_secs(30));
-        });
-        url
-    }
-
     fn text_part(name: &str, value: &str) -> Part {
         Part {
             name: name.to_owned(),
@@ -379,9 +368,12 @@ mod tests {
     /// Sends two seconds of audio to a server that never answers: the failure and how long
     /// the client waited, in shortened seconds.
     fn waited_for_no_answer(server_config: &str) -> (NotTranscribed, f64) {
-        let url = server_that_never_answers();
+        let silent = FakeHttpServer::answering(vec![HttpAnswer {
+            before_headers: Duration::from_secs(30),
+            ..HttpAnswer::default()
+        }]);
         let dir = TempDir::new();
-        let config_path = write_config(&dir, &url, server_config);
+        let config_path = write_config(&dir, &silent.url, server_config);
         let config = config::load(&config_path, &|_: &str| None).unwrap();
         let timeouts = Timeouts {
             answer_second: SHORTENED_SECOND,

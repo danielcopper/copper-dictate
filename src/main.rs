@@ -231,8 +231,9 @@ mod tests {
     };
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
-        FakeNotifier, FakeOverlay, Notice, TempDir, Watched, decode, final_server_config,
-        live_server_config, quiet_noise, read_request, source_files, speech_clip, wait_until,
+        FakeNotifier, FakeOverlay, HttpAnswer, Notice, TempDir, Watched, decode,
+        final_server_config, live_server_config, quiet_noise, source_files, speech_clip,
+        wait_until,
     };
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
@@ -449,19 +450,13 @@ mod tests {
     fn when_the_correction_does_not_answer_within_its_time_limit_the_uncorrected_final_text_is_inserted()
      {
         let final_server = FakeHttpServer::start(vec![(200, r#"{"text":"as heard"}"#.to_owned())]);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let silent = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            read_request(&mut io::BufReader::new(&stream));
-            thread::sleep(Duration::from_secs(30));
-        });
+        let silent = FakeHttpServer::answering(vec![HttpAnswer {
+            before_headers: Duration::from_secs(30),
+            ..HttpAnswer::default()
+        }]);
         let (daemon, _events) = corrected_session(
             &final_server.url,
-            correction_config(&silent, Duration::from_millis(200)),
+            correction_config(&silent.url, Duration::from_millis(200)),
         );
 
         daemon.dictate();
