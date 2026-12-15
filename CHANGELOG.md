@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0](https://github.com/danielcopper/copper-dictate/compare/v0.1.0...v0.2.0) (2026-12-15)
+
+
+### Features
+
+* correct the final text and allow a live server alone ([#53](https://github.com/danielcopper/copper-dictate/issues/53)) ([f98b781](https://github.com/danielcopper/copper-dictate/commit/f98b7813e61c8334b09afd4642d5da2d92d3c4a9)), closes [#44](https://github.com/danielcopper/copper-dictate/issues/44) [#35](https://github.com/danielcopper/copper-dictate/issues/35)
+* **correction:** apply explicit spoken self-corrections ([#64](https://github.com/danielcopper/copper-dictate/issues/64)) ([829fc48](https://github.com/danielcopper/copper-dictate/commit/829fc484888306261e1b783c0a40d78d41b61ffc)), closes [#59](https://github.com/danielcopper/copper-dictate/issues/59)
+* **insertion:** paste a long text in pieces Claude Code shows in full ([#67](https://github.com/danielcopper/copper-dictate/issues/67)) ([9796dd9](https://github.com/danielcopper/copper-dictate/commit/9796dd9860f0a9d06659f74b2b06712175a2e489)), closes [#60](https://github.com/danielcopper/copper-dictate/issues/60)
+* show the live text in the overlay ([#50](https://github.com/danielcopper/copper-dictate/issues/50)) ([c04546a](https://github.com/danielcopper/copper-dictate/commit/c04546ac5000d55ce79d8f564d9ef923c54830e9)), closes [#15](https://github.com/danielcopper/copper-dictate/issues/15)
+
+
+### Bug Fixes
+
+* **correction:** let the time limit grow with the text ([#71](https://github.com/danielcopper/copper-dictate/issues/71)) ([c78a542](https://github.com/danielcopper/copper-dictate/commit/c78a542131457db8e858f9c44db9efc28a3fd616)), closes [#69](https://github.com/danielcopper/copper-dictate/issues/69)
+* **deps:** update serde off the yanked 1.0.229 ([#68](https://github.com/danielcopper/copper-dictate/issues/68)) ([d015cf8](https://github.com/danielcopper/copper-dictate/commit/d015cf8380cc5882a2a59c0117380e49fdc12e91))
+* **deps:** update serde_json for RUSTSEC-2026-0649 and -0650 ([#62](https://github.com/danielcopper/copper-dictate/issues/62)) ([9418ddd](https://github.com/danielcopper/copper-dictate/commit/9418dddd3b7dd3e24950a84fcb5f13ddffa630f3))
+* **insertion:** paste only once no modifier key is held ([#63](https://github.com/danielcopper/copper-dictate/issues/63)) ([461c35d](https://github.com/danielcopper/copper-dictate/commit/461c35d5a666be1658256b558cea0a3cf8cbf467)), closes [#54](https://github.com/danielcopper/copper-dictate/issues/54)
+
 ## 0.1.0 (2026-12-04)
 
 
