@@ -29,7 +29,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-# Without the default tracing feature, whose proc-macro is still on syn 2 beside the syn 3 of the rest.
+# Without the default tracing feature: nothing in the client reads tracing events.
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 
 [lints.rust]
