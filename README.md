@@ -504,10 +504,11 @@ server has answered. A recording without speech gets an empty text and sends not
 server fails, the client gets an `error` event and the gateway's log, on stderr, says why. A commit without audio since
 the last one gets an `error` event (`input_audio_buffer_commit_empty`) and a line in the log, not an empty text. Audio
 since the last commit longer than `max_seconds` gets one `error` event and a line in the log: the gateway discards it
-and the rest of that audio up to the next commit, which then gets no answer. The gateway does no turn detection of its
-own, so a `session.update` whose `turn_detection` is not `null` gets an `error` event. Another audio format, another
-event or a binary frame also gets an `error` event. The model and language a client names are not used: the final server
-gets the configured model and no language, so it detects the language unless it has a default of its own.
+and the rest of that audio up to the next commit, which then gets no answer, and the next item gets a new `item_id`. The
+gateway does no turn detection of its own, so a `session.update` whose `turn_detection` is not `null` gets an `error`
+event. Another audio format, another event or a binary frame also gets an `error` event. The model and language a client
+names are not used: the final server gets the configured model and no language, so it detects the language unless it has
+a default of its own.
 
 With `[live]`, the gateway follows each item's audio as the client does a dictation's: it sends windows of its speech,
 its pauses shortened, to the live server every `interval_ms` while new speech comes and until the live server has

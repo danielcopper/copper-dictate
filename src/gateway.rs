@@ -409,10 +409,22 @@ mod tests {
     use data_encoding::BASE64;
     use serde_json::json;
 
-    use super::live::{Live, LiveItem};
-    use super::realtime::{Action, Realtime};
+    use super::live::{Live, LiveItem, Outgoing};
+    use super::realtime::{Action, Realtime, ServerEvent};
     use super::received;
-    use crate::session::LiveRecording;
+    use crate::session::{LiveRecording, LiveText};
+
+    fn append(samples: usize) -> String {
+        json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&vec![0; 2 * samples])})
+            .to_string()
+    }
+
+    fn agreed(agreed: &str) -> LiveText {
+        LiveText {
+            agreed: agreed.to_owned(),
+            tentative: String::new(),
+        }
+    }
 
     #[test]
     fn a_commit_ends_its_items_live_text_before_it_goes_to_the_final_server() {
@@ -437,5 +449,45 @@ mod tests {
 
         assert!(matches!(action, Action::Transcribe { .. }), "{action:?}");
         assert_eq!(item.recorded(0), None, "the item ended with its commit");
+    }
+
+    #[test]
+    fn after_a_discarded_item_the_next_items_deltas_and_completed_carry_a_new_id() {
+        let (items, queued) = mpsc::channel::<Arc<LiveItem>>();
+        let (outgoing, incoming) = mpsc::channel();
+        let mut live = Some(Live::new(items, outgoing));
+        let mut realtime = Realtime::new(Duration::from_secs(1));
+        received(&mut realtime, &mut live, &append(14_400));
+        queued.try_recv().unwrap().show(&agreed("eins"));
+        let refused = received(&mut realtime, &mut live, &append(14_400));
+        assert!(matches!(refused, Action::Refuse { .. }), "{refused:?}");
+        let commit = r#"{"type":"input_audio_buffer.commit"}"#;
+        assert_eq!(received(&mut realtime, &mut live, commit), Action::None);
+
+        received(&mut realtime, &mut live, &append(2400));
+        queued.try_recv().unwrap().show(&agreed("zwei"));
+        let Action::Transcribe { item_id, .. } = received(&mut realtime, &mut live, commit) else {
+            panic!("no transcription");
+        };
+        let completed = realtime.completed(item_id, "zwei".to_owned());
+
+        let deltas: Vec<(String, String)> = incoming
+            .try_iter()
+            .map(|outgoing| match outgoing {
+                Outgoing::Delta { item_id, delta } => (item_id, delta),
+                Outgoing::Final { .. } => panic!("a final text"),
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            [
+                ("item_1".to_owned(), "eins".to_owned()),
+                ("item_2".to_owned(), "zwei".to_owned())
+            ]
+        );
+        assert!(
+            matches!(&completed, ServerEvent::Completed { item_id, .. } if item_id == "item_2"),
+            "{completed:?}"
+        );
     }
 }

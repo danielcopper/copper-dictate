@@ -103,6 +103,7 @@ pub(crate) struct Realtime {
     max_recording: Duration,
     /// Whether the audio since the last commit ran past `max_recording` and was dropped.
     discarded: bool,
+    /// The items committed or discarded.
     items: u64,
     events: u64,
 }
@@ -245,6 +246,7 @@ impl Realtime {
         self.received += pcm.len();
         if self.received > self.max_samples() {
             self.discarded = true;
+            self.items += 1;
             self.samples = Vec::new();
             self.reset_audio();
             let seconds = self.max_recording.as_secs();
@@ -466,7 +468,7 @@ mod tests {
 
         realtime.receive(&append(&pcm(24_000)));
         let (item, samples) = committed(&mut realtime);
-        assert_eq!(item, "item_1");
+        assert_eq!(item, "item_2", "the discarded item counts");
         assert_eq!(samples.len(), 16_000);
     }
 

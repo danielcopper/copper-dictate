@@ -779,10 +779,12 @@ fn audio_past_the_recording_limit_gets_one_error_event_and_its_item_is_discarded
     }
     socket.get_ref().set_read_timeout(Some(WAIT)).unwrap();
     dictate(&mut socket, &silence(1));
+    let completed = next_event(&mut socket);
     assert_eq!(
-        next_event(&mut socket)["type"],
-        "conversation.item.input_audio_transcription.completed"
+        completed["type"], "conversation.item.input_audio_transcription.completed",
+        "{completed}"
     );
+    assert_eq!(completed["item_id"], "item_2", "the discarded item counts");
     assert!(final_server.requests.try_recv().is_err(), "a final request");
 }
 
