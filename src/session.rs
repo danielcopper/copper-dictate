@@ -478,6 +478,10 @@ fn replaced(text: &str, replacements: &[Replacement]) -> String {
     result
 }
 
+pub(crate) fn replaced_and_filtered(text: &str, replacements: &[Replacement]) -> String {
+    without_repeated_last_sentence(replaced(text, replacements))
+}
+
 fn without_repeated_last_sentence(text: String) -> String {
     let sentences = sentences(&text);
     let normalised = |sentence: &Range<usize>| comparable(&text[sentence.clone()]);
@@ -1150,7 +1154,7 @@ impl Session {
             _ => (text.to_owned(), None),
         };
         FinalText {
-            text: without_repeated_last_sentence(replaced(&text, &self.replacements)),
+            text: replaced_and_filtered(&text, &self.replacements),
             glitches,
             uncorrected,
             incomplete: None,

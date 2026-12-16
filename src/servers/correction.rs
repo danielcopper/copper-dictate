@@ -67,6 +67,11 @@ impl HttpCorrection {
         Self::with(config, terms, Box::new(io::stderr()))
     }
 
+    /// For a caller that logs the failures [`Correction::correct`] hands back itself.
+    pub(crate) fn unlogged(config: CorrectionConfig, terms: Vec<String>) -> Self {
+        Self::with(config, terms, Box::new(io::sink()))
+    }
+
     fn with(config: CorrectionConfig, terms: Vec<String>, err: Box<dyn Write + Send>) -> Self {
         Self {
             // Connecting and each write end at timeout_ms; the wait for the answer grows

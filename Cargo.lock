@@ -251,6 +251,7 @@ dependencies = [
  "data-encoding",
  "earshot",
  "futures-core",
+ "httparse",
  "reis",
  "rustix",
  "rustls",
