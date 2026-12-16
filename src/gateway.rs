@@ -399,3 +399,43 @@ fn send(
     let text = serde_json::to_string(event).map_err(io::Error::other)?;
     socket.send(Message::text(text))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use data_encoding::BASE64;
+    use serde_json::json;
+
+    use super::live::{Live, LiveItem};
+    use super::realtime::{Action, Realtime};
+    use super::received;
+    use crate::session::LiveRecording;
+
+    #[test]
+    fn a_commit_ends_its_items_live_text_before_it_goes_to_the_final_server() {
+        let (items, queued) = mpsc::channel::<Arc<LiveItem>>();
+        let (outgoing, _incoming) = mpsc::channel();
+        let mut live = Some(Live::new(items, outgoing));
+        let mut realtime = Realtime::new(Duration::from_mins(15));
+        let audio =
+            json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&[0; 4800])});
+        received(&mut realtime, &mut live, &audio.to_string());
+        let item = queued.try_recv().unwrap();
+        assert!(
+            item.recorded(0).is_some(),
+            "the item is open while its audio comes"
+        );
+
+        let action = received(
+            &mut realtime,
+            &mut live,
+            r#"{"type":"input_audio_buffer.commit"}"#,
+        );
+
+        assert!(matches!(action, Action::Transcribe { .. }), "{action:?}");
+        assert_eq!(item.recorded(0), None, "the item ended with its commit");
+    }
+}

@@ -103,6 +103,7 @@ const SCRIPT: [&str; 12] = [
 /// hears, which therefore stays tentative.
 struct FakeLiveServer {
     url: String,
+    requests: Receiver<Vec<u8>>,
 }
 
 impl FakeLiveServer {
@@ -120,6 +121,7 @@ impl FakeLiveServer {
             "http://{}/v1/audio/transcriptions",
             listener.local_addr().unwrap()
         );
+        let (requested, requests) = mpsc::channel();
         thread::spawn(move || {
             for (window, stream) in listener.incoming().enumerate() {
                 let mut stream = stream.unwrap();
@@ -128,6 +130,7 @@ impl FakeLiveServer {
                     Some(failure) => (500, failure.to_owned()),
                     None => (200, words_in(&request, window).to_string()),
                 };
+                let _ = requested.send(request);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -135,7 +138,7 @@ impl FakeLiveServer {
                 );
             }
         });
-        Self { url }
+        Self { url, requests }
     }
 }
 
@@ -514,6 +517,54 @@ fn tentative_words_never_reach_the_client() {
     let text = joined(&deltas);
     assert!(text.starts_with("alpha"), "no agreed words came: {text:?}");
     assert!(!text.contains("unheard"), "{text:?}");
+}
+
+#[test]
+fn a_second_item_on_one_connection_gets_deltas_of_its_own() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let live_server = FakeLiveServer::hearing();
+    let gateway = Gateway::start_with(
+        &final_server,
+        "second-item",
+        &[],
+        &live_section(&live_server),
+    );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    let (first, _) = dictate_live(&mut socket, &speech_between_silence());
+    let (mut second, _) = dictate_live(&mut socket, &speech_between_silence());
+
+    let completed = second.pop().unwrap();
+    assert_eq!(first.last().unwrap()["item_id"], "item_1");
+    assert_eq!(
+        completed["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert_eq!(completed["item_id"], "item_2");
+    let text = joined(&second);
+    assert!(text.starts_with("alpha"), "{text:?}");
+    for delta in &second {
+        assert_eq!(delta["item_id"], "item_2", "{delta}");
+    }
+}
+
+#[test]
+fn the_live_server_gets_no_key_from_the_environment() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let live_server = FakeLiveServer::hearing();
+    let gateway = Gateway::start_with(
+        &final_server,
+        "live-env-key",
+        &[("COPPER_DICTATE_LIVE_API_KEY", "sk-from-env")],
+        &live_section(&live_server),
+    );
+
+    live_dictation(&gateway);
+
+    let request = live_server.requests.recv_timeout(WAIT).unwrap();
+    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    let head = &head[..head.find("\r\n\r\n").unwrap()];
+    assert!(!head.contains("\r\nauthorization:"), "{head}");
 }
 
 #[test]

@@ -158,6 +158,7 @@ impl LiveRecording for LiveItem {
 mod tests {
     use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{Live, LiveItem, Outgoing};
@@ -231,6 +232,32 @@ mod tests {
         assert_eq!(item.recorded(5), None);
         assert!(!item.records_until(Instant::now() + Duration::from_secs(60)));
         assert_eq!(item.rest(5), None);
+    }
+
+    #[test]
+    fn an_open_item_waits_out_the_interval_and_its_end_stops_the_wait_at_once() {
+        let (item, _outgoing) = item();
+        let interval = Duration::from_millis(200);
+
+        let started = Instant::now();
+        assert!(item.records_until(started + interval));
+        let waited = started.elapsed();
+        let started = Instant::now();
+        let ended = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                item.end();
+            });
+            item.records_until(started + Duration::from_secs(60))
+        });
+        let waited_for_end = started.elapsed();
+
+        assert!(waited >= interval, "{waited:?}");
+        assert!(!ended, "the item ended");
+        assert!(
+            waited_for_end < Duration::from_secs(10),
+            "{waited_for_end:?}"
+        );
     }
 
     #[test]
