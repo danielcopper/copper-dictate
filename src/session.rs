@@ -301,6 +301,7 @@ pub(crate) trait Overlay: Send + Sync {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LiveText {
+    /// Only grows: each new word is appended after one space, and what came before never changes.
     pub(crate) agreed: String,
     pub(crate) tentative: String,
 }
@@ -311,6 +312,9 @@ pub(crate) struct EndedLive {
     pub(crate) live_text: LiveText,
     /// Why the live text may miss words: the live server's failure on speech no answer held.
     pub(crate) missed: Option<String>,
+    /// The live server's first failure while it followed the recording, also when a later answer
+    /// covered it.
+    pub(crate) failed: Option<String>,
 }
 
 impl LiveText {
@@ -326,24 +330,24 @@ impl LiveText {
 /// Keeps an overlay event short enough for one write to the overlay's standard input.
 pub(crate) const SHOWN_LIVE_TEXT: usize = 400;
 
-/// The recording of a dictation as its live server follows it.
+/// A recording as a live server follows it, from its start until it ends.
 pub(crate) trait LiveRecording {
-    /// The samples recorded so far from `from` on; `None` once the microphone stopped.
+    /// The samples recorded so far from `from` on; `None` once the recording ended.
     fn recorded(&self, from: usize) -> Option<Vec<i16>>;
-    /// Waits until `until` unless the microphone stops first; whether it still records.
+    /// Waits until `until` unless the recording ends first; whether it goes on.
     fn records_until(&self, until: Instant) -> bool;
-    /// Shows the live text in the overlay while the microphone records.
+    /// Hands on the live text while the recording goes on.
     fn show(&self, live_text: &LiveText);
-    /// Once the microphone stopped: the samples from `from` to the recording's end when the
-    /// dictation's text is its live text, waiting for them; `None` otherwise.
+    /// Once the recording ended: the samples from `from` to its end, waiting for them, when the
+    /// live text takes the final text's place; `None` when a final text follows.
     fn rest(&self, from: usize) -> Option<Vec<i16>>;
 }
 
-/// Turns the recording into live text while the microphone records and, without a final server,
-/// once more after it stops.
+/// Turns the recording into live text while it goes on and, without a final server, once more
+/// after it ends.
 pub(crate) trait LiveServer: Send + Sync {
-    /// Follows the recording of one dictation on a thread of its own, and returns its live text
-    /// once its microphone stopped, after one last window over the rest of the recording when
+    /// Follows one recording on a thread of its own, and returns its live text once the
+    /// recording ended, after one last window over the rest of the recording when
     /// [`LiveRecording::rest`] gives it.
     fn follow(&self, recording: &dyn LiveRecording) -> EndedLive;
 }
@@ -3951,6 +3955,7 @@ mod tests {
                 ended: EndedLive {
                     live_text: live_text(agreed, tentative),
                     missed: None,
+                    failed: None,
                 },
                 rests: Arc::default(),
                 release: None,
@@ -4274,6 +4279,7 @@ mod tests {
             EndedLive {
                 live_text: live_text("verworfen", ""),
                 missed: None,
+                failed: None,
             },
         );
 

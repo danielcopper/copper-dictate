@@ -47,6 +47,11 @@ impl WindowedLiveServer {
         Self::with(config, detector, &TIMEOUTS, Box::new(io::stderr()))
     }
 
+    /// For a caller that logs the failures [`EndedLive::failed`] hands back itself.
+    pub(crate) fn unlogged(config: LiveServerConfig, detector: Box<dyn SpeechDetector>) -> Self {
+        Self::with(config, detector, &TIMEOUTS, Box::new(io::sink()))
+    }
+
     fn with(
         config: LiveServerConfig,
         detector: Box<dyn SpeechDetector>,
@@ -128,6 +133,7 @@ impl LiveServer for WindowedLiveServer {
         EndedLive {
             live_text: following.shown,
             missed: following.missed.map(|(_, reason)| reason),
+            failed: following.failed,
         }
     }
 }
@@ -198,6 +204,7 @@ impl WindowedLiveServer {
                          records are not logged: {reason}"
                     ));
                 }
+                following.failed.get_or_insert_with(|| reason.clone());
                 let answered_until = following
                     .missed
                     .as_ref()
@@ -218,6 +225,7 @@ struct Following {
     answered: Answered,
     shown: LiveText,
     logged: bool,
+    failed: Option<String>,
     /// Where the answered recording ended at the first failure whose lost speech no answer has held
     /// since, and the last failure's reason.
     missed: Option<(usize, String)>,
@@ -233,6 +241,7 @@ impl Following {
             answered: Answered::default(),
             shown: LiveText::default(),
             logged: false,
+            failed: None,
             missed: None,
         }
     }
@@ -560,6 +569,7 @@ mod tests {
             EndedLive {
                 live_text: live_text("", "Hallo"),
                 missed: Some("it answered 500: down".to_owned()),
+                failed: Some("it answered 500: down".to_owned()),
             }
         );
     }
@@ -1156,6 +1166,24 @@ mod tests {
             recording.shown(),
             [live_text("", "Hallo"), live_text("Hallo", "")]
         );
+    }
+
+    #[test]
+    fn the_first_failure_is_handed_back_also_when_a_later_answer_covered_it() {
+        let fake = FakeHttpServer::start(vec![
+            answer(&[("Hallo", 0.3, 0.9)]),
+            (503, "loading".to_owned()),
+            (500, "down".to_owned()),
+            answer(&[("Hallo", 0.3, 0.9)]),
+        ]);
+        let recording = Growing::new(&[SECOND, 2 * SECOND, 3 * SECOND, 4 * SECOND, 5 * SECOND]);
+
+        let ended =
+            hearing(live_server_config(&fake.url, None, INTERVAL), &[(0, 1000)]).follow(&recording);
+
+        assert_eq!(requests(&fake).len(), 4);
+        assert_eq!(ended.missed, None, "the last answer covers the failures");
+        assert_eq!(ended.failed, Some("it answered 503: loading".to_owned()));
     }
 
     #[test]

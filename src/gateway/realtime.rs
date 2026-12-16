@@ -49,6 +49,13 @@ struct Format {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum ServerEvent {
+    #[serde(rename = "conversation.item.input_audio_transcription.delta")]
+    Delta {
+        event_id: String,
+        item_id: String,
+        content_index: u32,
+        delta: String,
+    },
     #[serde(rename = "conversation.item.input_audio_transcription.completed")]
     Completed {
         event_id: String,
@@ -91,9 +98,12 @@ pub(crate) struct Realtime {
     odd_byte: Option<u8>,
     /// The samples at [`PCM_RATE`] appended since the last commit.
     received: usize,
+    /// How many of `samples` [`Realtime::heard`] handed out.
+    heard: usize,
     max_recording: Duration,
     /// Whether the audio since the last commit ran past `max_recording` and was dropped.
     discarded: bool,
+    /// The items committed or discarded.
     items: u64,
     events: u64,
 }
@@ -105,6 +115,7 @@ impl Realtime {
             samples: Vec::new(),
             odd_byte: None,
             received: 0,
+            heard: 0,
             max_recording,
             discarded: false,
             items: 0,
@@ -122,6 +133,28 @@ impl Realtime {
                 "invalid_event",
                 format!("the gateway cannot read this event: {error}"),
             )),
+        }
+    }
+
+    /// The item audio comes in for and its samples since the last call; `None` while no audio came
+    /// since the last commit or the item's audio was discarded.
+    pub(crate) fn heard(&mut self) -> Option<(String, &[i16])> {
+        if self.received == 0 {
+            return None;
+        }
+        let from = std::mem::replace(&mut self.heard, self.samples.len());
+        Some((
+            item_id(self.items + 1),
+            self.samples.get(from..).unwrap_or_default(),
+        ))
+    }
+
+    pub(crate) fn delta(&mut self, item_id: String, delta: String) -> ServerEvent {
+        ServerEvent::Delta {
+            event_id: self.event_id(),
+            item_id,
+            content_index: 0,
+            delta,
         }
     }
 
@@ -213,6 +246,7 @@ impl Realtime {
         self.received += pcm.len();
         if self.received > self.max_samples() {
             self.discarded = true;
+            self.items += 1;
             self.samples = Vec::new();
             self.reset_audio();
             let seconds = self.max_recording.as_secs();
@@ -249,7 +283,7 @@ impl Realtime {
         }
         self.items += 1;
         Action::Transcribe {
-            item_id: format!("item_{}", self.items),
+            item_id: item_id(self.items),
             recording: Recording {
                 samples: std::mem::take(&mut self.samples),
             },
@@ -266,6 +300,7 @@ impl Realtime {
 
     fn reset_audio(&mut self) {
         self.received = 0;
+        self.heard = 0;
         self.odd_byte = None;
         self.resampler = Resampler::new(PCM_RATE, 1);
     }
@@ -274,6 +309,10 @@ impl Realtime {
         self.events += 1;
         format!("event_{}", self.events)
     }
+}
+
+fn item_id(item: u64) -> String {
+    format!("item_{item}")
 }
 
 #[cfg(test)]
@@ -429,7 +468,7 @@ mod tests {
 
         realtime.receive(&append(&pcm(24_000)));
         let (item, samples) = committed(&mut realtime);
-        assert_eq!(item, "item_1");
+        assert_eq!(item, "item_2", "the discarded item counts");
         assert_eq!(samples.len(), 16_000);
     }
 
@@ -532,6 +571,61 @@ mod tests {
                 &json!({"type": "input_audio_buffer.append", "audio": "not base64!"}).to_string()
             )),
             "invalid_audio"
+        );
+    }
+
+    #[test]
+    fn heard_gives_an_items_new_audio_until_its_commit_and_then_the_next_items() {
+        let mut realtime = realtime();
+        assert_eq!(realtime.heard(), None, "before any audio");
+
+        realtime.receive(&append(&pcm(2400)));
+        let (item, first) = realtime
+            .heard()
+            .map(|(item, samples)| (item, samples.len()))
+            .unwrap();
+        realtime.receive(&append(&pcm(2400)));
+        let second = realtime.heard().map(|(_, samples)| samples.len());
+        let unchanged = realtime.heard().map(|(_, samples)| samples.len());
+        let (committed_item, samples) = committed(&mut realtime);
+        let after_commit = realtime.heard().is_none();
+        realtime.receive(&append(&pcm(2400)));
+        let next = realtime.heard().map(|(item, _)| item);
+
+        assert_eq!(item, "item_1");
+        assert_eq!(first + second.unwrap(), samples.len());
+        assert_eq!(unchanged, Some(0));
+        assert_eq!(committed_item, item);
+        assert!(after_commit, "after the commit");
+        assert_eq!(next.as_deref(), Some("item_2"));
+    }
+
+    #[test]
+    fn audio_past_the_limit_is_not_heard() {
+        let mut realtime = Realtime::new(Duration::from_secs(1));
+        realtime.receive(&append(&pcm(14_400)));
+        realtime.heard();
+
+        realtime.receive(&append(&pcm(14_400)));
+
+        assert_eq!(realtime.heard(), None);
+    }
+
+    #[test]
+    fn a_delta_has_openais_shape() {
+        let mut realtime = realtime();
+
+        let delta = realtime.delta("item_1".to_owned(), " Welt".to_owned());
+
+        assert_eq!(
+            serde_json::to_value(&delta).unwrap(),
+            json!({
+                "type": "conversation.item.input_audio_transcription.delta",
+                "event_id": "event_1",
+                "item_id": "item_1",
+                "content_index": 0,
+                "delta": " Welt"
+            })
         );
     }
 
