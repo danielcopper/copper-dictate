@@ -157,7 +157,7 @@ impl Gateway {
                             "invalid_request",
                             format!("the request cannot be read as HTTP/1.1: {reason}"),
                         ),
-                        reason: format!("it is no HTTP request: {reason}"),
+                        reason: format!("it cannot be read as HTTP/1.1: {reason}"),
                     },
                 );
                 return;

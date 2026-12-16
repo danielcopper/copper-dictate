@@ -1506,6 +1506,6 @@ fn a_request_that_is_not_http_is_refused() {
     assert!(
         gateway
             .log_line(|line| line.contains("refused a request from"))
-            .contains("it is no HTTP request")
+            .contains("it cannot be read as HTTP/1.1: ")
     );
 }
