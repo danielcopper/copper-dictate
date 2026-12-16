@@ -198,7 +198,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
         DictateEndpoint::new(
             correction.map(|correction| ModelCorrection {
                 model: correction.model.clone(),
-                correction: Box::new(HttpCorrection::new(correction, terms.clone())),
+                correction: Box::new(HttpCorrection::unlogged(correction, terms.clone())),
             }),
             replacements,
         ),

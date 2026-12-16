@@ -16,7 +16,7 @@ use tungstenite::{Message, WebSocket};
 const KEY: &str = "gw-secret";
 const WAIT: Duration = Duration::from_secs(20);
 
-/// The final server's answer and whether it waits for a release before giving it.
+/// A fake server's answer and whether it waits for a release before giving it.
 #[derive(Clone, Copy)]
 struct Answer {
     status: u16,
@@ -846,14 +846,20 @@ fn a_connection_without_the_gateways_key_is_refused() {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, "refused");
 
-    assert_eq!(gateway.connect(None).err(), Some(401));
-    assert_eq!(gateway.connect(Some("gw-wrong")).err(), Some(401));
+    for key in [None, Some("gw-wrong")] {
+        assert_eq!(gateway.connect(key).err(), Some(401), "{key:?}");
+        assert!(
+            gateway
+                .log_line(|line| line.contains("refused a request"))
+                .ends_with("it carries no valid gateway key")
+        );
+    }
+    assert_eq!(gateway.connect_at("/v1/other", Some(KEY)).err(), Some(404));
     assert!(
         gateway
-            .log_line(|line| line.contains("refused a connection"))
-            .ends_with("the request carries no valid gateway key")
+            .log_line(|line| line.contains("refused a request"))
+            .ends_with("the gateway serves no WebSocket at /v1/other")
     );
-    assert_eq!(gateway.connect_at("/v1/other", Some(KEY)).err(), Some(404));
     assert!(gateway.connect(Some(KEY)).is_ok());
 }
 
@@ -1001,22 +1007,34 @@ fn the_final_server_gets_no_key_from_the_environment() {
 }
 
 #[test]
-fn a_handshake_has_one_deadline_however_slowly_its_bytes_come() {
+fn a_head_has_one_deadline_however_slowly_its_bytes_come() {
+    assert_one_deadline("deadline-head", "GET /v1/realtime HTTP/1.1\r\nX-Slow: ");
+}
+
+#[test]
+fn a_body_has_one_deadline_with_its_head_however_slowly_its_bytes_come() {
+    assert_one_deadline(
+        "deadline-body",
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 1000\r\n\r\n"
+        ),
+    );
+}
+
+fn assert_one_deadline(name: &str, start: &str) {
     let final_server = FakeServer::start(ok_answer(false));
-    let gateway = Gateway::start(&final_server, "deadline");
+    let gateway = Gateway::start(&final_server, name);
     let started = Instant::now();
     let mut stream = TcpStream::connect(&gateway.address).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
-    stream
-        .write_all(b"GET /v1/realtime HTTP/1.1\r\nX-Slow: ")
-        .unwrap();
+    stream.write_all(start.as_bytes()).unwrap();
 
     let closed = loop {
         assert!(
             started.elapsed() < Duration::from_secs(15),
-            "the gateway still waits for the handshake"
+            "the gateway still waits for the request"
         );
         if stream.write_all(b"a").is_err() {
             break started.elapsed();
@@ -1032,7 +1050,7 @@ fn a_handshake_has_one_deadline_however_slowly_its_bytes_come() {
     assert!(closed >= Duration::from_secs(9), "closed after {closed:?}");
     assert!(
         gateway
-            .log_line(|line| line.contains("the handshake with"))
+            .log_line(|line| line.contains("the request from"))
             .ends_with("did not end within 10 seconds")
     );
 }
@@ -1305,8 +1323,12 @@ fn a_failing_or_slow_correction_answers_an_error_within_the_grown_time_limit() {
             "{name}"
         );
         assert!(waited_within.contains(&waited), "{name}: waited {waited:?}");
-        let logged = gateway.log_line(|line| line.contains("the correction failed"));
-        assert!(logged.ends_with(reason), "{name}: {logged}");
+        let logged = gateway.log_line(|line| line.contains("correct"));
+        assert!(
+            logged.starts_with("copper-dictate: no corrected text for 127.0.0.1:")
+                && logged.ends_with(reason),
+            "{name}: {logged}"
+        );
     }
 }
 

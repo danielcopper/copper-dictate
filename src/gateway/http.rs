@@ -1,7 +1,9 @@
 use std::io::{self, Read, Write};
 
-use serde_json::{Value, json};
+use serde::Serialize;
 use tungstenite::http::StatusCode;
+
+use super::dictate::ChatCompletion;
 
 pub(super) const MAX_HEAD: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
@@ -110,31 +112,65 @@ pub(super) fn read_body(stream: &mut impl Read, head: &Head, length: usize) -> i
     Ok(body)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum ErrorType {
+    #[serde(rename = "invalid_request_error")]
+    InvalidRequest,
+    #[serde(rename = "server_error")]
+    Server,
+}
+
+/// OpenAI's error object, in an HTTP answer and in a WebSocket's `error` event alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ErrorBody {
+    #[serde(rename = "type")]
+    pub(crate) kind: ErrorType,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(super) enum Body {
+    Completion(ChatCompletion),
+    Error { error: ErrorBody },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Answer {
     pub(super) status: StatusCode,
-    pub(super) body: Value,
+    pub(super) body: Body,
 }
 
 impl Answer {
-    pub(super) fn ok(body: Value) -> Self {
+    pub(super) fn ok(completion: ChatCompletion) -> Self {
         Self {
             status: StatusCode::OK,
-            body,
+            body: Body::Completion(completion),
         }
     }
 
-    /// An error in the shape OpenAI's API answers one.
-    pub(super) fn error(status: StatusCode, kind: &str, code: &str, message: &str) -> Self {
+    pub(super) fn error(
+        status: StatusCode,
+        kind: ErrorType,
+        code: &'static str,
+        message: String,
+    ) -> Self {
         Self {
             status,
-            body: json!({"error": {"message": message, "type": kind, "code": code}}),
+            body: Body::Error {
+                error: ErrorBody {
+                    kind,
+                    code,
+                    message,
+                },
+            },
         }
     }
 }
 
 pub(super) fn write_answer(stream: &mut impl Write, answer: &Answer) -> io::Result<()> {
-    let body = answer.body.to_string();
+    let body = serde_json::to_string(&answer.body).map_err(io::Error::other)?;
     write!(
         stream,
         "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

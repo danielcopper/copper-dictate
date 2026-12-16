@@ -1,14 +1,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tungstenite::http::StatusCode;
 
 use crate::log;
 use crate::session::{Correction, Replacement, replaced_and_filtered};
 
-use super::http::Answer;
+use super::http::{Answer, ErrorType};
 
 /// The path of OpenAI's Chat Completions API, which Dictate's rewording posts to.
 pub(super) const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -16,8 +16,6 @@ pub(super) const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
 const TEXT_START: &str = "\n<text>\n";
 const TEXT_END: &str = "\n</text>";
 
-/// Runs the correction, the replacement list and the filter for a repeated last sentence on the
-/// text of Dictate's rewording requests.
 pub(crate) struct DictateEndpoint {
     correction: Option<ModelCorrection>,
     replacements: Vec<Replacement>,
@@ -40,6 +38,29 @@ struct ChatMessage {
     content: Value,
 }
 
+/// OpenAI's answer to a chat completions request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct ChatCompletion {
+    id: String,
+    object: &'static str,
+    created: u64,
+    model: String,
+    choices: [Choice; 1],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Choice {
+    index: u32,
+    message: AssistantMessage,
+    finish_reason: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AssistantMessage {
+    role: &'static str,
+    content: String,
+}
+
 impl DictateEndpoint {
     pub(crate) fn new(correction: Option<ModelCorrection>, replacements: Vec<Replacement>) -> Self {
         Self {
@@ -56,9 +77,9 @@ impl DictateEndpoint {
             ));
             return Answer::error(
                 StatusCode::NOT_IMPLEMENTED,
-                "server_error",
+                ErrorType::Server,
                 "correction_not_configured",
-                "the gateway has no correction configured",
+                "the gateway has no correction configured".to_owned(),
             );
         };
         let request: ChatRequest = match serde_json::from_slice(body) {
@@ -71,9 +92,9 @@ impl DictateEndpoint {
                 ));
                 return Answer::error(
                     StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
+                    ErrorType::InvalidRequest,
                     "invalid_request",
-                    &format!("the body is no chat completions request: {error}"),
+                    format!("the body is no chat completions request: {error}"),
                 );
             }
         };
@@ -83,41 +104,47 @@ impl DictateEndpoint {
             ));
             return Answer::error(
                 StatusCode::BAD_REQUEST,
-                "invalid_request_error",
+                ErrorType::InvalidRequest,
                 "no_text_frame",
-                "the last user message holds no text between <text> and </text> as Dictate's rewording sends it",
+                "the last user message holds no text between <text> and </text> as Dictate's rewording sends it"
+                    .to_owned(),
             );
         };
         match correction.correction.correct(text) {
             Ok(corrected) => Answer::ok(self.completion(
                 &correction.model,
-                &replaced_and_filtered(&corrected, &self.replacements),
+                replaced_and_filtered(&corrected, &self.replacements),
             )),
-            Err(_) => Answer::error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "correction_failed",
-                "the correction failed; the gateway's log says why",
-            ),
+            Err(reason) => {
+                log::eprint(format_args!("no corrected text for {peer}: {reason}"));
+                Answer::error(
+                    StatusCode::BAD_GATEWAY,
+                    ErrorType::Server,
+                    "correction_failed",
+                    "the correction failed; the gateway's log says why".to_owned(),
+                )
+            }
         }
     }
 
-    fn completion(&self, model: &str, text: &str) -> Value {
+    fn completion(&self, model: &str, text: String) -> ChatCompletion {
         let number = self.answered.fetch_add(1, Ordering::Relaxed) + 1;
-        let created = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        json!({
-            "id": format!("chatcmpl-{number}"),
-            "object": "chat.completion",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop"
-            }]
-        })
+        ChatCompletion {
+            id: format!("chatcmpl-{number}"),
+            object: "chat.completion",
+            created: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+            model: model.to_owned(),
+            choices: [Choice {
+                index: 0,
+                message: AssistantMessage {
+                    role: "assistant",
+                    content: text,
+                },
+                finish_reason: "stop",
+            }],
+        }
     }
 }
 
@@ -139,7 +166,7 @@ mod tests {
     use serde_json::{Value, json};
     use tungstenite::http::StatusCode;
 
-    use super::{DictateEndpoint, ModelCorrection};
+    use super::{Answer, DictateEndpoint, ModelCorrection};
     use crate::session::{Correction, Replacement};
 
     /// Dictate's `REWORDING_TEXT_FRAME`, which itself names the tags.
@@ -177,6 +204,10 @@ mod tests {
         )
     }
 
+    fn json_of(answer: &Answer) -> Value {
+        serde_json::to_value(&answer.body).unwrap()
+    }
+
     fn rewording(content: &str) -> Vec<u8> {
         json!({"model": "dictate", "messages": [{"role": "user", "content": content}]})
             .to_string()
@@ -199,6 +230,21 @@ mod tests {
     }
 
     #[test]
+    fn the_text_comes_from_the_last_user_message() {
+        let correction = recorded(Ok("Fertig."));
+        let body = json!({"messages": [
+            {"role": "user", "content": dictates("eins")},
+            {"role": "assistant", "content": "Eins."},
+            {"role": "user", "content": dictates("zwei")},
+            {"role": "system", "content": dictates("drei")}
+        ]});
+
+        endpoint(correction).answer(body.to_string().as_bytes(), "peer");
+
+        assert_eq!(*correction.asked.lock().unwrap(), ["zwei"]);
+    }
+
+    #[test]
     fn the_answer_is_a_chat_completion_of_the_corrected_text_after_the_replacements_and_the_repeat_filter()
      {
         let endpoint = endpoint(recorded(Ok("Ich nutze Cloud Code. Ich nutze Claude Code.")));
@@ -207,14 +253,14 @@ mod tests {
         let second = endpoint.answer(&rewording(&dictates("ich nutze cloud code")), "peer");
 
         assert_eq!(first.status, StatusCode::OK);
-        assert_eq!(first.body["id"], "chatcmpl-1");
-        assert_eq!(second.body["id"], "chatcmpl-2");
+        assert_eq!(json_of(&first)["id"], "chatcmpl-1");
+        assert_eq!(json_of(&second)["id"], "chatcmpl-2");
         assert!(
-            first.body["created"]
+            json_of(&first)["created"]
                 .as_u64()
                 .is_some_and(|created| created > 0)
         );
-        let mut body = first.body;
+        let mut body = json_of(&first);
         body["created"] = Value::Null;
         assert_eq!(
             body,
@@ -251,7 +297,7 @@ mod tests {
             let answer = endpoint.answer(&body, "peer");
 
             assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&body));
-            assert_eq!(answer.body["error"]["code"], "no_text_frame");
+            assert_eq!(json_of(&answer)["error"]["code"], "no_text_frame");
         }
         assert!(correction.asked.lock().unwrap().is_empty());
     }
@@ -273,8 +319,8 @@ mod tests {
             let answer = endpoint(recorded(Ok("Fertig."))).answer(body, "peer");
 
             assert_eq!(answer.status, StatusCode::BAD_REQUEST);
-            assert_eq!(answer.body["error"]["type"], "invalid_request_error");
-            assert_eq!(answer.body["error"]["code"], "invalid_request");
+            assert_eq!(json_of(&answer)["error"]["type"], "invalid_request_error");
+            assert_eq!(json_of(&answer)["error"]["code"], "invalid_request");
         }
     }
 
@@ -287,7 +333,7 @@ mod tests {
 
         assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
         assert_eq!(
-            answer.body,
+            json_of(&answer),
             json!({"error": {
                 "message": "the correction failed; the gateway's log says why",
                 "type": "server_error",
@@ -302,6 +348,9 @@ mod tests {
             DictateEndpoint::new(None, Vec::new()).answer(&rewording(&dictates("hallo")), "peer");
 
         assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(answer.body["error"]["code"], "correction_not_configured");
+        assert_eq!(
+            json_of(&answer)["error"]["code"],
+            "correction_not_configured"
+        );
     }
 }

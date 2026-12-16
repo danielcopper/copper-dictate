@@ -14,27 +14,25 @@ use std::{process, thread};
 
 use signal_hook::consts::SIGTERM;
 use signal_hook::iterator::Signals;
-use tungstenite::HandshakeError;
-use tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
 use tungstenite::http::StatusCode;
-use tungstenite::{Message, WebSocket};
+use tungstenite::{HandshakeError, Message, WebSocket};
 
 use crate::config::ApiKey;
 use crate::log;
 use crate::session::{FinalServer, LiveServer, NotTranscribed, Recording, SpeechDetector};
 
 use self::dictate::{CHAT_COMPLETIONS_PATH, DictateEndpoint};
-use self::http::{Answer, BodyLength, Head, HeadError, MAX_BODY, MAX_HEAD};
+use self::http::{Answer, BodyLength, ErrorType, Head, HeadError, MAX_BODY, MAX_HEAD};
 use self::live::{Live, LiveItem, Outgoing};
 use self::realtime::{Action, Realtime, ServerEvent};
 
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
 /// How long a request may take to come, its body included, and a WebSocket's handshake to end.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds the threads and sockets the gateway holds: one thread per request or handshake, two per
 /// WebSocket after it, three with a live server. A peer without the key can still hold every
-/// slot, one handshake deadline at a time.
+/// slot, one request deadline at a time.
 const MAX_CONNECTIONS: usize = 64;
 /// How long a read waits for the client before the connection looks for a delta or a finished
 /// final text.
@@ -120,33 +118,30 @@ impl Gateway {
     fn connection(&self, stream: TcpStream, peer: &str) {
         let mut stream = DeadlineStream {
             tcp: stream,
-            deadline: Some(Instant::now() + HANDSHAKE_TIMEOUT),
+            deadline: Some(Instant::now() + REQUEST_TIMEOUT),
             read_ahead: Vec::new(),
         };
         let head = match http::read_head(&mut stream) {
             Ok(head) => head,
             Err(HeadError::Io(error)) => {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    log::eprint(format_args!(
-                        "the handshake with {peer} did not end within {} seconds",
-                        HANDSHAKE_TIMEOUT.as_secs()
-                    ));
-                } else {
-                    log::eprint(format_args!("the handshake with {peer} failed: {error}"));
-                }
+                unfinished(peer, &error);
                 return;
             }
             Err(HeadError::TooLarge) => {
                 refuse(
                     &mut stream,
                     peer,
-                    &format!("its head is longer than {MAX_HEAD} bytes or has too many headers"),
-                    &Answer::error(
-                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                        "invalid_request_error",
-                        "request_head_too_large",
-                        "the request's head is too large",
-                    ),
+                    &Refusal {
+                        reason: format!(
+                            "its head is longer than {MAX_HEAD} bytes or has too many headers"
+                        ),
+                        answer: Answer::error(
+                            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                            ErrorType::InvalidRequest,
+                            "request_head_too_large",
+                            "the request's head is too large".to_owned(),
+                        ),
+                    },
                 );
                 return;
             }
@@ -154,100 +149,114 @@ impl Gateway {
                 refuse(
                     &mut stream,
                     peer,
-                    &format!("it is no HTTP request: {reason}"),
-                    &Answer::error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        "invalid_request",
-                        "the gateway reads HTTP/1.1 requests only",
-                    ),
+                    &Refusal {
+                        answer: Answer::error(
+                            StatusCode::BAD_REQUEST,
+                            ErrorType::InvalidRequest,
+                            "invalid_request",
+                            format!("the request cannot be read as HTTP/1.1: {reason}"),
+                        ),
+                        reason: format!("it is no HTTP request: {reason}"),
+                    },
                 );
                 return;
             }
         };
-        if head.upgrade {
+        if let Some(refusal) = self.refusal(&head) {
+            refuse(&mut stream, peer, &refusal);
+        } else if head.upgrade {
             stream.read_ahead = head.read;
             self.realtime(stream, peer);
-        } else if let Some(answer) = self.request(&mut stream, peer, &head)
-            && let Err(error) = http::write_answer(&mut stream, &answer)
-        {
-            log::eprint(format_args!("cannot answer {peer}: {error}"));
+        } else {
+            self.request(&mut stream, peer, &head);
         }
     }
 
-    /// The answer to a request that is not a WebSocket upgrade; `None` when it did not come whole.
-    fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head) -> Option<Answer> {
+    /// Why the gateway serves no request with `head`, checked before its body is read.
+    fn refusal(&self, head: &Head) -> Option<Refusal> {
+        let served = if head.upgrade {
+            head.path == REALTIME_PATH
+        } else {
+            head.method == "POST" && head.path == CHAT_COMPLETIONS_PATH
+        };
+        if !served {
+            let reason = if head.upgrade {
+                format!("the gateway serves no WebSocket at {}", head.path)
+            } else {
+                format!("the gateway serves no {} {}", head.method, head.path)
+            };
+            return Some(Refusal {
+                answer: Answer::error(
+                    StatusCode::NOT_FOUND,
+                    ErrorType::InvalidRequest,
+                    "unknown_url",
+                    format!(
+                        "{reason}: it serves POST {CHAT_COMPLETIONS_PATH} and a WebSocket at {REALTIME_PATH}"
+                    ),
+                ),
+                reason,
+            });
+        }
+        let authorized = head
+            .authorization
+            .as_deref()
+            .is_some_and(|value| self.key.authorizes(value));
+        (!authorized).then(|| Refusal {
+            reason: "it carries no valid gateway key".to_owned(),
+            answer: Answer::error(
+                StatusCode::UNAUTHORIZED,
+                ErrorType::InvalidRequest,
+                "invalid_api_key",
+                "the request carries no valid gateway key".to_owned(),
+            ),
+        })
+    }
+
+    fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head) {
         let length = match head.body {
             BodyLength::Bytes(length) if length <= MAX_BODY => length,
             BodyLength::Bytes(length) => {
-                log::eprint(format_args!(
-                    "refused a request from {peer}: its body of {length} bytes is longer than {MAX_BODY}"
-                ));
-                return Some(Answer::error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "invalid_request_error",
-                    "request_too_large",
-                    &format!("the gateway reads a body of at most {MAX_BODY} bytes"),
-                ));
+                refuse(
+                    stream,
+                    peer,
+                    &Refusal {
+                        reason: format!("its body of {length} bytes is longer than {MAX_BODY}"),
+                        answer: Answer::error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            ErrorType::InvalidRequest,
+                            "request_too_large",
+                            format!("the gateway reads a body of at most {MAX_BODY} bytes"),
+                        ),
+                    },
+                );
+                return;
             }
             BodyLength::Unknown => {
-                log::eprint(format_args!(
-                    "refused a request from {peer}: its body has a transfer coding"
-                ));
-                return Some(Answer::error(
-                    StatusCode::LENGTH_REQUIRED,
-                    "invalid_request_error",
-                    "length_required",
-                    "the gateway reads a body with a Content-Length and no transfer coding",
-                ));
+                refuse(
+                    stream,
+                    peer,
+                    &Refusal {
+                        reason: "its body has a transfer coding".to_owned(),
+                        answer: Answer::error(
+                            StatusCode::LENGTH_REQUIRED,
+                            ErrorType::InvalidRequest,
+                            "length_required",
+                            "the gateway reads a body with a Content-Length and no transfer coding"
+                                .to_owned(),
+                        ),
+                    },
+                );
+                return;
             }
         };
-        let body = match http::read_body(stream, head, length) {
-            Ok(body) => body,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                log::eprint(format_args!(
-                    "the request from {peer} did not end within {} seconds",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ));
-                return None;
-            }
-            Err(error) => {
-                log::eprint(format_args!("the request from {peer} broke: {error}"));
-                return None;
-            }
-        };
-        if head.method != "POST" || head.path != CHAT_COMPLETIONS_PATH {
-            let reason = format!("the gateway serves no {} {}", head.method, head.path);
-            log::eprint(format_args!("refused a request from {peer}: {reason}"));
-            return Some(Answer::error(
-                StatusCode::NOT_FOUND,
-                "invalid_request_error",
-                "unknown_url",
-                &format!(
-                    "{reason}: it serves POST {CHAT_COMPLETIONS_PATH} and a WebSocket at {REALTIME_PATH}"
-                ),
-            ));
+        match http::read_body(stream, head, length) {
+            Ok(body) => answer(stream, peer, &self.dictate.answer(&body, peer)),
+            Err(error) => unfinished(peer, &error),
         }
-        if !head
-            .authorization
-            .as_deref()
-            .is_some_and(|value| self.key.authorizes(value))
-        {
-            log::eprint(format_args!(
-                "refused a request from {peer}: it carries no valid gateway key"
-            ));
-            return Some(Answer::error(
-                StatusCode::UNAUTHORIZED,
-                "invalid_request_error",
-                "invalid_api_key",
-                "the request carries no valid gateway key",
-            ));
-        }
-        Some(self.dictate.answer(&body, peer))
     }
 
     fn realtime(&self, stream: DeadlineStream, peer: &str) {
-        let Some(mut socket) = self.handshake(stream, peer) else {
+        let Some(mut socket) = handshake(stream, peer) else {
             return;
         };
         thread::scope(|scope| {
@@ -326,53 +335,6 @@ impl Gateway {
         });
     }
 
-    fn handshake(&self, stream: DeadlineStream, peer: &str) -> Option<WebSocket<DeadlineStream>> {
-        let handshake = Handshake {
-            gateway: self,
-            peer,
-        };
-        let mut socket = match tungstenite::accept_hdr(stream, handshake) {
-            Ok(socket) => socket,
-            Err(HandshakeError::Failure(tungstenite::Error::Http(_))) => return None,
-            Err(HandshakeError::Failure(tungstenite::Error::Io(error)))
-                if error.kind() == io::ErrorKind::TimedOut =>
-            {
-                log::eprint(format_args!(
-                    "the handshake with {peer} did not end within {} seconds",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ));
-                return None;
-            }
-            Err(error) => {
-                log::eprint(format_args!("the handshake with {peer} failed: {error}"));
-                return None;
-            }
-        };
-        socket.get_mut().deadline = None;
-        if let Err(error) = socket.get_ref().tcp.set_read_timeout(Some(POLL)) {
-            log::eprint(format_args!("cannot serve {peer}: {error}"));
-            return None;
-        }
-        Some(socket)
-    }
-
-    fn refusal(&self, request: &Request) -> Option<(StatusCode, &'static str)> {
-        if request.uri().path() != REALTIME_PATH {
-            return Some((
-                StatusCode::NOT_FOUND,
-                "the gateway serves only /v1/realtime",
-            ));
-        }
-        let authorized = request
-            .headers()
-            .get("authorization")
-            .is_some_and(|value| self.key.authorizes(value.as_bytes()));
-        (!authorized).then_some((
-            StatusCode::UNAUTHORIZED,
-            "the request carries no valid gateway key",
-        ))
-    }
-
     fn final_text(&self, recording: Recording) -> Result<String, NotTranscribed> {
         match self.speech_detector.trimmed(recording) {
             Some(speech) => self.final_server.transcribe(&speech),
@@ -444,30 +406,53 @@ impl Drop for Slot<'_> {
     }
 }
 
-struct Handshake<'a> {
-    gateway: &'a Gateway,
-    peer: &'a str,
+fn handshake(stream: DeadlineStream, peer: &str) -> Option<WebSocket<DeadlineStream>> {
+    let mut socket = match tungstenite::accept(stream) {
+        Ok(socket) => socket,
+        Err(HandshakeError::Failure(tungstenite::Error::Io(error))) => {
+            unfinished(peer, &error);
+            return None;
+        }
+        Err(error) => {
+            log::eprint(format_args!("the request from {peer} failed: {error}"));
+            return None;
+        }
+    };
+    socket.get_mut().deadline = None;
+    if let Err(error) = socket.get_ref().tcp.set_read_timeout(Some(POLL)) {
+        log::eprint(format_args!("cannot serve {peer}: {error}"));
+        return None;
+    }
+    Some(socket)
 }
 
-impl Callback for Handshake<'_> {
-    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-        let Some((status, reason)) = self.gateway.refusal(request) else {
-            return Ok(response);
-        };
-        log::eprint(format_args!(
-            "refused a connection from {}: {reason}",
-            self.peer
-        ));
-        let mut refusal = ErrorResponse::new(Some(reason.to_owned()));
-        *refusal.status_mut() = status;
-        Err(refusal)
+struct Refusal {
+    reason: String,
+    answer: Answer,
+}
+
+fn refuse(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
+    log::eprint(format_args!(
+        "refused a request from {peer}: {}",
+        refusal.reason
+    ));
+    answer(stream, peer, &refusal.answer);
+}
+
+fn answer(stream: &mut DeadlineStream, peer: &str, answer: &Answer) {
+    if let Err(error) = http::write_answer(stream, answer) {
+        log::eprint(format_args!("cannot answer {peer}: {error}"));
     }
 }
 
-fn refuse(stream: &mut DeadlineStream, peer: &str, reason: &str, answer: &Answer) {
-    log::eprint(format_args!("refused a request from {peer}: {reason}"));
-    if let Err(error) = http::write_answer(stream, answer) {
-        log::eprint(format_args!("cannot answer {peer}: {error}"));
+fn unfinished(peer: &str, error: &io::Error) {
+    if error.kind() == io::ErrorKind::TimedOut {
+        log::eprint(format_args!(
+            "the request from {peer} did not end within {} seconds",
+            REQUEST_TIMEOUT.as_secs()
+        ));
+    } else {
+        log::eprint(format_args!("the request from {peer} failed: {error}"));
     }
 }
 
@@ -491,7 +476,7 @@ fn talk(
                         Err(failure) => {
                             log::eprint(format_args!("no final text for {peer}: {failure}"));
                             realtime.error(
-                                "server_error",
+                                ErrorType::Server,
                                 "final_text_failed",
                                 "the final text failed; the gateway's log says why".to_owned(),
                             )
@@ -517,7 +502,7 @@ fn talk(
             },
             Ok(Message::Binary(_)) => {
                 let event = realtime.error(
-                    "invalid_request_error",
+                    ErrorType::InvalidRequest,
                     "invalid_event",
                     "the gateway reads events as text frames only".to_owned(),
                 );

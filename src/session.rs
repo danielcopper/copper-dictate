@@ -478,7 +478,6 @@ fn replaced(text: &str, replacements: &[Replacement]) -> String {
     result
 }
 
-/// The replacement list, then the filter for a repeated last sentence.
 pub(crate) fn replaced_and_filtered(text: &str, replacements: &[Replacement]) -> String {
     without_repeated_last_sentence(replaced(text, replacements))
 }

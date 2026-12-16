@@ -7,6 +7,8 @@ use serde_json::Value;
 use crate::audio::resample::Resampler;
 use crate::session::Recording;
 
+use super::http::{ErrorBody, ErrorType};
+
 /// The one audio format OpenAI's realtime API takes as PCM: 16-bit little-endian mono at 24 kHz.
 const PCM_RATE: u32 = 24_000;
 
@@ -67,14 +69,6 @@ pub(crate) enum ServerEvent {
     Error { event_id: String, error: ErrorBody },
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct ErrorBody {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    code: &'static str,
-    message: String,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Answer(ServerEvent),
@@ -129,7 +123,7 @@ impl Realtime {
             Ok(ClientEvent::Append { audio }) => self.append(&audio),
             Ok(ClientEvent::Commit) => self.commit(),
             Err(error) => Action::Answer(self.error(
-                "invalid_request_error",
+                ErrorType::InvalidRequest,
                 "invalid_event",
                 format!("the gateway cannot read this event: {error}"),
             )),
@@ -169,7 +163,7 @@ impl Realtime {
 
     pub(crate) fn error(
         &mut self,
-        kind: &'static str,
+        kind: ErrorType,
         code: &'static str,
         message: String,
     ) -> ServerEvent {
@@ -193,7 +187,7 @@ impl Realtime {
         {
             return Action::Answer(
                 self.error(
-                    "invalid_request_error",
+                    ErrorType::InvalidRequest,
                     "unsupported_turn_detection",
                     "the gateway does no server-side turn detection: turn_detection must be null"
                         .to_owned(),
@@ -206,7 +200,7 @@ impl Realtime {
                     || format.rate.is_some_and(|rate| rate != PCM_RATE) =>
             {
                 Action::Answer(self.error(
-                    "invalid_request_error",
+                    ErrorType::InvalidRequest,
                     "unsupported_audio_format",
                     format!(
                             "the gateway takes audio/pcm at {PCM_RATE} Hz only, not {} at {}",
@@ -229,7 +223,7 @@ impl Realtime {
             Ok(bytes) => bytes,
             Err(error) => {
                 return Action::Answer(self.error(
-                    "invalid_request_error",
+                    ErrorType::InvalidRequest,
                     "invalid_audio",
                     format!("the audio is not base64: {error}"),
                 ));
@@ -252,7 +246,7 @@ impl Realtime {
             let seconds = self.max_recording.as_secs();
             return Action::Refuse {
                 event: self.error(
-                    "invalid_request_error",
+                    ErrorType::InvalidRequest,
                     "recording_too_long",
                     format!(
                         "the audio since the last commit is longer than the gateway's limit of {seconds} seconds; it is discarded, and so is the audio before the next commit"
@@ -274,7 +268,7 @@ impl Realtime {
         if received == 0 {
             return Action::Refuse {
                 event: self.error(
-                    "invalid_request_error",
+                    ErrorType::InvalidRequest,
                     "input_audio_buffer_commit_empty",
                     "the commit holds no audio: none came since the last commit".to_owned(),
                 ),
@@ -322,7 +316,7 @@ mod tests {
     use data_encoding::BASE64;
     use serde_json::json;
 
-    use super::{Action, ErrorBody, Realtime, ServerEvent};
+    use super::{Action, ErrorBody, ErrorType, Realtime, ServerEvent};
     use crate::session::Recording;
 
     fn realtime() -> Realtime {
@@ -431,7 +425,7 @@ mod tests {
             } => (kind, code),
             other => panic!("{other:?}"),
         };
-        let empty = ("invalid_request_error", "input_audio_buffer_commit_empty");
+        let empty = (ErrorType::InvalidRequest, "input_audio_buffer_commit_empty");
 
         assert_eq!(refused(commit(&mut realtime)), empty, "the first commit");
         realtime.receive(&append(&pcm(2400)));
@@ -507,7 +501,7 @@ mod tests {
                         },
                     ..
                 }) => {
-                    assert_eq!(kind, "invalid_request_error", "{update}");
+                    assert_eq!(kind, ErrorType::InvalidRequest, "{update}");
                     assert_eq!(code, "unsupported_turn_detection", "{update}");
                     assert!(message.contains("turn_detection"), "{message}");
                 }
@@ -634,7 +628,7 @@ mod tests {
         let mut realtime = realtime();
 
         let completed = realtime.completed("item_1".to_owned(), "Hallo".to_owned());
-        let error = realtime.error("server_error", "final_text_failed", "failed".to_owned());
+        let error = realtime.error(ErrorType::Server, "final_text_failed", "failed".to_owned());
 
         assert_eq!(
             serde_json::to_value(&completed).unwrap(),
