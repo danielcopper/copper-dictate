@@ -225,7 +225,7 @@ struct Slot<'a>(&'a AtomicUsize);
 
 impl<'a> Slot<'a> {
     fn take(open: &'a AtomicUsize) -> Option<Self> {
-        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+        open.try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
             (taken < MAX_CONNECTIONS).then_some(taken + 1)
         })
         .ok()?;
