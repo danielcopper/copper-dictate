@@ -39,7 +39,6 @@ use crate::daemon::config::Config;
 #[cfg(feature = "desktop")]
 use crate::daemon::protocol::{self, Request};
 #[cfg(feature = "desktop")]
-#[cfg(feature = "desktop")]
 use crate::dictation::Correction;
 use crate::dictation::{BoxError, FinalServer, LiveServer, SpeechDetector};
 use crate::gateway::Gateway;
