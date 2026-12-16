@@ -362,7 +362,7 @@ mod tests {
         let config_path = write_config(
             &dir,
             &format!(
-                "{LIVE}\n[text]\nterms = [\"Claude Code\"]\nreplacements = [{{ from = \"Cloud\", to = \"Claude\" }}]\n"
+                "{LIVE}\n[text]\nterms = [\" Claude Code \"]\nreplacements = [{{ from = \"Cloud\", to = \"Claude\" }}]\n"
             ),
         );
 
