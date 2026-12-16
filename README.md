@@ -566,24 +566,28 @@ mise run gate    # most of CI's checks, run locally (the list: mise.toml)
 ```
 
 The client is one binary crate, its modules grouped by role. `src/session.rs` is the core, the platform-independent
-logic of a dictation. `src/audio/` holds the audio source (the microphone and its resampling to 16 kHz mono), the speech
-detection that finds where to cut the silence, the WAV encoding and the file that keeps the recording of a dictation the
-final server failed, `src/servers/` the clients of the servers (the final server's, with its vocabulary prompt, the live
-server's, with the agreement of its windows, and the correction's), `src/platform/` the platform parts (today the
-insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal and its emulated keyboard,
-and which clipboard contents are kept and when they come back; the desktop notifications of failures and their Retry
-action; the overlay on KDE Plasma: the layer-shell surface it draws on, the reading of the daemon's events, the scene
-and its motion, and the painting of the pill or card and its text; and the setup `install-desktop` runs on KDE Plasma,
-which writes the shortcuts' desktop entry and the autostart's systemd user unit), and `src/daemon.rs` the daemon, with
-the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing of the overlay's standard input, in
-`src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the overlay process it starts
-and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines
-(`log.rs`) sit at the top, and `src/gateway.rs` is the gateway, with the realtime protocol's events in
-`src/gateway/realtime.rs`, the audio of an item as the live server follows it and its deltas in `src/gateway/live.rs`,
-the Dictate endpoint in `src/gateway/dictate.rs`, the reading of a request's head and body and the writing of an HTTP
-answer in `src/gateway/http.rs` and its configuration in `src/gateway/config.rs`; `tests/gateway.rs` runs it as a
-process against a fake final server, a fake live server and a fake correction server, and `tests/ci.rs` checks that CI
-lints and builds with and without the `desktop` feature. Beside the crate, `deploy/live-server/` holds the live server's
+logic of a dictation, with what it shares with the gateway (the recording and the interfaces of the speech detection,
+the final server, the correction and the live server) in `src/dictation.rs` and the replacement list and the filter for
+a repeated last sentence in `src/text.rs`. `src/audio/` holds the audio source (the microphone and its resampling to 16
+kHz mono), the speech detection that finds where to cut the silence, the WAV encoding and the file that keeps the
+recording of a dictation the final server failed, `src/servers/` the clients of the servers (the final server's, with
+its vocabulary prompt, the live server's, with the agreement of its windows, and the correction's), `src/platform/` the
+platform parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal
+and its emulated keyboard, and which clipboard contents are kept and when they come back; the desktop notifications of
+failures and their Retry action; the overlay on KDE Plasma: the layer-shell surface it draws on, the reading of the
+daemon's events, the scene and its motion, and the painting of the pill or card and its text; and the setup
+`install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit),
+and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing
+of the overlay's standard input, in `src/daemon/protocol.rs`, the client of those three commands in
+`src/daemon/client.rs`, the overlay process it starts and feeds in `src/daemon/overlay.rs` and the desktop's
+configuration file in `src/daemon/config.rs`. The sections and keys the desktop's and the gateway's configuration share
+(`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top, and `src/gateway.rs` is the
+gateway, with the realtime protocol's events in `src/gateway/realtime.rs`, the audio of an item as the live server
+follows it and its deltas in `src/gateway/live.rs`, the Dictate endpoint in `src/gateway/dictate.rs`, the reading of a
+request's head and body and the writing of an HTTP answer in `src/gateway/http.rs` and its configuration in
+`src/gateway/config.rs`; `tests/gateway.rs` runs it as a process against a fake final server, a fake live server and a
+fake correction server, and `tests/ci.rs` checks that CI lints and builds with and without the `desktop` feature and
+that the gate lints, builds and tests without it. Beside the crate, `deploy/live-server/` holds the live server's
 reference deployment, which `tests/live_server.rs` tests.
 
 ## License
