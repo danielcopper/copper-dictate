@@ -22,8 +22,8 @@ use self::realtime::{Action, Realtime, ServerEvent};
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Each connection holds two threads and a socket; the cap keeps a peer without the key from
-/// using them all up.
+/// Bounds the threads and sockets the gateway holds: one thread per handshake, two per connection
+/// after it. A peer without the key can still hold every slot, one handshake deadline at a time.
 const MAX_CONNECTIONS: usize = 64;
 /// How long a read waits for the client before the connection looks for a finished final text.
 const POLL: Duration = Duration::from_millis(50);
