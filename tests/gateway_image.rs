@@ -19,7 +19,6 @@ fn compose_file() -> String {
     read(Path::new(DEPLOYMENT).join("compose.yaml"))
 }
 
-/// The Dockerfile's instructions, each with its continuation lines joined.
 fn instructions(dockerfile: &str) -> Vec<String> {
     let mut instructions = Vec::new();
     let mut current = String::new();
@@ -39,7 +38,6 @@ fn instructions(dockerfile: &str) -> Vec<String> {
     instructions
 }
 
-/// The instructions of the last stage, the image that runs.
 fn final_stage(dockerfile: &str) -> Vec<String> {
     let instructions = instructions(dockerfile);
     let start = instructions
@@ -86,7 +84,6 @@ fn is_hex(text: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The lines of the gateway service in the compose file, trimmed.
 fn gateway_service() -> Vec<String> {
     let compose = compose_file();
     let lines: Vec<String> = compose
@@ -241,11 +238,14 @@ fn the_gateway_container_runs_as_a_user_other_than_root() {
 
 #[test]
 fn the_gateway_container_reads_its_configuration_from_the_directory_mounted_read_only() {
-    let entrypoint = entrypoint();
     assert_eq!(
-        entrypoint[..2],
-        ["copper-dictate", "gateway"],
-        "{entrypoint:?}"
+        entrypoint(),
+        [
+            "copper-dictate",
+            "gateway",
+            "--config",
+            "/config/gateway.toml"
+        ]
     );
     let config = config_path();
     let service = gateway_service();
@@ -375,7 +375,8 @@ fn the_readme_runs_the_gateway_container_beside_the_live_server() {
         "docker compose up -d".to_owned(),
         format!("listen = \"0.0.0.0:{}\"", exposed_port()),
         "endpoint = \"http://live-server:8080/v1/audio/transcriptions\"".to_owned(),
-        config_path(),
+        "`copper-dictate gateway --config /config/gateway.toml`".to_owned(),
+        "the missing file, `/config/gateway.toml`;".to_owned(),
         live_server_network(),
     ] {
         assert!(
