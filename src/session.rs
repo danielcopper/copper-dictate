@@ -89,6 +89,15 @@ pub(crate) enum NotTranscribed {
     Server(ServerFailure),
 }
 
+impl fmt::Display for NotTranscribed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSent(reason) => write!(formatter, "the recording failed: {reason}"),
+            Self::Server(failure) => write!(formatter, "the final server failed: {failure}"),
+        }
+    }
+}
+
 impl From<ServerFailure> for NotTranscribed {
     fn from(failure: ServerFailure) -> Self {
         Self::Server(failure)

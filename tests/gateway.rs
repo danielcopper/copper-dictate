@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use data_encoding::BASE64;
 use serde_json::{Value, json};
@@ -101,6 +101,10 @@ struct Gateway {
 
 impl Gateway {
     fn start(final_server: &FakeFinalServer, name: &str) -> Self {
+        Self::start_with_env(final_server, name, &[])
+    }
+
+    fn start_with_env(final_server: &FakeFinalServer, name: &str, env: &[(&str, &str)]) -> Self {
         let dir = Sandbox::new(name);
         fs::write(dir.0.join("gateway.key"), format!("{KEY}\n")).unwrap();
         let config = dir.0.join("gateway.toml");
@@ -120,6 +124,7 @@ impl Gateway {
             .arg("--config")
             .arg(&config)
             .env_clear()
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -162,6 +167,16 @@ impl Gateway {
     }
 
     fn connect_at(&self, path: &str, key: Option<&str>) -> Result<WebSocket<TcpStream>, u16> {
+        self.handshake(path, key)
+            .map_err(|status| status.expect("an HTTP answer"))
+    }
+
+    /// The socket, or the HTTP status of a refusal; `None` when the handshake failed otherwise.
+    fn handshake(
+        &self,
+        path: &str,
+        key: Option<&str>,
+    ) -> Result<WebSocket<TcpStream>, Option<u16>> {
         let mut request = format!("ws://{}{path}", self.address)
             .into_client_request()
             .unwrap();
@@ -175,9 +190,9 @@ impl Gateway {
         match tungstenite::client(request, stream) {
             Ok((socket, _)) => Ok(socket),
             Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => {
-                Err(response.status().as_u16())
+                Err(Some(response.status().as_u16()))
             }
-            Err(error) => panic!("{error}"),
+            Err(_) => Err(None),
         }
     }
 }
@@ -463,4 +478,146 @@ fn the_docs_describe_the_gateway() {
         assert!(doc(path).contains("copper-dictate gateway"), "{path}");
     }
     assert!(doc("GLOSSARY.md").contains("**Gateway**:"), "GLOSSARY.md");
+}
+
+#[test]
+fn a_failed_final_text_the_client_left_before_is_logged() {
+    let final_server = FakeFinalServer::start(Answer {
+        status: 500,
+        body: "model crashed",
+        held: true,
+    });
+    let gateway = Gateway::start(&final_server, "left-failed");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    close(socket);
+
+    assert!(
+        gateway
+            .log_line(|line| line.contains("ended before its final text came"))
+            .ends_with("(1 pending)")
+    );
+    final_server.release.send(()).unwrap();
+    let logged = gateway.log_line(|line| line.contains("no final text"));
+    assert!(
+        logged.ends_with(
+            "(the client had left): the final server failed: the final server answered 500: model crashed"
+        ),
+        "{logged}"
+    );
+}
+
+#[test]
+fn a_final_text_the_client_left_before_is_logged_without_its_text() {
+    let final_server = FakeFinalServer::start(ok_answer(true));
+    let gateway = Gateway::start(&final_server, "left-done");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    close(socket);
+    gateway.log_line(|line| line.contains("ended before its final text came"));
+    final_server.release.send(()).unwrap();
+
+    let logged = gateway.log_line(|line| line.contains("came after the client had left"));
+    assert!(!logged.contains("midnight"), "{logged}");
+}
+
+fn close(mut socket: WebSocket<TcpStream>) {
+    socket.close(None).unwrap();
+    while socket.read().is_ok() {}
+}
+
+#[test]
+fn the_final_server_gets_no_key_from_the_environment() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start_with_env(
+        &final_server,
+        "env-key",
+        &[("COPPER_DICTATE_FINAL_API_KEY", "sk-from-env")],
+    );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+
+    let request = final_server.requests.recv_timeout(WAIT).unwrap();
+    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    let head = &head[..head.find("\r\n\r\n").unwrap()];
+    assert!(!head.contains("\r\nauthorization:"), "{head}");
+}
+
+#[test]
+fn a_handshake_has_one_deadline_however_slowly_its_bytes_come() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "deadline");
+    let started = Instant::now();
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    stream
+        .write_all(b"GET /v1/realtime HTTP/1.1\r\nX-Slow: ")
+        .unwrap();
+
+    let closed = loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the gateway still waits for the handshake"
+        );
+        if stream.write_all(b"a").is_err() {
+            break started.elapsed();
+        }
+        match stream.read(&mut [0; 64]) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Ok(0) | Err(_) => break started.elapsed(),
+            Ok(_) => panic!("an answer to an unfinished request"),
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+
+    assert!(closed >= Duration::from_secs(9), "closed after {closed:?}");
+    assert!(
+        gateway
+            .log_line(|line| line.contains("the handshake with"))
+            .ends_with("did not end within 10 seconds")
+    );
+}
+
+/// `MAX_CONNECTIONS` in src/gateway.rs, which a test under tests/ cannot import.
+const MAX_CONNECTIONS: usize = 64;
+
+#[test]
+fn a_connection_over_the_cap_is_closed_unread_until_one_ends() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "cap");
+    let mut open: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+        .map(|_| TcpStream::connect(&gateway.address).unwrap())
+        .collect();
+
+    let mut over = TcpStream::connect(&gateway.address).unwrap();
+    over.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    match over.read(&mut [0; 64]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+        other => panic!("the connection over the cap is still open: {other:?}"),
+    }
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a connection"))
+            .ends_with(&format!(
+                "the gateway serves {MAX_CONNECTIONS} connections already"
+            ))
+    );
+
+    drop(open.pop());
+    let started = Instant::now();
+    while gateway.handshake("/v1/realtime", Some(KEY)).is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no connection after one ended"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }

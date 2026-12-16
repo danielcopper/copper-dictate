@@ -1,12 +1,14 @@
 pub(crate) mod config;
 mod realtime;
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use tungstenite::HandshakeError;
 use tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
 use tungstenite::http::StatusCode;
 use tungstenite::{Message, WebSocket};
@@ -20,6 +22,9 @@ use self::realtime::{Action, Realtime, ServerEvent};
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Each connection holds two threads and a socket; the cap keeps a peer without the key from
+/// using them all up.
+const MAX_CONNECTIONS: usize = 64;
 /// How long a read waits for the client before the connection looks for a finished final text.
 const POLL: Duration = Duration::from_millis(50);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -44,62 +49,115 @@ impl Gateway {
     }
 
     pub(crate) fn serve(&self, listener: &TcpListener) {
+        let open = AtomicUsize::new(0);
         thread::scope(|scope| {
             for connection in listener.incoming() {
-                match connection {
-                    Ok(stream) => {
-                        scope.spawn(move || self.connection(stream));
-                    }
+                let stream = match connection {
+                    Ok(stream) => stream,
                     Err(error) => {
                         log::eprint(format_args!("cannot accept a connection: {error}"));
                         // Errors such as running out of file descriptors last a while; the pause
                         // keeps the loop from spinning through them.
                         thread::sleep(ACCEPT_RETRY);
+                        continue;
                     }
+                };
+                let peer = stream
+                    .peer_addr()
+                    .map_or_else(|_| "an unknown address".to_owned(), |peer| peer.to_string());
+                if open.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                    log::eprint(format_args!(
+                        "refused a connection from {peer}: the gateway serves {MAX_CONNECTIONS} connections already"
+                    ));
+                    continue;
+                }
+                let slot = Slot::take(&open);
+                let spawned = thread::Builder::new().spawn_scoped(scope, {
+                    let peer = peer.clone();
+                    move || {
+                        let _slot = slot;
+                        self.connection(stream, &peer);
+                    }
+                });
+                if let Err(error) = spawned {
+                    log::eprint(format_args!("cannot serve {peer}: {error}"));
                 }
             }
         });
     }
 
-    fn connection(&self, stream: TcpStream) {
-        let peer = stream
-            .peer_addr()
-            .map_or_else(|_| "an unknown address".to_owned(), |peer| peer.to_string());
-        if let Err(error) = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)) {
-            log::eprint(format_args!("cannot serve {peer}: {error}"));
+    fn connection(&self, stream: TcpStream, peer: &str) {
+        let Some(mut socket) = self.handshake(stream, peer) else {
             return;
-        }
-        let accepted = tungstenite::accept_hdr(
-            stream,
-            Handshake {
-                gateway: self,
-                peer: &peer,
-            },
-        );
-        let mut socket = match accepted {
-            Ok(socket) => socket,
-            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(_))) => return,
-            Err(error) => {
-                log::eprint(format_args!("the handshake with {peer} failed: {error}"));
-                return;
-            }
         };
-        if let Err(error) = socket.get_ref().set_read_timeout(Some(POLL)) {
-            log::eprint(format_args!("cannot serve {peer}: {error}"));
-            return;
-        }
         thread::scope(|scope| {
             let (jobs, queued) = mpsc::channel::<(String, Recording)>();
             let (finished, results) = mpsc::channel();
-            scope.spawn(move || {
+            let worker = thread::Builder::new().spawn_scoped(scope, move || {
                 for (item_id, recording) in queued {
                     let _ = finished.send((item_id, self.final_text(recording)));
                 }
             });
-            if let Err(error) = talk(&mut socket, &peer, &jobs, &results) {
+            if let Err(error) = worker {
+                log::eprint(format_args!("cannot serve {peer}: {error}"));
+                return;
+            }
+            let mut pending = 0;
+            if let Err(error) = talk(&mut socket, peer, &jobs, &results, &mut pending) {
                 log::eprint(format_args!("the connection with {peer} broke: {error}"));
             }
+            drop(socket);
+            if pending > 0 {
+                log::eprint(format_args!(
+                    "the connection with {peer} ended before its final text came ({pending} pending)"
+                ));
+            }
+            drop(jobs);
+            for (_, result) in results {
+                match result {
+                    Ok(_) => log::eprint(format_args!(
+                        "the final text for {peer} came after the client had left"
+                    )),
+                    Err(failure) => log::eprint(format_args!(
+                        "no final text for {peer} (the client had left): {failure}"
+                    )),
+                }
+            }
         });
+    }
+
+    fn handshake(&self, stream: TcpStream, peer: &str) -> Option<WebSocket<Stream>> {
+        let stream = Stream {
+            tcp: stream,
+            deadline: Some(Instant::now() + HANDSHAKE_TIMEOUT),
+        };
+        let handshake = Handshake {
+            gateway: self,
+            peer,
+        };
+        let mut socket = match tungstenite::accept_hdr(stream, handshake) {
+            Ok(socket) => socket,
+            Err(HandshakeError::Failure(tungstenite::Error::Http(_))) => return None,
+            Err(HandshakeError::Failure(tungstenite::Error::Io(error)))
+                if error.kind() == io::ErrorKind::TimedOut =>
+            {
+                log::eprint(format_args!(
+                    "the handshake with {peer} did not end within {} seconds",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ));
+                return None;
+            }
+            Err(error) => {
+                log::eprint(format_args!("the handshake with {peer} failed: {error}"));
+                return None;
+            }
+        };
+        socket.get_mut().deadline = None;
+        if let Err(error) = socket.get_ref().tcp.set_read_timeout(Some(POLL)) {
+            log::eprint(format_args!("cannot serve {peer}: {error}"));
+            return None;
+        }
+        Some(socket)
     }
 
     fn refusal(&self, request: &Request) -> Option<(StatusCode, &'static str)> {
@@ -127,6 +185,58 @@ impl Gateway {
     }
 }
 
+/// A deadline for the whole handshake, which a read timeout alone cannot give a peer that
+/// sends a byte now and then.
+struct Stream {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(deadline) = self.deadline else {
+            return self.tcp.read(buffer);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.tcp.set_read_timeout(Some(left))?;
+        self.tcp.read(buffer).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                io::ErrorKind::TimedOut.into()
+            } else {
+                error
+            }
+        })
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+struct Slot<'a>(&'a AtomicUsize);
+
+impl<'a> Slot<'a> {
+    fn take(open: &'a AtomicUsize) -> Self {
+        open.fetch_add(1, Ordering::AcqRel);
+        Self(open)
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct Handshake<'a> {
     gateway: &'a Gateway,
     peer: &'a str,
@@ -148,21 +258,20 @@ impl Callback for Handshake<'_> {
 }
 
 fn talk(
-    socket: &mut WebSocket<TcpStream>,
+    socket: &mut WebSocket<Stream>,
     peer: &str,
     jobs: &Sender<(String, Recording)>,
     results: &Receiver<(String, Result<String, NotTranscribed>)>,
+    pending: &mut usize,
 ) -> Result<(), tungstenite::Error> {
     let mut realtime = Realtime::new();
     loop {
         while let Ok((item_id, result)) = results.try_recv() {
+            *pending -= 1;
             let event = match result {
                 Ok(text) => realtime.completed(item_id, text),
                 Err(failure) => {
-                    log::eprint(format_args!(
-                        "no final text for {peer}: {}",
-                        not_transcribed(&failure)
-                    ));
+                    log::eprint(format_args!("no final text for {peer}: {failure}"));
                     realtime.error(
                         "server_error",
                         "final_text_failed",
@@ -176,7 +285,9 @@ fn talk(
             Ok(Message::Text(text)) => match realtime.receive(&text) {
                 Action::Answer(event) => send(socket, &event)?,
                 Action::Transcribe { item_id, recording } => {
-                    let _ = jobs.send((item_id, recording));
+                    if jobs.send((item_id, recording)).is_ok() {
+                        *pending += 1;
+                    }
                 }
                 Action::None => {}
             },
@@ -200,16 +311,7 @@ fn talk(
     }
 }
 
-fn send(socket: &mut WebSocket<TcpStream>, event: &ServerEvent) -> Result<(), tungstenite::Error> {
+fn send(socket: &mut WebSocket<Stream>, event: &ServerEvent) -> Result<(), tungstenite::Error> {
     let text = serde_json::to_string(event).map_err(io::Error::other)?;
     socket.send(Message::text(text))
-}
-
-fn not_transcribed(failure: &NotTranscribed) -> String {
-    match failure {
-        NotTranscribed::NotSent(reason) => {
-            format!("the recording does not fit in a request: {reason}")
-        }
-        NotTranscribed::Server(failure) => format!("the final server failed: {failure}"),
-    }
 }
