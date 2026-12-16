@@ -127,8 +127,8 @@ impl LiveRecording for LiveItem {
             .open
     }
 
-    /// Sends the words agreed on since the last delta; the agreed text only grows, and a delta
-    /// after the first starts with the space before its first word, as a client appends each.
+    /// Sends the words agreed on since the last delta; a delta after the first starts with the
+    /// space before its first word, as a client appends each.
     fn show(&self, live_text: &LiveText) {
         let mut state = self.lock();
         if !state.open {
