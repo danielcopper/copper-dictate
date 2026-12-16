@@ -522,7 +522,7 @@ fn tentative_words_never_reach_the_client() {
 fn a_second_item_on_one_connection_gets_deltas_of_its_own() {
     let final_server = FakeFinalServer::start(ok_answer(false));
     let live_server = FakeLiveServer::hearing();
-    let gateway = Gateway::start_with(
+    let mut gateway = Gateway::start_with(
         &final_server,
         "second-item",
         &[],
@@ -545,6 +545,14 @@ fn a_second_item_on_one_connection_gets_deltas_of_its_own() {
     for delta in &second {
         assert_eq!(delta["item_id"], "item_2", "{delta}");
     }
+    close(socket);
+    gateway.stop().unwrap();
+    let failures: Vec<String> = gateway
+        .log
+        .iter()
+        .filter(|line| line.contains("the live server failed"))
+        .collect();
+    assert_eq!(failures, Vec::<String>::new());
 }
 
 #[test]
