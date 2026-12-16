@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::config::{self, ApiKey, ConfigError, FinalSection, FinalServerConfig};
-use crate::xdg::{self, Env};
+use crate::xdg::Env;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GatewayConfig {
@@ -39,8 +39,7 @@ struct TextSection {
 }
 
 pub(crate) fn path(env: Env<'_>) -> Result<PathBuf, ConfigError> {
-    let config_home = xdg::config_home(env).ok_or(ConfigError::NoConfigDir)?;
-    Ok(xdg::app_dir(&config_home).join("gateway.toml"))
+    config::file_path(env, "gateway.toml")
 }
 
 /// Reads the gateway's configuration; every key comes from its file, none from the environment.

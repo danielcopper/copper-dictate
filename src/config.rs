@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use ureq::http::Uri;
 
@@ -115,16 +116,8 @@ impl ApiKey {
         format!("Bearer {}", self.0)
     }
 
-    /// Whether an `Authorization` header carries this key, compared in a time that does not tell
-    /// how much of it matched.
     pub(crate) fn authorizes(&self, authorization: &[u8]) -> bool {
-        let expected = self.bearer();
-        expected.len() == authorization.len()
-            && expected
-                .bytes()
-                .zip(authorization)
-                .fold(0, |difference, (a, b)| difference | (a ^ b))
-                == 0
+        self.bearer().as_bytes().ct_eq(authorization).into()
     }
 }
 
@@ -318,8 +311,12 @@ impl Default for InsertionSection {
 }
 
 pub(crate) fn path(env: Env<'_>) -> Result<PathBuf, ConfigError> {
+    file_path(env, "config.toml")
+}
+
+pub(crate) fn file_path(env: Env<'_>, name: &str) -> Result<PathBuf, ConfigError> {
     let config_home = xdg::config_home(env).ok_or(ConfigError::NoConfigDir)?;
-    Ok(xdg::app_dir(&config_home).join("config.toml"))
+    Ok(xdg::app_dir(&config_home).join(name))
 }
 
 pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
