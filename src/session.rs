@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::fmt;
 use std::mem;
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -53,6 +54,20 @@ pub(crate) trait SpeechDetector: Send + Sync {
         let segments = self.segments(&recording.samples);
         Some(segments.first()?.start..segments.last()?.end)
     }
+
+    /// The recording cut to its speech and [`SPEECH_MARGIN`] on either side, `None` when it holds
+    /// none.
+    fn trimmed(&self, mut recording: Recording) -> Option<Recording> {
+        let length = recording.samples.len();
+        let speech = self
+            .speech(&recording)
+            .filter(|speech| !speech.is_empty() && speech.start < length)?;
+        let end = speech.end.saturating_add(SPEECH_MARGIN).min(length);
+        let start = speech.start.saturating_sub(SPEECH_MARGIN);
+        recording.samples.truncate(end);
+        recording.samples.drain(..start);
+        Some(recording)
+    }
 }
 
 /// The samples kept before the first and after the last speech.
@@ -93,6 +108,25 @@ pub(crate) enum ServerFailure {
     },
     /// An answer without a transcription in it, with what is wrong with it.
     NoText(String),
+}
+
+impl fmt::Display for ServerFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable(reason) => formatter.write_str(reason),
+            Self::Status { status, answer } => {
+                write!(formatter, "the final server answered {status}: {answer}")
+            }
+            Self::NoAnswer { seconds } => write!(
+                formatter,
+                "the final server did not answer within {seconds} seconds"
+            ),
+            Self::NoText(reason) => write!(
+                formatter,
+                "the final server's answer holds no transcription: {reason}"
+            ),
+        }
+    }
 }
 
 /// Puts a final text at the cursor, which reaches it without control characters and never
@@ -1036,7 +1070,12 @@ impl Session {
         }
         drop(shared);
         self.changed.notify_all();
-        if self.trimmed(stopped.recording).is_none() {
+        if self
+            .parts
+            .speech_detector
+            .trimmed(stopped.recording)
+            .is_none()
+        {
             return Err(NoText::NoSpeech);
         }
         let ended = if self.parts.live_server.is_some() {
@@ -1114,6 +1153,8 @@ impl Session {
             return Err(Unanswered::NoText(NoText::Failed(Failure::NoAudio)));
         }
         let recording = self
+            .parts
+            .speech_detector
             .trimmed(recording)
             .ok_or(Unanswered::NoText(NoText::NoSpeech))?;
         match final_server.transcribe(&recording) {
@@ -1123,20 +1164,6 @@ impl Session {
             ))),
             Err(NotTranscribed::Server(failure)) => Err(Unanswered::Failed(failure, recording)),
         }
-    }
-
-    fn trimmed(&self, mut recording: Recording) -> Option<Recording> {
-        let length = recording.samples.len();
-        let speech = self
-            .parts
-            .speech_detector
-            .speech(&recording)
-            .filter(|speech| !speech.is_empty() && speech.start < length)?;
-        let end = speech.end.saturating_add(SPEECH_MARGIN).min(length);
-        let start = speech.start.saturating_sub(SPEECH_MARGIN);
-        recording.samples.truncate(end);
-        recording.samples.drain(..start);
-        Some(recording)
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
