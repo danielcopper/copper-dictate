@@ -50,8 +50,12 @@ at `/v1/realtime` in plain `ws://` to requests carrying its own bearer key; at a
 trims the audio streamed since, at 24 kHz, to its speech, sends it at 16 kHz with the vocabulary prompt to the final
 server and answers one `conversation.item.input_audio_transcription.completed` with the final text, an empty one without
 speech, or an `error` event whose reason goes to its log; a commit without audio, audio past `max_seconds` in
-`[recording]` and a `turn_detection` that is not `null` get an `error` event too. Planned: the live text from a realtime
-WebSocket server, and the gateway's live text, Dictate endpoint and container image.
+`[recording]` and a `turn_detection` that is not `null` get an `error` event too. With a `[live]` section in
+`gateway.toml`, the gateway follows each item's audio with the desktop's windowed live server at its interval until the
+commit and sends the client the words two windows newly agree on as `conversation.item.input_audio_transcription.delta`
+events, never tentative words, each after the first starting with the space before its first word; a failing live server
+costs the live text and one log line per item. Planned: the live text from a realtime WebSocket server, and the
+gateway's Dictate endpoint and container image.
 
 ## Where decisions live
 
@@ -86,15 +90,16 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   the overlay's standard input), `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and
   `daemon/overlay.rs` (the overlay process the daemon starts and feeds); `config.rs`, `xdg.rs` and `log.rs` (every log
   line, which adds the `copper-dictate:` prefix) at the top; `src/gateway.rs` the gateway, with the realtime protocol's
-  events in `gateway/realtime.rs` and its configuration in `gateway/config.rs`; `src/platform/` the platform parts
-  (today the insertion on KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`,
-  `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in `notifications.rs`; the overlay on KDE
-  Plasma, which `platform/kde_overlay.rs` puts together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and
-  `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs`
-  puts together from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in `autostart.rs`). A
-  directory's module is the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes
-  once a second binary or a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live
-  server's reference deployment (Dockerfile, compose file and its start step).
+  events in `gateway/realtime.rs`, an item's audio as the live server follows it and its deltas in `gateway/live.rs` and
+  its configuration in `gateway/config.rs`; `src/platform/` the platform parts (today the insertion on KDE Plasma, which
+  `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside
+  it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts
+  together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup
+  of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in
+  `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module is the file beside it (`audio.rs`
+  next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs
+  the modules. Beside the crate, `deploy/live-server/` is the live server's reference deployment (Dockerfile, compose
+  file and its start step).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
