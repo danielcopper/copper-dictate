@@ -476,7 +476,8 @@ model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 
 A relative key file counts from the configuration file's directory. The gateway reads every key from its file, none from
 the environment; without `api_key_file` in `[final]`, the final request carries no key. A missing or invalid key file,
-an address without a port, or a `max_seconds` under 1 stops the gateway at start.
+an address without a port, or a `max_seconds` under 1 stops the gateway at start. SIGTERM, which `docker stop` and
+systemd send, stops it with a line in its log and exit status 0.
 
 A client connects to `ws://<host>:<port>/v1/realtime`, the path OpenAI's realtime API uses (Dictate derives it from the
 base URL `http://<host>:<port>/v1`), with the gateway's key in the `Authorization` header; a request without it, or with

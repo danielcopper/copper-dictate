@@ -5,9 +5,11 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{process, thread};
 
+use signal_hook::consts::SIGTERM;
+use signal_hook::iterator::Signals;
 use tungstenite::HandshakeError;
 use tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
 use tungstenite::http::StatusCode;
@@ -28,6 +30,17 @@ const MAX_CONNECTIONS: usize = 64;
 /// How long a read waits for the client before the connection looks for a finished final text.
 const POLL: Duration = Duration::from_millis(50);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+pub(crate) fn exit_on_sigterm() -> io::Result<()> {
+    let mut signals = Signals::new([SIGTERM])?;
+    thread::Builder::new().spawn(move || {
+        if signals.forever().next().is_some() {
+            log::eprint("stopping on SIGTERM");
+            process::exit(0);
+        }
+    })?;
+    Ok(())
+}
 
 pub(crate) struct Gateway {
     key: ApiKey,

@@ -1,13 +1,14 @@
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use data_encoding::BASE64;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
@@ -168,6 +169,22 @@ impl Gateway {
         }
     }
 
+    fn stop(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.child.try_wait()? {
+            return Ok(status);
+        }
+        kill_process(Pid::from_child(&self.child), Signal::TERM)?;
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.child.kill()?;
+        self.child.wait()
+    }
+
     fn connect(&self, key: Option<&str>) -> Result<WebSocket<TcpStream>, u16> {
         self.connect_at("/v1/realtime?intent=transcription", key)
     }
@@ -205,8 +222,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.stop();
     }
 }
 
@@ -499,6 +515,17 @@ fn a_failing_final_server_answers_an_error_event_and_the_log_says_why() {
         logged.ends_with(": the final server failed: the final server answered 500: model crashed"),
         "{logged}"
     );
+}
+
+#[test]
+fn sigterm_stops_the_gateway_with_status_0_and_a_log_line() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let mut gateway = Gateway::start(&final_server, "sigterm");
+
+    let status = gateway.stop().unwrap();
+
+    assert!(status.success(), "{status}");
+    gateway.log_line(|line| line == "copper-dictate: stopping on SIGTERM");
 }
 
 #[test]
