@@ -117,23 +117,30 @@ impl FinalServer for HttpFinalServer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "desktop")]
     use std::ffi::OsString;
+    #[cfg(feature = "desktop")]
     use std::fs;
     use std::io::{self, BufReader, Write};
     use std::net::TcpListener;
+    #[cfg(feature = "desktop")]
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    #[cfg(feature = "desktop")]
+    use std::time::Instant;
 
     use super::{HttpFinalServer, TIMEOUTS, Timeouts, VocabularyPrompt, answer_seconds};
+    #[cfg(feature = "desktop")]
     use crate::config;
     use crate::servers::AgentTimeouts;
     use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
     use crate::test_support::{
-        Decoded, FakeHttpServer, HttpAnswer, Part, Request, TempDir, decode, final_server_config,
-        read_request,
+        Decoded, FakeHttpServer, HttpAnswer, Part, decode, final_server_config, read_request,
     };
+    #[cfg(feature = "desktop")]
+    use crate::test_support::{Request, TempDir};
 
     const SHORT: Duration = Duration::from_millis(300);
 
@@ -220,6 +227,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_key_from_the_environment_reaches_the_request_when_no_key_file_is_configured() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
@@ -363,10 +371,12 @@ mod tests {
         assert_eq!(error, status(500, &format!("{}…", "x".repeat(1000))));
     }
 
+    #[cfg(feature = "desktop")]
     const SHORTENED_SECOND: Duration = Duration::from_millis(50);
 
     /// Sends two seconds of audio to a server that never answers: the failure and how long
     /// the client waited, in shortened seconds.
+    #[cfg(feature = "desktop")]
     fn waited_for_no_answer(server_config: &str) -> (NotTranscribed, f64) {
         let silent = FakeHttpServer::answering(vec![HttpAnswer {
             before_headers: Duration::from_secs(30),
@@ -396,6 +406,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_server_that_never_answers_fails_after_thirty_seconds_plus_the_recordings_length() {
         let (failure, waited) = waited_for_no_answer("");
@@ -410,6 +421,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_server_that_never_answers_fails_after_the_configured_seconds_plus_the_recordings_length() {
         let (failure, waited) = waited_for_no_answer("answer_timeout_seconds = 5\n");
@@ -503,6 +515,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     fn write_config(dir: &TempDir, url: &str, extra: &str) -> PathBuf {
         let config_path = dir.path().join("config.toml");
         fs::write(
@@ -513,6 +526,7 @@ mod tests {
         config_path
     }
 
+    #[cfg(feature = "desktop")]
     fn request_for_config(extra: &str) -> Request {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
         let dir = TempDir::new();
@@ -529,6 +543,7 @@ mod tests {
         fake.requests.recv().unwrap()
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn the_request_carries_the_vocabulary_prompt_with_every_configured_term() {
         let terms = ["Claude Code", "copper-dictate", "Grüße"];
@@ -551,6 +566,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn without_a_term_list_the_request_carries_no_prompt() {
         for extra in ["", "[text]\nterms = []\n"] {

@@ -63,6 +63,7 @@ struct AnswerMessage {
 }
 
 impl HttpCorrection {
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn new(config: CorrectionConfig, terms: Vec<String>) -> Self {
         Self::with(config, terms, Box::new(io::stderr()))
     }

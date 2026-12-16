@@ -40,6 +40,7 @@ pub(crate) fn encode(samples: &[i16]) -> Result<Vec<u8>, TooLong> {
     Ok(wav)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn decode(wav: &[u8]) -> Option<Vec<i16>> {
     let (header, data) = wav.split_at_checked(HEADER_LEN as usize)?;
     let empty = encode(&[]).ok()?;
@@ -94,6 +95,7 @@ mod tests {
         assert_eq!(decode(&wav).samples, Vec::<i16>::new());
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn decodes_what_it_encoded() {
         let samples = [0, 1, -1, i16::MAX, i16::MIN, 1234];
@@ -105,6 +107,7 @@ mod tests {
         assert_eq!(super::decode(&encode(&[]).unwrap()), Some(Vec::new()));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn decodes_no_other_file() {
         let wav = encode(&[1, 2, 3]).unwrap();

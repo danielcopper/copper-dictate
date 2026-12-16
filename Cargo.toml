@@ -8,32 +8,48 @@ repository = "https://github.com/danielcopper/copper-dictate"
 readme = "README.md"
 publish = false
 
+[features]
+default = ["desktop"]
+# The microphone, the insertion, the overlay, the setup and the notifications; a server's build leaves it out.
+desktop = [
+    "dep:cpal",
+    "dep:futures-core",
+    "dep:reis",
+    "dep:rustix",
+    "dep:smithay-client-toolkit",
+    "dep:swash",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:zbus",
+]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-cpal = "0.18"
+cpal = { version = "0.18", optional = true }
+dasp_sample = "0.11"
 data-encoding = "2"
 earshot = "2"
-futures-core = "0.3"
+futures-core = { version = "0.3", optional = true }
 httparse = "1"
-reis = "0.7"
-rustix = { version = "1", features = ["event", "time"] }
+reis = { version = "0.7", optional = true }
+rustix = { version = "1", features = ["event", "time"], optional = true }
 # ring, not aws-lc-rs: aws-lc-sys carries the OpenSSL licence, which deny.toml rejects.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
-smithay-client-toolkit = { version = "0.21", default-features = false }
+smithay-client-toolkit = { version = "0.21", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false }
-swash = "0.2"
+swash = { version = "0.2", optional = true }
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # The platform verifier, not webpki-roots: that crate's CDLA-Permissive-2.0 licence is not in deny.toml.
 ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 # Without the default tracing feature: nothing in the client reads tracing events.
-zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"], optional = true }
 
 [dev-dependencies]
 rustix = { version = "1", features = ["process"] }

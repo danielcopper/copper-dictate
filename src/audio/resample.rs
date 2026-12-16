@@ -1,4 +1,4 @@
-use cpal::Sample;
+use dasp_sample::Sample;
 
 use crate::session::Recording;
 
@@ -61,7 +61,7 @@ fn to_i16(sample: f64) -> i16 {
 mod tests {
     use std::f64::consts::TAU;
 
-    use cpal::Sample;
+    use dasp_sample::Sample;
 
     use super::Resampler;
 

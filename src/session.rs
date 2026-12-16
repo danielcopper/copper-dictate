@@ -1,10 +1,15 @@
 use std::error::Error;
 use std::fmt;
+#[cfg(feature = "desktop")]
 use std::mem;
 use std::ops::Range;
+#[cfg(feature = "desktop")]
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+#[cfg(feature = "desktop")]
 use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(feature = "desktop")]
+use std::time::Duration;
+use std::time::Instant;
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -18,18 +23,21 @@ impl Recording {
     pub(crate) const SAMPLE_RATE: u32 = 16_000;
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) trait AudioSource: Send + Sync {
     fn start(&self) -> Result<Box<dyn Capture>, BoxError>;
 }
 
 /// A stopped capture: its audio, and how often the audio stack recovered from an error
 /// during it.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stopped {
     pub(crate) recording: Recording,
     pub(crate) glitches: u32,
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) trait Capture: Send {
     /// The loudness of the last stretch of samples in dBFS; `None` before the first samples.
     fn level(&self) -> Option<f64>;
@@ -140,6 +148,7 @@ impl fmt::Display for ServerFailure {
 
 /// Puts a final text at the cursor, which reaches it without control characters and never
 /// blank; returns at once and inserts on its own thread.
+#[cfg(feature = "desktop")]
 pub(crate) trait Insertion: Send + Sync {
     /// A dictation started, whose final text may follow; returns at once.
     fn prepare(&self);
@@ -148,9 +157,11 @@ pub(crate) trait Insertion: Send + Sync {
 
 /// Hears what of the text the insertion did not paste and why, and whether that reached the
 /// clipboard instead.
+#[cfg(feature = "desktop")]
 pub(crate) type Unpasted = Box<dyn FnOnce(NotPasted, Result<(), String>) + Send>;
 
 /// What of a final text the insertion did not paste, and why.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotPasted {
     /// The whole text, as the paste key was held back.
@@ -169,6 +180,7 @@ pub(crate) enum NotPasted {
 }
 
 /// Why the insertion held the paste key back.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPaste {
     /// A modifier key was still held this many seconds into the wait before the paste key.
@@ -182,18 +194,21 @@ pub(crate) enum NoPaste {
 
 /// Puts a final text on the clipboard, where it stays until something else takes its place;
 /// the error says why it is not there.
+#[cfg(feature = "desktop")]
 pub(crate) trait Copying: Send + Sync {
     fn copy(&self, text: String) -> Result<(), String>;
 }
 
 /// Who asked for a retry: a `retry` run, which prints the final text, or the notification's
 /// action, whose click takes the focus from the window the text was meant for.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryBy {
     Command,
     Notification,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FinalText {
     pub(crate) text: String,
@@ -204,8 +219,10 @@ pub(crate) struct FinalText {
     pub(crate) incomplete: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) type Transcript = Result<FinalText, NoText>;
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NoText {
     /// The recording held no speech, so nothing was sent; no failure.
@@ -213,6 +230,7 @@ pub(crate) enum NoText {
     Failed(Failure),
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
     Recording(String),
@@ -226,18 +244,21 @@ pub(crate) enum Failure {
     NoLiveText(Option<String>),
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
     Busy(Busy),
     CannotStart(String),
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Busy {
     Recording,
     Transcribing,
 }
 
+#[cfg(feature = "desktop")]
 impl From<Busy> for Refusal {
     fn from(busy: Busy) -> Self {
         Self::Busy(busy)
@@ -245,6 +266,7 @@ impl From<Busy> for Refusal {
 }
 
 /// The recording a retry sends; errors say why it cannot be kept or read.
+#[cfg(feature = "desktop")]
 pub(crate) trait KeptRecording: Send + Sync {
     fn keep(&self, recording: &Recording) -> Result<(), String>;
     fn recording(&self) -> Result<Option<Recording>, String>;
@@ -254,6 +276,7 @@ pub(crate) trait KeptRecording: Send + Sync {
 }
 
 /// Each call returns at once.
+#[cfg(feature = "desktop")]
 pub(crate) trait Notifier: Send + Sync {
     fn refused(&self, refusal: &Refusal);
     fn failed(&self, failure: &Failure);
@@ -281,6 +304,7 @@ pub(crate) trait Notifier: Send + Sync {
 }
 
 /// What the overlay shows of a dictation.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OverlayEvent {
     Recording,
@@ -295,6 +319,7 @@ pub(crate) enum OverlayEvent {
 }
 
 /// Takes the overlay's events and returns at once.
+#[cfg(feature = "desktop")]
 pub(crate) trait Overlay: Send + Sync {
     fn show(&self, event: OverlayEvent);
 }
@@ -318,6 +343,7 @@ pub(crate) struct EndedLive {
 }
 
 impl LiveText {
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn whole(&self) -> String {
         [self.agreed.trim(), self.tentative.trim()]
             .into_iter()
@@ -328,6 +354,7 @@ impl LiveText {
 }
 
 /// Keeps an overlay event short enough for one write to the overlay's standard input.
+#[cfg(feature = "desktop")]
 pub(crate) const SHOWN_LIVE_TEXT: usize = 400;
 
 /// A recording as a live server follows it, from its start until it ends.
@@ -354,6 +381,7 @@ pub(crate) trait LiveServer: Send + Sync {
 
 /// The end of the text, at most `limit` characters from the start of a word unless a single
 /// word is longer, without control characters and with each run of whitespace one space.
+#[cfg(feature = "desktop")]
 fn shown_end(text: &str, limit: usize) -> String {
     let words: Vec<String> = text
         .split_whitespace()
@@ -372,8 +400,10 @@ fn shown_end(text: &str, limit: usize) -> String {
     end.split_once(' ').map_or(end, |(_, rest)| rest).to_owned()
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) const LEVEL_INTERVAL: Duration = Duration::from_millis(33);
 
+#[cfg(feature = "desktop")]
 pub(crate) fn countdown(limit: Duration) -> Duration {
     if limit >= Duration::from_secs(120) {
         Duration::from_secs(60)
@@ -382,12 +412,14 @@ pub(crate) fn countdown(limit: Duration) -> Duration {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn whole_seconds(duration: Duration) -> u64 {
     duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
 /// The final text as it is inserted, so that it cannot press Enter or send an escape sequence;
 /// `None` when nothing but whitespace is left.
+#[cfg(feature = "desktop")]
 fn insertable(text: &str) -> Option<String> {
     let mut inserted = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -535,6 +567,7 @@ fn comparable(sentence: &str) -> String {
         .to_lowercase()
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Started,
@@ -555,6 +588,7 @@ pub(crate) enum Outcome {
     Cancelled,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cancelled {
     Recording,
@@ -562,6 +596,7 @@ pub(crate) enum Cancelled {
     FinalText,
 }
 
+#[cfg(feature = "desktop")]
 enum State {
     Idle,
     Recording {
@@ -580,6 +615,7 @@ enum State {
     Finished(Transcript),
 }
 
+#[cfg(feature = "desktop")]
 struct Shared {
     state: State,
     next_id: u64,
@@ -588,6 +624,7 @@ struct Shared {
     live_text: Option<(u64, EndedLive)>,
 }
 
+#[cfg(feature = "desktop")]
 impl Shared {
     fn recording_id(&self) -> Option<u64> {
         match self.state {
@@ -635,18 +672,21 @@ impl Shared {
 }
 
 /// What a transcription belongs to.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transcription {
     Dictation,
     Retry(RetryBy),
 }
 
+#[cfg(feature = "desktop")]
 impl Transcription {
     fn inserts(self) -> bool {
         matches!(self, Self::Dictation | Self::Retry(RetryBy::Command))
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) struct Parts {
     pub(crate) audio: Box<dyn AudioSource>,
     pub(crate) speech_detector: Box<dyn SpeechDetector>,
@@ -662,6 +702,7 @@ pub(crate) struct Parts {
     pub(crate) overlay: Box<dyn Overlay>,
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) struct Session {
     parts: Parts,
     replacements: Vec<Replacement>,
@@ -670,6 +711,7 @@ pub(crate) struct Session {
     changed: Condvar,
 }
 
+#[cfg(feature = "desktop")]
 impl Session {
     pub(crate) fn new(
         parts: Parts,
@@ -1189,17 +1231,20 @@ impl Session {
 }
 
 /// The recording of one dictation as its live server follows it.
+#[cfg(feature = "desktop")]
 struct Followed<'a> {
     session: &'a Session,
     id: u64,
 }
 
+#[cfg(feature = "desktop")]
 impl Followed<'_> {
     fn records(&self, shared: &Shared) -> bool {
         shared.recording_id() == Some(self.id)
     }
 }
 
+#[cfg(feature = "desktop")]
 impl LiveRecording for Followed<'_> {
     fn recorded(&self, from: usize) -> Option<Vec<i16>> {
         match &self.session.lock().state {
@@ -1247,18 +1292,21 @@ impl LiveRecording for Followed<'_> {
     }
 }
 
+#[cfg(feature = "desktop")]
 enum Unanswered {
     NoText(NoText),
     /// The final server failed on the recording it was sent.
     Failed(ServerFailure, Recording),
 }
 
+#[cfg(feature = "desktop")]
 fn stop(capture: Box<dyn Capture>) -> Result<Stopped, Failure> {
     capture
         .stop()
         .map_err(|error| Failure::Recording(error.to_string()))
 }
 
+#[cfg(feature = "desktop")]
 #[cfg(test)]
 mod tests {
     use std::ops::Range;

@@ -21,11 +21,14 @@ const DEFAULT_LIVE_CONTEXT_MS: u64 = 10_000;
 const DEFAULT_LIVE_WINDOW_MS: u64 = 15_000;
 const DEFAULT_LIVE_SETTLED_AFTER_MS: u64 = 1000;
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 15 * 60;
+#[cfg(feature = "desktop")]
 const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 1000;
 /// Claude Code shows a paste of more UTF-16 code units than this only as "[Pasted text #N]".
+#[cfg(feature = "desktop")]
 const DEFAULT_PIECE_MAX_CHARS: usize = 800;
 const DEFAULT_ANSWER_TIMEOUT_SECONDS: u64 = 30;
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     /// At least one of the final server and the live server is set.
@@ -40,11 +43,13 @@ pub(crate) struct Config {
     pub(crate) notifications: NotificationConfig,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotificationConfig {
     pub(crate) enabled: bool,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InsertionConfig {
     /// How long a pasted text or piece waits for the target to read it before the previous
@@ -164,6 +169,7 @@ pub(crate) enum ConfigError {
     CorrectionKeyVariable(KeyError),
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -182,12 +188,14 @@ struct File {
     notifications: NotificationsSection,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct NotificationsSection {
     enabled: bool,
 }
 
+#[cfg(feature = "desktop")]
 impl Default for NotificationsSection {
     fn default() -> Self {
         Self { enabled: true }
@@ -204,6 +212,7 @@ pub(crate) struct FinalSection {
     answer_timeout_seconds: u64,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct TextSection {
@@ -291,6 +300,7 @@ impl Default for RecordingSection {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct InsertionSection {
@@ -298,6 +308,7 @@ struct InsertionSection {
     piece_max_chars: usize,
 }
 
+#[cfg(feature = "desktop")]
 impl Default for InsertionSection {
     fn default() -> Self {
         Self {
@@ -307,6 +318,7 @@ impl Default for InsertionSection {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn path(env: Env<'_>) -> Result<PathBuf, ConfigError> {
     file_path(env, "config.toml")
 }
@@ -316,6 +328,7 @@ pub(crate) fn file_path(env: Env<'_>, name: &str) -> Result<PathBuf, ConfigError
     Ok(xdg::app_dir(&config_home).join(name))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
     let text = read(path)?;
     let invalid = |message: String| ConfigError::Invalid {
@@ -380,6 +393,7 @@ pub(crate) fn recording_limit(section: &RecordingSection) -> Result<Duration, St
     Ok(Duration::from_secs(section.max_seconds))
 }
 
+#[cfg(feature = "desktop")]
 fn moved_to_text(text: &str) -> Option<&'static str> {
     let file: toml::Table = text.parse().ok()?;
     let final_section = file.get("final")?.as_table()?;
@@ -577,6 +591,7 @@ fn endpoint(text: &str, section: &str) -> Result<Uri, String> {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;

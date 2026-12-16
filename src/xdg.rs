@@ -1,6 +1,9 @@
 use std::ffi::OsString;
+#[cfg(feature = "desktop")]
 use std::fs::{self, DirBuilder, OpenOptions};
+#[cfg(feature = "desktop")]
 use std::io::{self, Write};
+#[cfg(feature = "desktop")]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -12,12 +15,14 @@ pub(crate) fn app_dir(base: &Path) -> PathBuf {
 }
 
 /// Creates the directory and any missing parents so that only the user can open them.
+#[cfg(feature = "desktop")]
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 /// Creates the file and its missing directories open only to the user; ones already there keep
 /// their mode.
+#[cfg(feature = "desktop")]
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
@@ -31,6 +36,7 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
         .write_all(contents)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -43,16 +49,19 @@ pub(crate) fn config_home(env: Env<'_>) -> Option<PathBuf> {
         .or_else(|| absolute(env("HOME")).map(|home| home.join(".config")))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn data_home(env: Env<'_>) -> Option<PathBuf> {
     absolute(env("XDG_DATA_HOME"))
         .or_else(|| absolute(env("HOME")).map(|home| home.join(".local").join("share")))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn state_home(env: Env<'_>) -> Option<PathBuf> {
     absolute(env("XDG_STATE_HOME"))
         .or_else(|| absolute(env("HOME")).map(|home| home.join(".local").join("state")))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn runtime_dir(env: Env<'_>) -> Option<PathBuf> {
     absolute(env("XDG_RUNTIME_DIR"))
 }
@@ -61,6 +70,7 @@ fn absolute(value: Option<OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
+#[cfg(feature = "desktop")]
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;

@@ -43,6 +43,7 @@ pub(crate) struct WindowedLiveServer {
 }
 
 impl WindowedLiveServer {
+    #[cfg(feature = "desktop")]
     pub(crate) fn new(config: LiveServerConfig, detector: Box<dyn SpeechDetector>) -> Self {
         Self::with(config, detector, &TIMEOUTS, Box::new(io::stderr()))
     }
