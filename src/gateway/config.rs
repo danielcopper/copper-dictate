@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::config::{self, ApiKey, ConfigError, FinalSection, FinalServerConfig};
+use crate::config::{self, ApiKey, ConfigError, FinalSection, FinalServerConfig, RecordingSection};
 use crate::xdg::Env;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub(crate) struct GatewayConfig {
     pub(crate) key: ApiKey,
     pub(crate) final_server: FinalServerConfig,
     pub(crate) terms: Vec<String>,
+    /// The most audio one item may hold.
+    pub(crate) max_recording: Duration,
 }
 
 #[derive(Deserialize)]
@@ -23,6 +26,8 @@ struct File {
     final_server: FinalSection,
     #[serde(default)]
     text: TextSection,
+    #[serde(default)]
+    recording: RecordingSection,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +66,7 @@ pub(crate) fn load(path: &Path) -> Result<GatewayConfig, ConfigError> {
         key: config::from_key_file(&file.gateway.api_key_file, path)?,
         final_server: config::final_server(file.final_server, path, &|_| None)?,
         terms: config::terms(&file.text.terms).map_err(invalid)?,
+        max_recording: config::recording_limit(&file.recording).map_err(invalid)?,
     })
 }
 
@@ -130,6 +136,7 @@ mod tests {
                     answer_timeout: Duration::from_secs(30),
                 },
                 terms: vec!["Claude Code".to_owned(), "Parakeet".to_owned()],
+                max_recording: Duration::from_mins(15),
             }
         );
         assert!(config.key.authorizes(b"Bearer gw-secret"));
@@ -224,6 +231,31 @@ mod tests {
                 "{field}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn the_recording_limit_is_max_seconds_in_recording() {
+        let dir = TempDir::new();
+        let path = write(
+            &dir,
+            &format!("{GATEWAY}{FINAL}[recording]\nmax_seconds = 60\n"),
+        );
+
+        assert_eq!(load(&path).unwrap().max_recording, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_recording_limit_under_one_second_is_refused() {
+        let dir = TempDir::new();
+        let path = write(
+            &dir,
+            &format!("{GATEWAY}{FINAL}[recording]\nmax_seconds = 0\n"),
+        );
+
+        assert_eq!(
+            invalid(load(&path)),
+            "max_seconds in [recording] must be at least 1"
+        );
     }
 
     #[test]

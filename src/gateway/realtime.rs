@@ -1,5 +1,8 @@
+use std::time::Duration;
+
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::audio::resample::Resampler;
 use crate::session::Recording;
@@ -21,6 +24,8 @@ enum ClientEvent {
 #[derive(Deserialize)]
 struct SessionSettings {
     audio: Option<AudioSettings>,
+    /// Where OpenAI's beta realtime API took it; `null` reads as `None`.
+    turn_detection: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +36,7 @@ struct AudioSettings {
 #[derive(Deserialize)]
 struct InputSettings {
     format: Option<Format>,
+    turn_detection: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +71,11 @@ pub(crate) struct ErrorBody {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Answer(ServerEvent),
+    /// An answer the gateway's log also notes.
+    Refuse {
+        event: ServerEvent,
+        reason: &'static str,
+    },
     Transcribe {
         item_id: String,
         recording: Recording,
@@ -78,16 +89,24 @@ pub(crate) struct Realtime {
     resampler: Resampler,
     samples: Vec<i16>,
     odd_byte: Option<u8>,
+    /// The samples at [`PCM_RATE`] appended since the last commit.
+    received: usize,
+    max_recording: Duration,
+    /// Whether the audio since the last commit ran past `max_recording` and was dropped.
+    discarded: bool,
     items: u64,
     events: u64,
 }
 
 impl Realtime {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_recording: Duration) -> Self {
         Self {
             resampler: Resampler::new(PCM_RATE, 1),
             samples: Vec::new(),
             odd_byte: None,
+            received: 0,
+            max_recording,
+            discarded: false,
             items: 0,
             events: 0,
         }
@@ -132,12 +151,23 @@ impl Realtime {
     }
 
     fn update(&mut self, session: &SessionSettings) -> Action {
-        let format = session
+        let input = session
             .audio
             .as_ref()
-            .and_then(|audio| audio.input.as_ref())
-            .and_then(|input| input.format.as_ref());
-        match format {
+            .and_then(|audio| audio.input.as_ref());
+        if session.turn_detection.is_some()
+            || input.is_some_and(|input| input.turn_detection.is_some())
+        {
+            return Action::Answer(
+                self.error(
+                    "invalid_request_error",
+                    "unsupported_turn_detection",
+                    "the gateway does no server-side turn detection: turn_detection must be null"
+                        .to_owned(),
+                ),
+            );
+        }
+        match input.and_then(|input| input.format.as_ref()) {
             Some(format)
                 if format.kind != "audio/pcm"
                     || format.rate.is_some_and(|rate| rate != PCM_RATE) =>
@@ -159,6 +189,9 @@ impl Realtime {
     }
 
     fn append(&mut self, audio: &str) -> Action {
+        if self.discarded {
+            return Action::None;
+        }
         let bytes = match BASE64.decode(audio.as_bytes()) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -177,20 +210,61 @@ impl Realtime {
                 None => self.odd_byte = Some(low),
             }
         }
+        self.received += pcm.len();
+        if self.received > self.max_samples() {
+            self.discarded = true;
+            self.samples = Vec::new();
+            self.reset_audio();
+            return Action::Answer(self.error(
+                "invalid_request_error",
+                "recording_too_long",
+                format!(
+                    "the audio since the last commit is longer than the gateway's limit of {} seconds; it is discarded, and so is the audio before the next commit",
+                    self.max_recording.as_secs()
+                ),
+            ));
+        }
         self.resampler.push(pcm, &mut self.samples);
         Action::None
     }
 
     fn commit(&mut self) -> Action {
+        let received = self.received;
+        self.reset_audio();
+        if std::mem::take(&mut self.discarded) {
+            return Action::None;
+        }
+        if received == 0 {
+            return Action::Refuse {
+                event: self.error(
+                    "invalid_request_error",
+                    "input_audio_buffer_commit_empty",
+                    "the commit holds no audio: none came since the last commit".to_owned(),
+                ),
+                reason: "a commit without audio since the last one",
+            };
+        }
         self.items += 1;
-        self.odd_byte = None;
-        self.resampler = Resampler::new(PCM_RATE, 1);
         Action::Transcribe {
             item_id: format!("item_{}", self.items),
             recording: Recording {
                 samples: std::mem::take(&mut self.samples),
             },
         }
+    }
+
+    fn max_samples(&self) -> usize {
+        let samples = self
+            .max_recording
+            .as_secs()
+            .saturating_mul(u64::from(PCM_RATE));
+        usize::try_from(samples).unwrap_or(usize::MAX)
+    }
+
+    fn reset_audio(&mut self) {
+        self.received = 0;
+        self.odd_byte = None;
+        self.resampler = Resampler::new(PCM_RATE, 1);
     }
 
     fn event_id(&mut self) -> String {
@@ -201,11 +275,28 @@ impl Realtime {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use data_encoding::BASE64;
     use serde_json::json;
 
     use super::{Action, ErrorBody, Realtime, ServerEvent};
     use crate::session::Recording;
+
+    fn realtime() -> Realtime {
+        Realtime::new(Duration::from_mins(15))
+    }
+
+    fn pcm(samples: usize) -> Vec<u8> {
+        vec![8192i16; samples]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect()
+    }
+
+    fn commit(realtime: &mut Realtime) -> Action {
+        realtime.receive(r#"{"type":"input_audio_buffer.commit"}"#)
+    }
 
     fn append(bytes: &[u8]) -> String {
         json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(bytes)}).to_string()
@@ -241,7 +332,7 @@ mod tests {
 
     #[test]
     fn pcm_at_24_khz_and_a_session_without_a_format_are_taken() {
-        let mut realtime = Realtime::new();
+        let mut realtime = realtime();
 
         for update in [
             session_update(&json!({"type": "audio/pcm", "rate": 24_000})),
@@ -254,7 +345,7 @@ mod tests {
 
     #[test]
     fn another_audio_format_answers_an_error() {
-        let mut realtime = Realtime::new();
+        let mut realtime = realtime();
 
         for format in [
             json!({"type": "audio/pcmu"}),
@@ -270,21 +361,104 @@ mod tests {
 
     #[test]
     fn a_commit_hands_over_the_audio_at_16_khz_and_the_next_commit_starts_a_new_item() {
-        let mut realtime = Realtime::new();
-        let second: Vec<u8> = vec![8192i16; 24_000]
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect();
+        let mut realtime = realtime();
 
-        assert_eq!(realtime.receive(&append(&second)), Action::None);
+        assert_eq!(realtime.receive(&append(&pcm(24_000))), Action::None);
         let (first_item, samples) = committed(&mut realtime);
-        let (second_item, nothing) = committed(&mut realtime);
+        realtime.receive(&append(&pcm(2400)));
+        let (second_item, _) = committed(&mut realtime);
 
         assert_eq!(samples.len(), 16_000);
         assert!(samples.iter().all(|&sample| sample == 8192), "{samples:?}");
         assert_eq!(first_item, "item_1");
         assert_eq!(second_item, "item_2");
-        assert_eq!(nothing, Vec::<i16>::new());
+    }
+
+    #[test]
+    fn a_commit_without_audio_since_the_last_one_is_refused() {
+        let mut realtime = realtime();
+        let refused = |action: Action| match action {
+            Action::Refuse {
+                event:
+                    ServerEvent::Error {
+                        error: ErrorBody { kind, code, .. },
+                        ..
+                    },
+                ..
+            } => (kind, code),
+            other => panic!("{other:?}"),
+        };
+        let empty = ("invalid_request_error", "input_audio_buffer_commit_empty");
+
+        assert_eq!(refused(commit(&mut realtime)), empty, "the first commit");
+        realtime.receive(&append(&pcm(2400)));
+        committed(&mut realtime);
+        assert_eq!(refused(commit(&mut realtime)), empty, "a second commit");
+        realtime.receive(&append(&[1]));
+        realtime.receive(&append(&[]));
+        assert_eq!(refused(commit(&mut realtime)), empty, "half a sample");
+    }
+
+    #[test]
+    fn audio_past_the_limit_answers_one_error_and_its_item_is_discarded_until_the_commit() {
+        let mut realtime = Realtime::new(Duration::from_secs(1));
+
+        assert_eq!(realtime.receive(&append(&pcm(14_400))), Action::None);
+        let action = realtime.receive(&append(&pcm(14_400)));
+        assert_eq!(error_code(action), "recording_too_long");
+        assert_eq!(realtime.receive(&append(&pcm(2400))), Action::None);
+        let not_base64 = json!({"type": "input_audio_buffer.append", "audio": "not base64!"});
+        assert_eq!(realtime.receive(&not_base64.to_string()), Action::None);
+        assert_eq!(commit(&mut realtime), Action::None);
+
+        realtime.receive(&append(&pcm(24_000)));
+        let (item, samples) = committed(&mut realtime);
+        assert_eq!(item, "item_1");
+        assert_eq!(samples.len(), 16_000);
+    }
+
+    #[test]
+    fn a_turn_detection_that_is_not_null_answers_an_error_that_names_it() {
+        let mut realtime = realtime();
+        let input = |turn_detection: serde_json::Value| {
+            json!({
+                "type": "session.update",
+                "session": {"type": "transcription", "audio": {"input": {"turn_detection": turn_detection}}}
+            })
+            .to_string()
+        };
+        let top_level = |turn_detection: serde_json::Value| {
+            json!({
+                "type": "session.update",
+                "session": {"type": "transcription", "turn_detection": turn_detection}
+            })
+            .to_string()
+        };
+
+        for update in [input(json!(null)), top_level(json!(null))] {
+            assert_eq!(realtime.receive(&update), Action::None, "{update}");
+        }
+        for update in [
+            input(json!({"type": "server_vad"})),
+            top_level(json!({"type": "semantic_vad"})),
+        ] {
+            match realtime.receive(&update) {
+                Action::Answer(ServerEvent::Error {
+                    error:
+                        ErrorBody {
+                            kind,
+                            code,
+                            message,
+                        },
+                    ..
+                }) => {
+                    assert_eq!(kind, "invalid_request_error", "{update}");
+                    assert_eq!(code, "unsupported_turn_detection", "{update}");
+                    assert!(message.contains("turn_detection"), "{message}");
+                }
+                other => panic!("{update}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -293,8 +467,8 @@ mod tests {
             .iter()
             .flat_map(|sample| sample.to_le_bytes())
             .collect();
-        let mut whole = Realtime::new();
-        let mut split = Realtime::new();
+        let mut whole = realtime();
+        let mut split = realtime();
 
         whole.receive(&append(&bytes));
         split.receive(&append(&bytes[..3]));
@@ -309,8 +483,8 @@ mod tests {
             .iter()
             .flat_map(|sample| sample.to_le_bytes())
             .collect();
-        let mut fresh = Realtime::new();
-        let mut after_stray = Realtime::new();
+        let mut fresh = realtime();
+        let mut after_stray = realtime();
 
         fresh.receive(&append(&audio));
         after_stray.receive(&append(&[1, 2, 3]));
@@ -324,7 +498,7 @@ mod tests {
 
     #[test]
     fn an_event_it_cannot_read_answers_an_error() {
-        let mut realtime = Realtime::new();
+        let mut realtime = realtime();
 
         for event in [
             "not json",
@@ -347,7 +521,7 @@ mod tests {
 
     #[test]
     fn the_events_it_sends_have_openais_shape() {
-        let mut realtime = Realtime::new();
+        let mut realtime = realtime();
 
         let completed = realtime.completed("item_1".to_owned(), "Hallo".to_owned());
         let error = realtime.error("server_error", "final_text_failed", "failed".to_owned());

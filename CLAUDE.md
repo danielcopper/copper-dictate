@@ -49,8 +49,9 @@ clients, such as Dictate on Android: it reads `gateway.toml` in copper-dictate's
 at `/v1/realtime` in plain `ws://` to requests carrying its own bearer key; at a client's `input_audio_buffer.commit` it
 trims the audio streamed since, at 24 kHz, to its speech, sends it at 16 kHz with the vocabulary prompt to the final
 server and answers one `conversation.item.input_audio_transcription.completed` with the final text, an empty one without
-speech, or an `error` event whose reason goes to its log. Planned: the live text from a realtime WebSocket server, and
-the gateway's live text, Dictate endpoint and container image.
+speech, or an `error` event whose reason goes to its log; a commit without audio, audio past `max_seconds` in
+`[recording]` and a `turn_detection` that is not `null` get an `error` event too. Planned: the live text from a realtime
+WebSocket server, and the gateway's live text, Dictate endpoint and container image.
 
 ## Where decisions live
 

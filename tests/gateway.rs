@@ -101,10 +101,16 @@ struct Gateway {
 
 impl Gateway {
     fn start(final_server: &FakeFinalServer, name: &str) -> Self {
-        Self::start_with_env(final_server, name, &[])
+        Self::start_with(final_server, name, &[], "")
     }
 
-    fn start_with_env(final_server: &FakeFinalServer, name: &str, env: &[(&str, &str)]) -> Self {
+    /// `settings` go at the end of gateway.toml.
+    fn start_with(
+        final_server: &FakeFinalServer,
+        name: &str,
+        env: &[(&str, &str)],
+        settings: &str,
+    ) -> Self {
         let dir = Sandbox::new(name);
         fs::write(dir.0.join("gateway.key"), format!("{KEY}\n")).unwrap();
         let config = dir.0.join("gateway.toml");
@@ -113,7 +119,7 @@ impl Gateway {
             format!(
                 "[gateway]\nlisten = \"127.0.0.1:0\"\napi_key_file = \"gateway.key\"\n\
                  [final]\nendpoint = {:?}\nmodel = \"parakeet\"\n\
-                 [text]\nterms = [\"Claude Code\", \"Parakeet\"]\n",
+                 [text]\nterms = [\"Claude Code\", \"Parakeet\"]\n{settings}",
                 final_server.url
             ),
         )
@@ -414,6 +420,61 @@ fn a_recording_without_speech_gets_an_empty_completed_and_sends_nothing_to_the_f
 }
 
 #[test]
+fn a_commit_without_audio_gets_an_error_event_and_the_log_notes_it() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "empty-commit");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &[]);
+
+    let error = next_event(&mut socket);
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(
+        error["error"]["code"], "input_audio_buffer_commit_empty",
+        "{error}"
+    );
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused an event from"))
+            .ends_with("a commit without audio since the last one")
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn audio_past_the_recording_limit_gets_one_error_event_and_its_item_is_discarded() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start_with(
+        &final_server,
+        "recording-limit",
+        &[],
+        "[recording]\nmax_seconds = 1\n",
+    );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+
+    let error = next_event(&mut socket);
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(error["error"]["code"], "recording_too_long", "{error}");
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    match socket.read() {
+        Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("a second event for the discarded item: {other:?}"),
+    }
+    socket.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    dictate(&mut socket, &silence(1));
+    assert_eq!(
+        next_event(&mut socket)["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
 fn a_failing_final_server_answers_an_error_event_and_the_log_says_why() {
     let final_server = FakeFinalServer::start(Answer {
         status: 500,
@@ -576,10 +637,11 @@ fn close(mut socket: WebSocket<TcpStream>) {
 #[test]
 fn the_final_server_gets_no_key_from_the_environment() {
     let final_server = FakeFinalServer::start(ok_answer(false));
-    let gateway = Gateway::start_with_env(
+    let gateway = Gateway::start_with(
         &final_server,
         "env-key",
         &[("COPPER_DICTATE_FINAL_API_KEY", "sk-from-env")],
+        "",
     );
     let mut socket = gateway.connect(Some(KEY)).unwrap();
 

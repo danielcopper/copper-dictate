@@ -469,11 +469,14 @@ model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 
 [text]
 # terms = ["Claude Code", "copper-dictate"] # the term list the vocabulary prompt is built from
+
+[recording]
+# max_seconds = 900 # the most audio one commit may hold; 15 minutes when left out
 ```
 
 A relative key file counts from the configuration file's directory. The gateway reads every key from its file, none from
 the environment; without `api_key_file` in `[final]`, the final request carries no key. A missing or invalid key file,
-or an address without a port, stops the gateway at start.
+an address without a port, or a `max_seconds` under 1 stops the gateway at start.
 
 A client connects to `ws://<host>:<port>/v1/realtime`, the path OpenAI's realtime API uses (Dictate derives it from the
 base URL `http://<host>:<port>/v1`), with the gateway's key in the `Authorization` header; a request without it, or with
@@ -484,10 +487,14 @@ a `session.update` whose audio format, when it names one, is `audio/pcm` at 24 k
 since the last commit to its speech, sends it as 16 kHz mono WAV with the vocabulary prompt to the final server, and
 answers with one `conversation.item.input_audio_transcription.completed` that holds the final text, once the final
 server has answered. A recording without speech gets an empty text and sends nothing to the final server. When the final
-server fails, the client gets an `error` event and the gateway's log, on stderr, says why. Another audio format, another
-event or a binary frame also gets an `error` event. The gateway sends no live text yet, and the model and language a
-client names are not used: the final server gets the configured model and no language, so it detects the language unless
-it has a default of its own.
+server fails, the client gets an `error` event and the gateway's log, on stderr, says why. A commit without audio since
+the last one gets an `error` event (`input_audio_buffer_commit_empty`) and a line in the log, not an empty text. Audio
+since the last commit longer than `max_seconds` gets one `error` event: the gateway discards it and the rest of that
+audio up to the next commit, which then gets no answer. The gateway does no turn detection of its own, so a
+`session.update` whose `turn_detection` is not `null` gets an `error` event. Another audio format, another event or a
+binary frame also gets an `error` event. The gateway sends no live text yet, and the model and language a client names
+are not used: the final server gets the configured model and no language, so it detects the language unless it has a
+default of its own.
 
 ## Development
 

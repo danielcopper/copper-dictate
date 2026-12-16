@@ -131,12 +131,14 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   `[gateway]` names, compared in a time that does not depend on how much of it matches; any other WebSocket request gets
   `401` or `404`, a request that is not a WebSocket upgrade is closed without an answer, and the log names its address.
   It serves at most 64 connections at a time and closes one over that before reading it, and one whose handshake has not
-  ended within 10 seconds. The audio a client streams stays in memory until its commit; it is then trimmed to its speech
-  and sent, as 16 kHz mono WAV with the vocabulary prompt from `terms` in `[text]`, to the final endpoint in
-  `gateway.toml` only, with the same rules as the client's final request (no proxy variables, no redirects), and dropped
-  once its text is back or the request failed; nothing is written to disk, and a recording without speech is not sent.
-  The final text goes back to that client alone. Every key comes from its file in `gateway.toml`'s `api_key_file`, never
-  from the environment, and the final server's key goes only into the final request's `Authorization` header. The log on
-  stderr holds the address it listens on, the addresses of refused or broken connections and why a final text failed,
+  ended within 10 seconds. The audio a client streams stays in memory until its commit, up to `max_seconds` in
+  `[recording]` (15 minutes by default) per commit; audio past that is dropped with the rest before the next commit and
+  gets an `error` event. At the commit, the audio is trimmed to its speech and sent, as 16 kHz mono WAV with the
+  vocabulary prompt from `terms` in `[text]`, to the final endpoint in `gateway.toml` only, with the same rules as the
+  client's final request (no proxy variables, no redirects), and dropped once its text is back or the request failed;
+  nothing is written to disk, and a recording without speech is not sent. The final text goes back to that client alone.
+  Every key comes from its file in `gateway.toml`'s `api_key_file`, never from the environment, and the final server's
+  key goes only into the final request's `Authorization` header. The log on stderr holds the address it listens on, the
+  addresses of refused or broken connections and of a client whose commit held no audio, and why a final text failed,
   also when its client had left, with up to 1000 characters of the final server's error answer; no audio and no final
   text. A client whose final text failed gets an `error` event without the reason.

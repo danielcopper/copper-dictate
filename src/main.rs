@@ -179,6 +179,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
         key,
         final_server: final_server_config,
         terms,
+        max_recording,
     } = gateway::config::load(&path)?;
     let listener =
         TcpListener::bind(listen).map_err(|error| format!("cannot listen at {listen}: {error}"))?;
@@ -186,6 +187,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
         key,
         final_server(final_server_config, &terms),
         Box::new(EarshotDetector),
+        max_recording,
     );
     log::eprint(format_args!("listening at {}", listener.local_addr()?));
     gateway.serve(&listener);

@@ -33,6 +33,7 @@ pub(crate) struct Gateway {
     key: ApiKey,
     final_server: Box<dyn FinalServer>,
     speech_detector: Box<dyn SpeechDetector>,
+    max_recording: Duration,
 }
 
 impl Gateway {
@@ -40,11 +41,13 @@ impl Gateway {
         key: ApiKey,
         final_server: Box<dyn FinalServer>,
         speech_detector: Box<dyn SpeechDetector>,
+        max_recording: Duration,
     ) -> Self {
         Self {
             key,
             final_server,
             speech_detector,
+            max_recording,
         }
     }
 
@@ -102,7 +105,8 @@ impl Gateway {
                 return;
             }
             let mut pending = 0;
-            if let Err(error) = talk(&mut socket, peer, &jobs, &results, &mut pending) {
+            let realtime = Realtime::new(self.max_recording);
+            if let Err(error) = talk(&mut socket, peer, realtime, &jobs, &results, &mut pending) {
                 log::eprint(format_args!("the connection with {peer} broke: {error}"));
             }
             drop(socket);
@@ -262,11 +266,11 @@ impl Callback for Handshake<'_> {
 fn talk(
     socket: &mut WebSocket<DeadlineStream>,
     peer: &str,
+    mut realtime: Realtime,
     jobs: &Sender<(String, Recording)>,
     results: &Receiver<(String, Result<String, NotTranscribed>)>,
     pending: &mut usize,
 ) -> Result<(), tungstenite::Error> {
-    let mut realtime = Realtime::new();
     loop {
         while let Ok((item_id, result)) = results.try_recv() {
             *pending -= 1;
@@ -286,6 +290,10 @@ fn talk(
         match socket.read() {
             Ok(Message::Text(text)) => match realtime.receive(&text) {
                 Action::Answer(event) => send(socket, &event)?,
+                Action::Refuse { event, reason } => {
+                    log::eprint(format_args!("refused an event from {peer}: {reason}"));
+                    send(socket, &event)?;
+                }
                 Action::Transcribe { item_id, recording } => {
                     if jobs.send((item_id, recording)).is_ok() {
                         *pending += 1;
