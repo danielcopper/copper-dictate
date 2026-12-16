@@ -279,7 +279,7 @@ struct ReplacementEntry {
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RecordingSection {
+pub(crate) struct RecordingSection {
     max_seconds: u64,
 }
 
@@ -328,11 +328,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         )));
     }
     let file: File = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-    if file.recording.max_seconds == 0 {
-        return Err(invalid(
-            "max_seconds in [recording] must be at least 1".to_owned(),
-        ));
-    }
+    let max_recording = recording_limit(&file.recording).map_err(invalid)?;
     if file.insertion.restore_timeout_ms == 0 {
         return Err(invalid(
             "restore_timeout_ms in [insertion] must be at least 1".to_owned(),
@@ -379,7 +375,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         correction,
         terms,
         replacements,
-        max_recording: Duration::from_secs(file.recording.max_seconds),
+        max_recording,
         insertion: InsertionConfig {
             restore_timeout: Duration::from_millis(file.insertion.restore_timeout_ms),
             piece_max_chars: file.insertion.piece_max_chars,
@@ -388,6 +384,13 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
             enabled: file.notifications.enabled,
         },
     })
+}
+
+pub(crate) fn recording_limit(section: &RecordingSection) -> Result<Duration, String> {
+    if section.max_seconds == 0 {
+        return Err("max_seconds in [recording] must be at least 1".to_owned());
+    }
+    Ok(Duration::from_secs(section.max_seconds))
 }
 
 fn moved_to_text(text: &str) -> Option<&'static str> {
