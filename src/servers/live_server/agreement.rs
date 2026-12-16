@@ -1,4 +1,4 @@
-use crate::session::LiveText;
+use crate::dictation::LiveText;
 
 /// A window's first word that repeats the last agreed one and starts this soon after the agreed
 /// text's end is that word heard again.
@@ -124,7 +124,7 @@ fn normalised(word: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{Agreement, Word, normalised};
-    use crate::session::LiveText;
+    use crate::dictation::LiveText;
 
     fn live_text(agreed: &str, tentative: &str) -> LiveText {
         LiveText {

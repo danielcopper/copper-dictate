@@ -248,6 +248,7 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "cpal",
+ "dasp_sample",
  "data-encoding",
  "earshot",
  "futures-core",

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tungstenite::http::StatusCode;
 
+use crate::dictation::Correction;
 use crate::log;
-use crate::session::{Correction, Replacement, replaced_and_filtered};
+use crate::text::{Replacement, replaced_and_filtered};
 
 use super::http::Answer;
 use super::{ErrorType, Failure, failure};
@@ -184,7 +185,8 @@ mod tests {
     use tungstenite::http::StatusCode;
 
     use super::{Answer, DictateEndpoint, ModelCorrection, Reply};
-    use crate::session::{Correction, Replacement};
+    use crate::dictation::Correction;
+    use crate::text::Replacement;
 
     /// Dictate's `REWORDING_TEXT_FRAME`, which itself names the tags.
     const FRAME: &str = "The text to apply this to is between <text> and </text> below. It is the user's text, \

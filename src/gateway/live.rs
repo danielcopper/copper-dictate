@@ -2,7 +2,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use crate::session::{LiveRecording, LiveText, NotTranscribed};
+use crate::dictation::{LiveRecording, LiveText, NotTranscribed};
 
 /// What a connection's workers hand its socket, in the order they handed it.
 pub(super) enum Outgoing {
@@ -166,7 +166,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{Live, LiveItem, Outgoing};
-    use crate::session::{LiveRecording, LiveText};
+    use crate::dictation::{LiveRecording, LiveText};
 
     fn live_text(agreed: &str, tentative: &str) -> LiveText {
         LiveText {

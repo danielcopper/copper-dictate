@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::audio::resample::Resampler;
-use crate::session::Recording;
+use crate::dictation::Recording;
 
 use super::{ErrorBody, ErrorType};
 
@@ -317,7 +317,7 @@ mod tests {
     use serde_json::json;
 
     use super::{Action, ErrorBody, ErrorType, Realtime, ServerEvent};
-    use crate::session::Recording;
+    use crate::dictation::Recording;
 
     fn realtime() -> Realtime {
         Realtime::new(Duration::from_mins(15))

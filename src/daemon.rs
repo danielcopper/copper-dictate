@@ -1,4 +1,5 @@
 pub(crate) mod client;
+pub(crate) mod config;
 pub(crate) mod overlay;
 pub(crate) mod protocol;
 
@@ -243,10 +244,9 @@ mod tests {
     use crate::audio::kept::KeptFile;
     use crate::daemon::client;
     use crate::daemon::protocol::{Reply, Request, socket_path};
+    use crate::dictation::{Recording, ServerFailure};
     use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
-    use crate::session::{
-        Failure, FinalText, NoText, Outcome, Parts, Recording, Refusal, ServerFailure, Session,
-    };
+    use crate::session::{Failure, FinalText, NoText, Outcome, Parts, Refusal, Session};
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeHttpServer, FakeInsertion, FakeKeptRecording,
         FakeMicrophone, TempDir, Watched, decode, final_server_config, parts, test_session,

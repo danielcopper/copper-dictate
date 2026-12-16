@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use earshot::{SegmenterOptions, segments};
 
-use crate::session::{Recording, SpeechDetector};
+use crate::dictation::{Recording, SpeechDetector};
 
 pub(crate) struct EarshotDetector;
 
@@ -23,7 +23,7 @@ mod tests {
     use std::ops::Range;
 
     use super::EarshotDetector;
-    use crate::session::{Recording, SpeechDetector};
+    use crate::dictation::{Recording, SpeechDetector};
     use crate::test_support::{
         DETECTION_SLACK as SLACK, quiet_noise, quiet_speech_clip, speech_clip,
     };

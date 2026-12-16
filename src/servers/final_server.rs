@@ -7,8 +7,8 @@ use ureq::Agent;
 
 use crate::audio::wav;
 use crate::config::FinalServerConfig;
+use crate::dictation::{FinalServer, NotTranscribed, Recording, ServerFailure};
 use crate::servers::{self, AgentTimeouts, PostFailure};
-use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
 
 pub(crate) use self::vocabulary_prompt::VocabularyPrompt;
 
@@ -118,22 +118,22 @@ impl FinalServer for HttpFinalServer {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::fs;
     use std::io::{self, BufReader, Write};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{HttpFinalServer, TIMEOUTS, Timeouts, VocabularyPrompt, answer_seconds};
-    use crate::config;
+    use crate::config::{self, FinalSection, FinalServerConfig};
+    use crate::dictation::{FinalServer, NotTranscribed, Recording, ServerFailure};
     use crate::servers::AgentTimeouts;
-    use crate::session::{FinalServer, NotTranscribed, Recording, ServerFailure};
     use crate::test_support::{
-        Decoded, FakeHttpServer, HttpAnswer, Part, Request, TempDir, decode, final_server_config,
+        Decoded, FakeHttpServer, HttpAnswer, Part, Request, decode, final_server_config,
         read_request,
     };
+    use crate::xdg::Env;
 
     const SHORT: Duration = Duration::from_millis(300);
 
@@ -223,14 +223,11 @@ mod tests {
     #[test]
     fn a_key_from_the_environment_reaches_the_request_when_no_key_file_is_configured() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
-        let dir = TempDir::new();
-        let config_path = write_config(&dir, &fake.url, "");
         let env = |name: &str| {
             (name == "COPPER_DICTATE_FINAL_API_KEY").then(|| OsString::from("sk-from-env"))
         };
-        let config = config::load(&config_path, &env).unwrap();
 
-        HttpFinalServer::new(config.final_server.unwrap(), no_prompt())
+        HttpFinalServer::new(configured(&fake.url, "", &env), no_prompt())
             .transcribe(&Recording {
                 samples: vec![0; 160],
             })
@@ -372,9 +369,7 @@ mod tests {
             before_headers: Duration::from_secs(30),
             ..HttpAnswer::default()
         }]);
-        let dir = TempDir::new();
-        let config_path = write_config(&dir, &silent.url, server_config);
-        let config = config::load(&config_path, &|_: &str| None).unwrap();
+        let config = configured(&silent.url, server_config, &|_: &str| None);
         let timeouts = Timeouts {
             answer_second: SHORTENED_SECOND,
             ..TIMEOUTS
@@ -382,7 +377,7 @@ mod tests {
 
         let started = Instant::now();
         let result = transcribe_within(
-            HttpFinalServer::with_timeouts(config.final_server.unwrap(), no_prompt(), &timeouts),
+            HttpFinalServer::with_timeouts(config, no_prompt(), &timeouts),
             Recording {
                 samples: vec![0; 2 * 16_000],
             },
@@ -503,25 +498,21 @@ mod tests {
         );
     }
 
-    fn write_config(dir: &TempDir, url: &str, extra: &str) -> PathBuf {
-        let config_path = dir.path().join("config.toml");
-        fs::write(
-            &config_path,
-            format!("[final]\nendpoint = {url:?}\nmodel = \"whisper-large-v3\"\n{extra}"),
-        )
+    fn configured(url: &str, extra: &str, env: Env<'_>) -> FinalServerConfig {
+        let section: FinalSection = toml::from_str(&format!(
+            "endpoint = {url:?}\nmodel = \"whisper-large-v3\"\n{extra}"
+        ))
         .unwrap();
-        config_path
+        config::final_server(section, Path::new("config.toml"), env).unwrap()
     }
 
-    fn request_for_config(extra: &str) -> Request {
+    fn request_for_terms(terms: &[&str]) -> Request {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
-        let dir = TempDir::new();
-        let config_path = write_config(&dir, &fake.url, extra);
-        let config = config::load(&config_path, &|_: &str| None).unwrap();
+        let terms: Vec<String> = terms.iter().map(|term| (*term).to_owned()).collect();
 
         HttpFinalServer::new(
-            config.final_server.unwrap(),
-            VocabularyPrompt::new(&config.terms),
+            configured(&fake.url, "", &|_: &str| None),
+            VocabularyPrompt::new(&config::terms(&terms).unwrap()),
         )
         .transcribe(&short_silence())
         .unwrap();
@@ -533,7 +524,7 @@ mod tests {
     fn the_request_carries_the_vocabulary_prompt_with_every_configured_term() {
         let terms = ["Claude Code", "copper-dictate", "Grüße"];
 
-        let request = request_for_config(&format!("[text]\nterms = {terms:?}\n"));
+        let request = request_for_terms(&terms);
 
         let parts = request.multipart();
         let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
@@ -553,12 +544,10 @@ mod tests {
 
     #[test]
     fn without_a_term_list_the_request_carries_no_prompt() {
-        for extra in ["", "[text]\nterms = []\n"] {
-            let request = request_for_config(extra);
+        let request = request_for_terms(&[]);
 
-            let parts = request.multipart();
-            let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
-            assert_eq!(names, ["model", "file"], "{extra:?}");
-        }
+        let parts = request.multipart();
+        let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["model", "file"]);
     }
 }
