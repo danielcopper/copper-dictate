@@ -525,6 +525,49 @@ fn a_final_text_the_client_left_before_is_logged_without_its_text() {
     assert!(!logged.contains("midnight"), "{logged}");
 }
 
+#[test]
+fn a_connection_left_with_one_of_two_final_texts_counts_one_pending() {
+    let final_server = FakeFinalServer::start(ok_answer(true));
+    final_server.release.send(()).unwrap();
+    let gateway = Gateway::start(&final_server, "left-one-of-two");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    assert_eq!(
+        next_event(&mut socket)["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    close(socket);
+
+    let logged = gateway.log_line(|line| line.contains("ended before its final text came"));
+    assert!(logged.ends_with("(1 pending)"), "{logged}");
+}
+
+#[test]
+fn the_socket_closes_before_a_held_final_text_comes_back() {
+    let final_server = FakeFinalServer::start(ok_answer(true));
+    let gateway = Gateway::start(&final_server, "closes-first");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    socket.close(None).unwrap();
+    while socket.read().is_ok() {}
+
+    match socket.get_mut().read(&mut [0; 64]) {
+        Ok(0) => {}
+        other => panic!("the socket is still open while the final text is held: {other:?}"),
+    }
+    final_server.release.send(()).unwrap();
+}
+
 fn close(mut socket: WebSocket<TcpStream>) {
     socket.close(None).unwrap();
     while socket.read().is_ok() {}
