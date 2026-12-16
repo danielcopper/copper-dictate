@@ -62,7 +62,7 @@ description = "Run every check in ci.yml but the Sonar scan, in one command"
 # One task per checking job in ci.yml, named after the job except fmt:check
 # (fmt), lint (clippy), coverage (test; that job's clippy report checks
 # nothing) and build:release (build).
-# mise starts them side by side (`--jobs 1` runs them one at a time); clippy and
-# doc queue on cargo's lock of target/debug, while coverage and the release
-# build each build in a directory of their own.
+# mise starts them side by side (`--jobs 1` runs them one at a time); clippy,
+# doc and server queue on cargo's lock of target/debug, while coverage and the
+# release build each build in a directory of their own.
 depends = ["fmt:check", "lint", "coverage", "server", "deny", "doc", "build:release", "markdown-format"]

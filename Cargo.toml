@@ -10,7 +10,6 @@ publish = false
 
 [features]
 default = ["desktop"]
-# The microphone, the insertion, the overlay, the setup and the notifications; a server's build leaves it out.
 desktop = [
     "dep:cpal",
     "dep:futures-core",

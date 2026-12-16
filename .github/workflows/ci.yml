@@ -97,7 +97,7 @@ jobs:
           path: clippy-report.json
 
   # The build for a server, without the desktop feature and without the ALSA
-  # development files the other jobs install.
+  # development files the clippy, test, doc and build jobs install.
   server:
     runs-on: ubuntu-latest
     timeout-minutes: 15
