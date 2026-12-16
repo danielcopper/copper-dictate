@@ -90,7 +90,7 @@ impl DictateEndpoint {
                 "refused a correction request from {peer}: the correction is not configured, as gateway.toml has no [correction] section that is turned on"
             ));
             return failure(
-                StatusCode::NOT_IMPLEMENTED,
+                StatusCode::NOT_FOUND,
                 ErrorType::Server,
                 "correction_not_configured",
                 "the gateway has no correction configured".to_owned(),
@@ -135,7 +135,7 @@ impl DictateEndpoint {
             Err(reason) => {
                 log::eprint(format_args!("no corrected text for {peer}: {reason}"));
                 failure(
-                    StatusCode::BAD_GATEWAY,
+                    StatusCode::UNPROCESSABLE_ENTITY,
                     ErrorType::Server,
                     "correction_failed",
                     "the correction failed; the gateway's log says why".to_owned(),
@@ -342,13 +342,13 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_correction_answers_a_bad_gateway_without_its_reason() {
+    fn a_failed_correction_answers_unprocessable_without_its_reason() {
         let answer = endpoint(recorded(Err(
             "the correction server answered with HTTP status 503: busy",
         )))
         .answer(&rewording(&dictates("hallo")), "peer");
 
-        assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             json_of(&answer),
             json!({"error": {
@@ -360,11 +360,56 @@ mod tests {
     }
 
     #[test]
-    fn without_a_correction_every_request_answers_not_implemented() {
+    fn the_correction_refusals_hold_none_of_the_words_dictate_classifies_errors_by() {
+        // Dictate's DictateApiException.fromHttp reads these in the code, type and message of an error.
+        let classified = [
+            "model",
+            "api key",
+            "api_key",
+            "unauthorized",
+            "authentication",
+            "quota",
+            "billing",
+            "rate limit",
+            "rate_limit",
+            "exhausted",
+            "balance",
+            "budget",
+            "input_too_long",
+            "reword_truncated",
+            "audio duration",
+            "content size limit",
+            "too large",
+            "maximum context length",
+            "file size",
+            "format",
+            "unsupported",
+            "decode",
+            "could not process",
+            "reasoning",
+        ];
+        for answer in [
+            endpoint(recorded(Err("busy"))).answer(&rewording(&dictates("hallo")), "peer"),
+            DictateEndpoint::new(None, Vec::new()).answer(&rewording(&dictates("hallo")), "peer"),
+        ] {
+            let error = &json_of(&answer)["error"];
+            let read = ["code", "type", "message"]
+                .map(|field| error[field].as_str().unwrap_or_default())
+                .join(" ")
+                .to_lowercase();
+
+            for word in classified {
+                assert!(!read.contains(word), "{word:?} in {read:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_correction_every_request_answers_not_found() {
         let answer =
             DictateEndpoint::new(None, Vec::new()).answer(&rewording(&dictates("hallo")), "peer");
 
-        assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(answer.status, StatusCode::NOT_FOUND);
         assert_eq!(
             json_of(&answer)["error"]["code"],
             "correction_not_configured"

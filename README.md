@@ -480,7 +480,7 @@ model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out
 # enabled = true # false turns the live text off and keeps the section; true when left out
 
-# [correction] # the Dictate endpoint's language model; without this section the endpoint answers 501
+# [correction] # the Dictate endpoint's language model; without this section the endpoint answers 404
 # endpoint = "http://litellm.lan:4000/v1/chat/completions"
 # model = "claude-haiku"
 # api_key_file = "correction.key"
@@ -538,13 +538,16 @@ takes the text between `<text>` and `</text>` at the end of its last user messag
 used. The correction gets that text with copper-dictate's instructions and the whole term list, as the client's does,
 with the same time limit, and the replacement list, then the filter for a repeated last sentence, run on what it
 returns. The answer is a `chat.completion` whose one choice holds the result as the assistant's message. A request
-without that frame gets `400`, and a correction that fails or runs past its time limit `502`, each with an error in
+without that frame gets `400`, and a correction that fails or runs past its time limit `422`, each with an error in
 OpenAI's shape and the reason in the gateway's log; Dictate then keeps the text it sent and says it was not corrected,
-and the replacement list does not run on it. Without `[correction]`, or with it turned off, the endpoint answers `501`
-and the log says the correction is not configured. The gateway checks a request's path and key before it reads its body:
-one to the Dictate endpoint without the gateway's key gets `401`, and any other request that is not a WebSocket upgrade
-`404`. One whose body is over 1 MiB gets `413`, one with a transfer coding instead of a `Content-Length` `411`, one with
-a head over 16 KiB `431` and one that is not HTTP `400`. A request has 10 seconds to come whole, its body included.
+and the replacement list does not run on it. Without `[correction]`, or with it turned off, the endpoint answers `404`
+and the log says the correction is not configured. Dictate does not send a request again after a `422` or a `404`, as it
+would after a `5xx`, so its notice comes at once and a failed correction is paid for only once. The gateway checks a
+request's path and key before it reads its body: one to the Dictate endpoint without the gateway's key gets `401`, and
+any other request that is not a WebSocket upgrade `404`. One whose body is over 1 MiB gets `413`, one with a transfer
+coding instead of a `Content-Length` `411`, one with a head over 16 KiB `431` and one that is not HTTP `400`. A request
+has 10 seconds to come whole, its body included. The gateway closes the connection after each of these refusals, so a
+client still sending a large body may see it reset instead.
 
 ## Development
 

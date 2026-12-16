@@ -1318,7 +1318,7 @@ fn a_failing_or_slow_correction_answers_an_error_within_the_grown_time_limit() {
         let (status, error) = gateway.post("/v1/chat/completions", Some(KEY), &rewording(&text));
         let waited = started.elapsed();
 
-        assert_eq!(status, 502, "{name}: {error}");
+        assert_eq!(status, 422, "{name}: {error}");
         assert_eq!(
             error,
             json!({"error": {
@@ -1381,7 +1381,7 @@ fn without_a_correction_section_the_endpoint_answers_an_error_and_the_log_says_i
 
     let (status, error) = gateway.post("/v1/chat/completions", Some(KEY), &rewording("hallo"));
 
-    assert_eq!(status, 501, "{error}");
+    assert_eq!(status, 404, "{error}");
     assert_eq!(error["error"]["type"], "server_error", "{error}");
     assert_eq!(
         error["error"]["code"], "correction_not_configured",
