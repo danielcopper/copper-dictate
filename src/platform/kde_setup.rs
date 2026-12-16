@@ -5,9 +5,9 @@ use std::thread;
 
 use thiserror::Error;
 
+use crate::dictation::BoxError;
 use crate::log;
 use crate::platform::{autostart, output, run, shortcuts};
-use crate::session::BoxError;
 use crate::xdg::{self, Env};
 
 #[derive(Debug, Error)]
@@ -276,7 +276,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{SetupPrograms, install_desktop};
-    use crate::session::BoxError;
+    use crate::dictation::BoxError;
     use crate::test_support::TempDir;
 
     const BINARY: &str = "/opt/copper-dictate/bin/copper-dictate";

@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::session::Recording;
+use crate::dictation::Recording;
 
 const SAMPLE_RATE: u32 = Recording::SAMPLE_RATE;
 const CHANNELS: u16 = 1;

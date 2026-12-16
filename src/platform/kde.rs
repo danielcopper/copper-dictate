@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags};
 use thiserror::Error;
 
-use crate::config::InsertionConfig;
+use crate::daemon::config::InsertionConfig;
 use crate::log;
 use crate::platform;
 use crate::platform::contents::{self, Previous, RestoreClock, Snapshot};
@@ -17,6 +17,7 @@ use crate::platform::data_control::{Clipboard, ClipboardError, Incoming, SELECTI
 use crate::platform::keyboard::{Keyboard, KeyboardError};
 use crate::platform::remote_desktop::{self, PortalError, RemoteDesktop, Started};
 use crate::session::{self, Copying, Insertion, NoPaste, NotPasted, Unpasted};
+use crate::text;
 use crate::xdg;
 
 #[derive(Debug, Error)]
@@ -701,7 +702,7 @@ fn piece_end(text: &str, max_chars: usize) -> usize {
         fits = at;
         if char == ' ' && at > 0 {
             space = Some(at);
-            if previous.is_some_and(|end| session::SENTENCE_ENDS.contains(&end)) {
+            if previous.is_some_and(|end| text::SENTENCE_ENDS.contains(&end)) {
                 sentence_end = Some(at);
             }
         }
@@ -1005,7 +1006,7 @@ mod tests {
         Answer, Desktop, Job, Paste, PasteError, PasteKey, STOPPED, Selections, Trouble, Worker,
         run,
     };
-    use crate::config::InsertionConfig;
+    use crate::daemon::config::InsertionConfig;
     use crate::platform::contents::{self, Lost, Previous, Snapshot};
     use crate::platform::data_control::{ClipboardError, Selection};
     use crate::platform::keyboard::KeyboardError;

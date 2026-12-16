@@ -1,43 +1,26 @@
-use std::error::Error;
-use std::fmt;
-#[cfg(feature = "desktop")]
 use std::mem;
-use std::ops::Range;
-#[cfg(feature = "desktop")]
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-#[cfg(feature = "desktop")]
 use std::thread;
-#[cfg(feature = "desktop")]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub(crate) type BoxError = Box<dyn Error + Send + Sync>;
+use crate::dictation::{
+    BoxError, Correction, EndedLive, FinalServer, LiveRecording, LiveServer, LiveText,
+    NotTranscribed, Recording, ServerFailure, SpeechDetector,
+};
+use crate::text::{Replacement, replaced_and_filtered};
 
-/// The audio of one dictation, mono at [`Recording::SAMPLE_RATE`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Recording {
-    pub(crate) samples: Vec<i16>,
-}
-
-impl Recording {
-    pub(crate) const SAMPLE_RATE: u32 = 16_000;
-}
-
-#[cfg(feature = "desktop")]
 pub(crate) trait AudioSource: Send + Sync {
     fn start(&self) -> Result<Box<dyn Capture>, BoxError>;
 }
 
 /// A stopped capture: its audio, and how often the audio stack recovered from an error
 /// during it.
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stopped {
     pub(crate) recording: Recording,
     pub(crate) glitches: u32,
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) trait Capture: Send {
     /// The loudness of the last stretch of samples in dBFS; `None` before the first samples.
     fn level(&self) -> Option<f64>;
@@ -46,109 +29,8 @@ pub(crate) trait Capture: Send {
     fn stop(self: Box<Self>) -> Result<Stopped, BoxError>;
 }
 
-pub(crate) trait SpeechDetector: Send + Sync {
-    /// The stretches of speech in the samples, in order.
-    fn segments(&self, samples: &[i16]) -> Vec<Range<usize>>;
-
-    /// How far before the end of the samples the stretches it finds may still change once more
-    /// samples follow.
-    fn lag(&self) -> usize {
-        0
-    }
-
-    /// The samples from the start of the recording's first speech to the end of its last, `None`
-    /// when it holds none.
-    fn speech(&self, recording: &Recording) -> Option<Range<usize>> {
-        let segments = self.segments(&recording.samples);
-        Some(segments.first()?.start..segments.last()?.end)
-    }
-
-    /// The recording cut to its speech and [`SPEECH_MARGIN`] on either side, `None` when it holds
-    /// none.
-    fn trimmed(&self, mut recording: Recording) -> Option<Recording> {
-        let length = recording.samples.len();
-        let speech = self
-            .speech(&recording)
-            .filter(|speech| !speech.is_empty() && speech.start < length)?;
-        let end = speech.end.saturating_add(SPEECH_MARGIN).min(length);
-        let start = speech.start.saturating_sub(SPEECH_MARGIN);
-        recording.samples.truncate(end);
-        recording.samples.drain(..start);
-        Some(recording)
-    }
-}
-
-/// The samples kept before the first and after the last speech.
-pub(crate) const SPEECH_MARGIN: usize = Recording::SAMPLE_RATE as usize * 300 / 1000;
-
-pub(crate) trait FinalServer: Send + Sync {
-    fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed>;
-}
-
-/// Corrects a final text with its context; the error says why it is not corrected.
-pub(crate) trait Correction: Send + Sync {
-    fn correct(&self, text: &str) -> Result<String, String>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NotTranscribed {
-    /// The recording does not fit in a request, so nothing was sent.
-    NotSent(String),
-    Server(ServerFailure),
-}
-
-impl fmt::Display for NotTranscribed {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotSent(reason) => write!(formatter, "the recording failed: {reason}"),
-            Self::Server(failure) => write!(formatter, "the final server failed: {failure}"),
-        }
-    }
-}
-
-impl From<ServerFailure> for NotTranscribed {
-    fn from(failure: ServerFailure) -> Self {
-        Self::Server(failure)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ServerFailure {
-    /// No answer came back: the connection failed or broke off, with the reason.
-    Unreachable(String),
-    Status {
-        status: u16,
-        answer: String,
-    },
-    NoAnswer {
-        seconds: u64,
-    },
-    /// An answer without a transcription in it, with what is wrong with it.
-    NoText(String),
-}
-
-impl fmt::Display for ServerFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unreachable(reason) => formatter.write_str(reason),
-            Self::Status { status, answer } => {
-                write!(formatter, "the final server answered {status}: {answer}")
-            }
-            Self::NoAnswer { seconds } => write!(
-                formatter,
-                "the final server did not answer within {seconds} seconds"
-            ),
-            Self::NoText(reason) => write!(
-                formatter,
-                "the final server's answer holds no transcription: {reason}"
-            ),
-        }
-    }
-}
-
 /// Puts a final text at the cursor, which reaches it without control characters and never
 /// blank; returns at once and inserts on its own thread.
-#[cfg(feature = "desktop")]
 pub(crate) trait Insertion: Send + Sync {
     /// A dictation started, whose final text may follow; returns at once.
     fn prepare(&self);
@@ -157,11 +39,9 @@ pub(crate) trait Insertion: Send + Sync {
 
 /// Hears what of the text the insertion did not paste and why, and whether that reached the
 /// clipboard instead.
-#[cfg(feature = "desktop")]
 pub(crate) type Unpasted = Box<dyn FnOnce(NotPasted, Result<(), String>) + Send>;
 
 /// What of a final text the insertion did not paste, and why.
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotPasted {
     /// The whole text, as the paste key was held back.
@@ -180,7 +60,6 @@ pub(crate) enum NotPasted {
 }
 
 /// Why the insertion held the paste key back.
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoPaste {
     /// A modifier key was still held this many seconds into the wait before the paste key.
@@ -194,21 +73,18 @@ pub(crate) enum NoPaste {
 
 /// Puts a final text on the clipboard, where it stays until something else takes its place;
 /// the error says why it is not there.
-#[cfg(feature = "desktop")]
 pub(crate) trait Copying: Send + Sync {
     fn copy(&self, text: String) -> Result<(), String>;
 }
 
 /// Who asked for a retry: a `retry` run, which prints the final text, or the notification's
 /// action, whose click takes the focus from the window the text was meant for.
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryBy {
     Command,
     Notification,
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FinalText {
     pub(crate) text: String,
@@ -219,10 +95,8 @@ pub(crate) struct FinalText {
     pub(crate) incomplete: Option<String>,
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) type Transcript = Result<FinalText, NoText>;
 
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NoText {
     /// The recording held no speech, so nothing was sent; no failure.
@@ -230,7 +104,6 @@ pub(crate) enum NoText {
     Failed(Failure),
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
     Recording(String),
@@ -244,21 +117,18 @@ pub(crate) enum Failure {
     NoLiveText(Option<String>),
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
     Busy(Busy),
     CannotStart(String),
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Busy {
     Recording,
     Transcribing,
 }
 
-#[cfg(feature = "desktop")]
 impl From<Busy> for Refusal {
     fn from(busy: Busy) -> Self {
         Self::Busy(busy)
@@ -266,7 +136,6 @@ impl From<Busy> for Refusal {
 }
 
 /// The recording a retry sends; errors say why it cannot be kept or read.
-#[cfg(feature = "desktop")]
 pub(crate) trait KeptRecording: Send + Sync {
     fn keep(&self, recording: &Recording) -> Result<(), String>;
     fn recording(&self) -> Result<Option<Recording>, String>;
@@ -276,7 +145,6 @@ pub(crate) trait KeptRecording: Send + Sync {
 }
 
 /// Each call returns at once.
-#[cfg(feature = "desktop")]
 pub(crate) trait Notifier: Send + Sync {
     fn refused(&self, refusal: &Refusal);
     fn failed(&self, failure: &Failure);
@@ -304,7 +172,6 @@ pub(crate) trait Notifier: Send + Sync {
 }
 
 /// What the overlay shows of a dictation.
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OverlayEvent {
     Recording,
@@ -319,69 +186,15 @@ pub(crate) enum OverlayEvent {
 }
 
 /// Takes the overlay's events and returns at once.
-#[cfg(feature = "desktop")]
 pub(crate) trait Overlay: Send + Sync {
     fn show(&self, event: OverlayEvent);
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LiveText {
-    /// Only grows: each new word is appended after one space, and what came before never changes.
-    pub(crate) agreed: String,
-    pub(crate) tentative: String,
-}
-
-/// The live text of a dictation once its live server stopped following it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct EndedLive {
-    pub(crate) live_text: LiveText,
-    /// Why the live text may miss words: the live server's failure on speech no answer held.
-    pub(crate) missed: Option<String>,
-    /// The live server's first failure while it followed the recording, also when a later answer
-    /// covered it.
-    pub(crate) failed: Option<String>,
-}
-
-impl LiveText {
-    #[cfg(any(test, feature = "desktop"))]
-    pub(crate) fn whole(&self) -> String {
-        [self.agreed.trim(), self.tentative.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-}
-
 /// Keeps an overlay event short enough for one write to the overlay's standard input.
-#[cfg(feature = "desktop")]
 pub(crate) const SHOWN_LIVE_TEXT: usize = 400;
-
-/// A recording as a live server follows it, from its start until it ends.
-pub(crate) trait LiveRecording {
-    /// The samples recorded so far from `from` on; `None` once the recording ended.
-    fn recorded(&self, from: usize) -> Option<Vec<i16>>;
-    /// Waits until `until` unless the recording ends first; whether it goes on.
-    fn records_until(&self, until: Instant) -> bool;
-    /// Hands on the live text while the recording goes on.
-    fn show(&self, live_text: &LiveText);
-    /// Once the recording ended: the samples from `from` to its end, waiting for them, when the
-    /// live text takes the final text's place; `None` when a final text follows.
-    fn rest(&self, from: usize) -> Option<Vec<i16>>;
-}
-
-/// Turns the recording into live text while it goes on and, without a final server, once more
-/// after it ends.
-pub(crate) trait LiveServer: Send + Sync {
-    /// Follows one recording on a thread of its own, and returns its live text once the
-    /// recording ended, after one last window over the rest of the recording when
-    /// [`LiveRecording::rest`] gives it.
-    fn follow(&self, recording: &dyn LiveRecording) -> EndedLive;
-}
 
 /// The end of the text, at most `limit` characters from the start of a word unless a single
 /// word is longer, without control characters and with each run of whitespace one space.
-#[cfg(feature = "desktop")]
 fn shown_end(text: &str, limit: usize) -> String {
     let words: Vec<String> = text
         .split_whitespace()
@@ -400,10 +213,8 @@ fn shown_end(text: &str, limit: usize) -> String {
     end.split_once(' ').map_or(end, |(_, rest)| rest).to_owned()
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) const LEVEL_INTERVAL: Duration = Duration::from_millis(33);
 
-#[cfg(feature = "desktop")]
 pub(crate) fn countdown(limit: Duration) -> Duration {
     if limit >= Duration::from_secs(120) {
         Duration::from_secs(60)
@@ -412,14 +223,12 @@ pub(crate) fn countdown(limit: Duration) -> Duration {
     }
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) fn whole_seconds(duration: Duration) -> u64 {
     duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
 /// The final text as it is inserted, so that it cannot press Enter or send an escape sequence;
 /// `None` when nothing but whitespace is left.
-#[cfg(feature = "desktop")]
 fn insertable(text: &str) -> Option<String> {
     let mut inserted = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -437,137 +246,6 @@ fn insertable(text: &str) -> Option<String> {
     (!inserted.trim().is_empty()).then_some(inserted)
 }
 
-pub(crate) const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Replacement {
-    words: Vec<String>,
-    to: String,
-}
-
-impl Replacement {
-    pub(crate) fn new(from: &str, to: &str) -> Option<Self> {
-        let words: Vec<String> = from.split_whitespace().map(str::to_owned).collect();
-        (!words.is_empty()).then(|| Self {
-            words,
-            to: to.to_owned(),
-        })
-    }
-
-    fn matched_end(&self, text: &str, start: usize) -> Option<usize> {
-        let mut at = start;
-        for (index, word) in self.words.iter().enumerate() {
-            if index > 0 {
-                let gap = text[at..].len() - text[at..].trim_start().len();
-                if gap == 0 {
-                    return None;
-                }
-                at += gap;
-            }
-            at += prefix_ignoring_case(&text[at..], word)?;
-        }
-        let followed_by_word = text[at..].chars().next().is_some_and(char::is_alphanumeric);
-        (!followed_by_word).then_some(at)
-    }
-}
-
-fn prefix_ignoring_case(text: &str, word: &str) -> Option<usize> {
-    let mut chars = text.chars();
-    let mut length = 0;
-    for expected in word.chars() {
-        let found = chars.next()?;
-        if found != expected && !found.to_lowercase().eq(expected.to_lowercase()) {
-            return None;
-        }
-        length += found.len_utf8();
-    }
-    Some(length)
-}
-
-fn replaced(text: &str, replacements: &[Replacement]) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut at = 0;
-    while let Some(char) = text[at..].chars().next() {
-        let preceded_by_word = text[..at]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let found = if preceded_by_word {
-            None
-        } else {
-            replacements
-                .iter()
-                .find_map(|replacement| Some((replacement.matched_end(text, at)?, &replacement.to)))
-        };
-        if let Some((end, to)) = found {
-            result.push_str(to);
-            at = end;
-        } else {
-            result.push(char);
-            at += char.len_utf8();
-        }
-    }
-    result
-}
-
-pub(crate) fn replaced_and_filtered(text: &str, replacements: &[Replacement]) -> String {
-    without_repeated_last_sentence(replaced(text, replacements))
-}
-
-fn without_repeated_last_sentence(text: String) -> String {
-    let sentences = sentences(&text);
-    let normalised = |sentence: &Range<usize>| comparable(&text[sentence.clone()]);
-    let Some(last) = sentences.last() else {
-        return text;
-    };
-    let last_sentence = normalised(last);
-    if last_sentence.is_empty() {
-        return text;
-    }
-    let repeats = sentences
-        .iter()
-        .rev()
-        .take_while(|sentence| normalised(sentence) == last_sentence)
-        .count();
-    if repeats < 2 {
-        return text;
-    }
-    let kept = sentences[sentences.len() - repeats].end;
-    let mut filtered = text[..kept].to_owned();
-    filtered.push_str(&text[last.end..]);
-    filtered
-}
-
-fn sentences(text: &str) -> Vec<Range<usize>> {
-    let mut sentences = Vec::new();
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((at, char)) = chars.next() {
-        if !SENTENCE_ENDS.contains(&char) {
-            continue;
-        }
-        let end = at + char.len_utf8();
-        if chars.peek().is_none_or(|(_, char)| char.is_whitespace()) {
-            sentences.push(start..end);
-            start = end;
-        }
-    }
-    if !text[start..].trim().is_empty() {
-        sentences.push(start..text.len());
-    }
-    sentences
-}
-
-fn comparable(sentence: &str) -> String {
-    sentence
-        .trim_end_matches(SENTENCE_ENDS)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Started,
@@ -588,7 +266,6 @@ pub(crate) enum Outcome {
     Cancelled,
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cancelled {
     Recording,
@@ -596,7 +273,6 @@ pub(crate) enum Cancelled {
     FinalText,
 }
 
-#[cfg(feature = "desktop")]
 enum State {
     Idle,
     Recording {
@@ -615,7 +291,6 @@ enum State {
     Finished(Transcript),
 }
 
-#[cfg(feature = "desktop")]
 struct Shared {
     state: State,
     next_id: u64,
@@ -624,7 +299,6 @@ struct Shared {
     live_text: Option<(u64, EndedLive)>,
 }
 
-#[cfg(feature = "desktop")]
 impl Shared {
     fn recording_id(&self) -> Option<u64> {
         match self.state {
@@ -672,21 +346,18 @@ impl Shared {
 }
 
 /// What a transcription belongs to.
-#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transcription {
     Dictation,
     Retry(RetryBy),
 }
 
-#[cfg(feature = "desktop")]
 impl Transcription {
     fn inserts(self) -> bool {
         matches!(self, Self::Dictation | Self::Retry(RetryBy::Command))
     }
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) struct Parts {
     pub(crate) audio: Box<dyn AudioSource>,
     pub(crate) speech_detector: Box<dyn SpeechDetector>,
@@ -702,7 +373,6 @@ pub(crate) struct Parts {
     pub(crate) overlay: Box<dyn Overlay>,
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) struct Session {
     parts: Parts,
     replacements: Vec<Replacement>,
@@ -711,7 +381,6 @@ pub(crate) struct Session {
     changed: Condvar,
 }
 
-#[cfg(feature = "desktop")]
 impl Session {
     pub(crate) fn new(
         parts: Parts,
@@ -1231,20 +900,17 @@ impl Session {
 }
 
 /// The recording of one dictation as its live server follows it.
-#[cfg(feature = "desktop")]
 struct Followed<'a> {
     session: &'a Session,
     id: u64,
 }
 
-#[cfg(feature = "desktop")]
 impl Followed<'_> {
     fn records(&self, shared: &Shared) -> bool {
         shared.recording_id() == Some(self.id)
     }
 }
 
-#[cfg(feature = "desktop")]
 impl LiveRecording for Followed<'_> {
     fn recorded(&self, from: usize) -> Option<Vec<i16>> {
         match &self.session.lock().state {
@@ -1292,21 +958,18 @@ impl LiveRecording for Followed<'_> {
     }
 }
 
-#[cfg(feature = "desktop")]
 enum Unanswered {
     NoText(NoText),
     /// The final server failed on the recording it was sent.
     Failed(ServerFailure, Recording),
 }
 
-#[cfg(feature = "desktop")]
 fn stop(capture: Box<dyn Capture>) -> Result<Stopped, Failure> {
     capture
         .stop()
         .map_err(|error| Failure::Recording(error.to_string()))
 }
 
-#[cfg(feature = "desktop")]
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -1317,17 +980,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        AudioSource, Busy, Cancelled, Copying, Correction, EndedLive, Failure, FinalServer,
-        FinalText, KeptRecording, LiveRecording, LiveServer, LiveText, NoPaste, NoText, NotPasted,
-        NotTranscribed, Outcome, OverlayEvent, Parts, Recording, Refusal, Replacement, RetryBy,
-        SHOWN_LIVE_TEXT, SPEECH_MARGIN, ServerFailure, Session, SpeechDetector, Stopped,
-        Transcript, countdown, insertable, replaced, shown_end, without_repeated_last_sentence,
+        AudioSource, Busy, Cancelled, Copying, Failure, FinalText, KeptRecording, NoPaste, NoText,
+        NotPasted, Outcome, OverlayEvent, Parts, Refusal, RetryBy, SHOWN_LIVE_TEXT, Session,
+        Stopped, Transcript, countdown, insertable, shown_end,
+    };
+    use crate::dictation::{
+        Correction, EndedLive, FinalServer, LiveRecording, LiveServer, LiveText, NotTranscribed,
+        Recording, SPEECH_MARGIN, ServerFailure, SpeechDetector,
     };
     use crate::test_support::{
         BrokenMicrophone, FakeFinalServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
         FakeOverlay, MicrophoneThatStops, Notice, Watched, parts, test_session,
         test_session_inserting, wait_until,
     };
+    use crate::text::Replacement;
 
     const NO_LIMIT: Duration = Duration::from_secs(3600);
     const WAIT: Duration = Duration::from_secs(10);
@@ -2059,11 +1725,6 @@ mod tests {
     }
 
     #[test]
-    fn the_margin_is_three_hundred_milliseconds() {
-        assert_eq!(SPEECH_MARGIN, 4800);
-    }
-
-    #[test]
     fn pauses_between_sentences_stay_in_the_audio() {
         let sentence = vec![9; SECOND];
         let pause = vec![0; 2 * SECOND];
@@ -2199,71 +1860,6 @@ mod tests {
     }
 
     #[test]
-    fn a_last_sentence_three_times_is_cut_to_one() {
-        assert_eq!(
-            without_repeated_last_sentence("Eins. Zwei. Zwei. Zwei.".to_owned()),
-            "Eins. Zwei."
-        );
-    }
-
-    #[test]
-    fn repeats_are_compared_without_whitespace_case_and_closing_punctuation() {
-        assert_eq!(
-            without_repeated_last_sentence("Das ist gut.  das IST\ngut! Das ist gut".to_owned()),
-            "Das ist gut."
-        );
-    }
-
-    #[test]
-    fn every_sentence_end_closes_a_sentence() {
-        for end in [".", "!", "?", "…", "...", "?!"] {
-            assert_eq!(
-                without_repeated_last_sentence(format!("Eins{end} Zwei{end} Zwei{end}")),
-                format!("Eins{end} Zwei{end}"),
-                "{end}"
-            );
-        }
-    }
-
-    #[test]
-    fn whitespace_after_the_repeat_stays() {
-        assert_eq!(
-            without_repeated_last_sentence("Eins. Eins. \n".to_owned()),
-            "Eins. \n"
-        );
-    }
-
-    #[test]
-    fn a_point_inside_a_number_or_word_ends_no_sentence() {
-        for kept in ["Wir nehmen Version 1.1", "Siehe example.com.com"] {
-            assert_eq!(without_repeated_last_sentence(kept.to_owned()), kept);
-        }
-        assert_eq!(
-            without_repeated_last_sentence("Version 1.5 ist da. Version 1.5 ist da.".to_owned()),
-            "Version 1.5 ist da."
-        );
-    }
-
-    #[test]
-    fn a_final_text_without_a_repeat_stays_as_it_is() {
-        for kept in [
-            "",
-            " ",
-            "Eins",
-            "Eins. Zwei.",
-            "Eins. Zwei. Eins.",
-            "Gut. … …",
-            "? ?",
-        ] {
-            assert_eq!(
-                without_repeated_last_sentence(kept.to_owned()),
-                kept,
-                "{kept:?}"
-            );
-        }
-    }
-
-    #[test]
     fn a_configured_phrase_in_the_final_text_is_inserted_and_returned_as_configured() {
         let (outcome, inserted) = dictated_replacing(
             &[("Cloud Code", "Claude Code")],
@@ -2275,105 +1871,6 @@ mod tests {
     }
 
     #[test]
-    fn a_phrase_is_replaced_wherever_it_stands_whole() {
-        let cloud = replacements(&[("Cloud Code", "Claude Code")]);
-
-        assert_eq!(
-            replaced("Cloud Code, (Cloud Code) und Cloud Code", &cloud),
-            "Claude Code, (Claude Code) und Claude Code"
-        );
-    }
-
-    #[test]
-    fn a_phrase_inside_a_longer_word_is_left_alone() {
-        let list = replacements(&[("Code", "Kot"), ("über", "ueber")]);
-        for kept in [
-            "Codes",
-            "Barcode",
-            "Code2",
-            "2Code",
-            "Codeü",
-            "überall",
-            "gegenüber",
-            "über3",
-        ] {
-            assert_eq!(replaced(kept, &list), kept, "{kept:?}");
-        }
-    }
-
-    #[test]
-    fn a_phrase_between_other_characters_than_letters_and_digits_is_replaced() {
-        let list = replacements(&[("Code", "Kot")]);
-
-        assert_eq!(replaced("Code-Review", &list), "Kot-Review");
-        assert_eq!(replaced("\"Code\".", &list), "\"Kot\".");
-        assert_eq!(replaced("Code_x", &list), "Kot_x");
-    }
-
-    #[test]
-    fn a_text_without_any_configured_phrase_is_unchanged() {
-        let list = replacements(&[("Cloud Code", "Claude Code"), ("Docker", "Podman")]);
-        for kept in [
-            "",
-            " ",
-            "Ich nutze Claude Code.",
-            "Cloud\nund Code.",
-            " Grüße \n",
-        ] {
-            assert_eq!(replaced(kept, &list), kept, "{kept:?}");
-        }
-    }
-
-    #[test]
-    fn a_phrase_in_another_case_or_with_other_whitespace_between_its_words_is_replaced() {
-        let list = replacements(&[("Cloud Code", "Claude Code"), ("Über", "Ueber")]);
-
-        assert_eq!(replaced("cLOUD CODE", &list), "Claude Code");
-        assert_eq!(replaced("Cloud \t\n Code", &list), "Claude Code");
-        assert_eq!(replaced("ÜBER über", &list), "Ueber Ueber");
-    }
-
-    #[test]
-    fn whitespace_between_the_words_of_a_configured_phrase_matches_any_run_of_whitespace() {
-        let list = replacements(&[(" Cloud \t  Code\n", "Claude  Code")]);
-
-        assert_eq!(replaced("Cloud Code", &list), "Claude  Code");
-        assert_eq!(replaced("CloudCode", &list), "CloudCode");
-    }
-
-    #[test]
-    fn where_two_entries_match_at_the_same_place_the_earlier_one_in_the_list_wins() {
-        let shorter_first = replacements(&[("Cloud", "Wolke"), ("Cloud Code", "Claude Code")]);
-        let longer_first = replacements(&[("Cloud Code", "Claude Code"), ("Cloud", "Wolke")]);
-
-        assert_eq!(replaced("Cloud Code", &shorter_first), "Wolke Code");
-        assert_eq!(replaced("Cloud Codes", &longer_first), "Wolke Codes");
-        assert_eq!(replaced("Cloud Code", &longer_first), "Claude Code");
-    }
-
-    #[test]
-    fn where_two_entries_overlap_the_one_that_starts_first_in_the_text_takes_the_shared_words() {
-        let list = replacements(&[
-            ("Code Review", "code review"),
-            ("Cloud Code", "Claude Code"),
-        ]);
-
-        assert_eq!(replaced("Cloud Code Review", &list), "Claude Code Review");
-    }
-
-    #[test]
-    fn a_replacements_output_is_not_replaced_again() {
-        let list = replacements(&[
-            ("Cloud Code", "Claude Code"),
-            ("Claude", "Anthropic"),
-            ("Ja", "Ja Ja"),
-        ]);
-
-        assert_eq!(replaced("Cloud Code", &list), "Claude Code");
-        assert_eq!(replaced("Ja.", &list), "Ja Ja.");
-    }
-
-    #[test]
     fn a_repeated_last_sentence_that_becomes_equal_only_after_a_replacement_appears_once() {
         let (outcome, inserted) = dictated_replacing(
             &[("Cloud Code", "Claude Code")],
@@ -2382,12 +1879,6 @@ mod tests {
 
         assert_eq!(outcome, text(" Ich nutze Claude Code."));
         assert_eq!(inserted, [" Ich nutze Claude Code."]);
-    }
-
-    #[test]
-    fn a_phrase_of_nothing_but_whitespace_makes_no_replacement() {
-        assert_eq!(Replacement::new("", "x"), None);
-        assert_eq!(Replacement::new(" \t\n", "x"), None);
     }
 
     #[test]

@@ -8,20 +8,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-#[cfg(feature = "desktop")]
-use std::time::Instant;
 use std::{fs, process};
 
-#[cfg(feature = "desktop")]
-use crate::audio::microphone;
+use crate::audio;
 use crate::config::{ApiKey, FinalServerConfig, LiveServerConfig, LiveServerKind};
-use crate::session::SpeechDetector;
+use crate::dictation::SpeechDetector;
+
 #[cfg(feature = "desktop")]
-use crate::session::{
-    AudioSource, BoxError, Capture, Copying, Failure, FinalServer, Insertion, KeptRecording,
-    NotPasted, NotTranscribed, Notifier, Outcome, Overlay, OverlayEvent, Parts, Recording, Refusal,
-    Replacement, ServerFailure, Session, Stopped, Unpasted,
-};
+pub(crate) use desktop::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
@@ -264,101 +258,6 @@ pub(crate) fn read_request(reader: &mut impl BufRead) -> Request {
     }
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) struct FakeMicrophone {
-    stopped: Stopped,
-    events: Sender<&'static str>,
-}
-
-#[cfg(feature = "desktop")]
-impl FakeMicrophone {
-    pub(crate) fn new(samples: Vec<i16>) -> (Self, Receiver<&'static str>) {
-        Self::glitching(samples, 0)
-    }
-
-    pub(crate) fn glitching(samples: Vec<i16>, glitches: u32) -> (Self, Receiver<&'static str>) {
-        let (events, received) = mpsc::channel();
-        let stopped = Stopped {
-            recording: Recording { samples },
-            glitches,
-        };
-        (Self { stopped, events }, received)
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl AudioSource for FakeMicrophone {
-    fn start(&self) -> Result<Box<dyn Capture>, BoxError> {
-        self.events.send("start")?;
-        Ok(Box::new(FakeCapture {
-            stopped: self.stopped.clone(),
-            events: self.events.clone(),
-        }))
-    }
-}
-
-#[cfg(feature = "desktop")]
-struct FakeCapture {
-    stopped: Stopped,
-    events: Sender<&'static str>,
-}
-
-#[cfg(feature = "desktop")]
-impl Capture for FakeCapture {
-    fn level(&self) -> Option<f64> {
-        microphone::level(&self.stopped.recording.samples)
-    }
-
-    fn recorded(&self, from: usize) -> Vec<i16> {
-        self.stopped
-            .recording
-            .samples
-            .get(from..)
-            .unwrap_or_default()
-            .to_vec()
-    }
-
-    fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
-        self.events.send("stop")?;
-        Ok(self.stopped)
-    }
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) struct MicrophoneThatStops;
-
-#[cfg(feature = "desktop")]
-impl AudioSource for MicrophoneThatStops {
-    fn start(&self) -> Result<Box<dyn Capture>, BoxError> {
-        Ok(Box::new(MicrophoneThatStops))
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl Capture for MicrophoneThatStops {
-    fn level(&self) -> Option<f64> {
-        None
-    }
-
-    fn recorded(&self, _: usize) -> Vec<i16> {
-        Vec::new()
-    }
-
-    fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
-        Err("the device is gone".into())
-    }
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) struct BrokenMicrophone;
-
-#[cfg(feature = "desktop")]
-impl AudioSource for BrokenMicrophone {
-    fn start(&self) -> Result<Box<dyn Capture>, BoxError> {
-        Err("no input device".into())
-    }
-}
-
 pub(crate) fn final_server_config(url: &str, api_key: Option<&str>) -> FinalServerConfig {
     FinalServerConfig {
         endpoint: url.parse().unwrap(),
@@ -383,299 +282,6 @@ pub(crate) fn live_server_config(
         longest_window: Duration::from_secs(15),
         settled_after: Duration::from_secs(1),
     }
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) struct FakeFinalServer {
-    answers: Mutex<Vec<Result<String, String>>>,
-    pub(crate) received: Arc<Mutex<Vec<Recording>>>,
-    release: Option<Mutex<Receiver<()>>>,
-}
-
-#[cfg(feature = "desktop")]
-impl FakeFinalServer {
-    pub(crate) fn answering(answers: &[Result<&str, &str>]) -> Self {
-        Self {
-            answers: Mutex::new(
-                answers
-                    .iter()
-                    .rev()
-                    .map(|answer| answer.map(str::to_owned).map_err(str::to_owned))
-                    .collect(),
-            ),
-            received: Arc::default(),
-            release: None,
-        }
-    }
-
-    pub(crate) fn held(mut self) -> (Self, Sender<()>) {
-        let (release, wait) = mpsc::channel();
-        self.release = Some(Mutex::new(wait));
-        (self, release)
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl FinalServer for FakeFinalServer {
-    fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
-        self.received.lock().unwrap().push(recording.clone());
-        if let Some(release) = &self.release {
-            release
-                .lock()
-                .unwrap()
-                .recv()
-                .map_err(|error| ServerFailure::Unreachable(error.to_string()))?;
-        }
-        let answer = self.answers.lock().unwrap().pop().expect("an answer left");
-        Ok(answer.map_err(ServerFailure::Unreachable)?)
-    }
-}
-
-/// Takes every final text it inserts or copies; copies each unless made with
-/// [`FakeInsertion::not_copying`], and says each inserted one is on the clipboard instead when
-/// made with [`FakeInsertion::not_pasting`].
-#[cfg(feature = "desktop")]
-#[derive(Clone, Default)]
-pub(crate) struct FakeInsertion {
-    pub(crate) prepared: Arc<Mutex<usize>>,
-    pub(crate) inserted: Arc<Mutex<Vec<String>>>,
-    copied: Arc<Mutex<Vec<String>>>,
-    not_copying: bool,
-    not_pasting: Option<NotPasted>,
-}
-
-#[cfg(feature = "desktop")]
-impl FakeInsertion {
-    pub(crate) const NOT_COPIED: &str = "the clipboard is gone";
-
-    pub(crate) fn not_copying() -> Self {
-        Self {
-            not_copying: true,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn not_pasting(what: NotPasted) -> Self {
-        Self {
-            not_pasting: Some(what),
-            ..Self::default()
-        }
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl Insertion for FakeInsertion {
-    fn prepare(&self) {
-        *self.prepared.lock().unwrap() += 1;
-    }
-
-    fn insert(&self, text: String, unpasted: Unpasted) {
-        self.inserted.lock().unwrap().push(text);
-        if let Some(what) = self.not_pasting {
-            unpasted(what, Ok(()));
-        }
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl Copying for FakeInsertion {
-    fn copy(&self, text: String) -> Result<(), String> {
-        if self.not_copying {
-            return Err(Self::NOT_COPIED.to_owned());
-        }
-        self.copied.lock().unwrap().push(text);
-        Ok(())
-    }
-}
-
-#[cfg(feature = "desktop")]
-#[derive(Clone, Default)]
-pub(crate) struct FakeKeptRecording {
-    kept: Arc<Mutex<Option<Recording>>>,
-}
-
-#[cfg(feature = "desktop")]
-impl FakeKeptRecording {
-    pub(crate) fn holding(recording: Recording) -> Self {
-        Self {
-            kept: Arc::new(Mutex::new(Some(recording))),
-        }
-    }
-
-    pub(crate) fn current(&self) -> Option<Recording> {
-        self.kept.lock().unwrap().clone()
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl KeptRecording for FakeKeptRecording {
-    fn keep(&self, recording: &Recording) -> Result<(), String> {
-        *self.kept.lock().unwrap() = Some(recording.clone());
-        Ok(())
-    }
-
-    fn recording(&self) -> Result<Option<Recording>, String> {
-        Ok(self.kept.lock().unwrap().clone())
-    }
-
-    fn discard(&self) {
-        *self.kept.lock().unwrap() = None;
-    }
-
-    fn place(&self) -> String {
-        "the fake's place".to_owned()
-    }
-}
-
-#[cfg(feature = "desktop")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Notice {
-    Refused(Refusal),
-    Failed(Failure),
-    Retrying,
-    Unreadable(String),
-    Copied,
-    NotCopied {
-        reason: String,
-        kept: bool,
-    },
-    Blank,
-    Kept,
-    Uncorrected(String),
-    Incomplete(String),
-    NotPasted {
-        what: NotPasted,
-        copied: Result<(), String>,
-    },
-}
-
-#[cfg(feature = "desktop")]
-#[derive(Clone, Default)]
-pub(crate) struct FakeNotifier {
-    pub(crate) notices: Arc<Mutex<Vec<Notice>>>,
-}
-
-#[cfg(feature = "desktop")]
-impl Notifier for FakeNotifier {
-    fn refused(&self, refusal: &Refusal) {
-        self.notices
-            .lock()
-            .unwrap()
-            .push(Notice::Refused(refusal.clone()));
-    }
-
-    fn failed(&self, failure: &Failure) {
-        self.notices
-            .lock()
-            .unwrap()
-            .push(Notice::Failed(failure.clone()));
-    }
-
-    fn retrying(&self) {
-        self.notices.lock().unwrap().push(Notice::Retrying);
-    }
-
-    fn unreadable(&self, reason: &str) {
-        self.notices
-            .lock()
-            .unwrap()
-            .push(Notice::Unreadable(reason.to_owned()));
-    }
-
-    fn copied(&self) {
-        self.notices.lock().unwrap().push(Notice::Copied);
-    }
-
-    fn not_copied(&self, reason: &str, kept: bool) {
-        self.notices.lock().unwrap().push(Notice::NotCopied {
-            reason: reason.to_owned(),
-            kept,
-        });
-    }
-
-    fn blank(&self) {
-        self.notices.lock().unwrap().push(Notice::Blank);
-    }
-
-    fn kept(&self) {
-        self.notices.lock().unwrap().push(Notice::Kept);
-    }
-
-    fn uncorrected(&self, reason: &str) {
-        self.notices
-            .lock()
-            .unwrap()
-            .push(Notice::Uncorrected(reason.to_owned()));
-    }
-
-    fn incomplete(&self, reason: &str) {
-        self.notices
-            .lock()
-            .unwrap()
-            .push(Notice::Incomplete(reason.to_owned()));
-    }
-
-    fn not_pasted(&self, what: NotPasted, copied: Result<(), &str>) {
-        self.notices.lock().unwrap().push(Notice::NotPasted {
-            what,
-            copied: copied.map_err(str::to_owned),
-        });
-    }
-}
-
-/// Takes every event the overlay gets, with the time it came.
-#[cfg(feature = "desktop")]
-#[derive(Clone, Default)]
-pub(crate) struct FakeOverlay {
-    pub(crate) shown: Arc<Mutex<Vec<(Instant, OverlayEvent)>>>,
-}
-
-#[cfg(feature = "desktop")]
-impl FakeOverlay {
-    pub(crate) fn events(&self) -> Vec<OverlayEvent> {
-        self.shown
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, event)| event.clone())
-            .collect()
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl Overlay for FakeOverlay {
-    fn show(&self, event: OverlayEvent) {
-        self.shown.lock().unwrap().push((Instant::now(), event));
-    }
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn every_overlay_event() -> [OverlayEvent; 9] {
-    [
-        OverlayEvent::Recording,
-        OverlayEvent::Level { dbfs: -23.5 },
-        OverlayEvent::LiveText {
-            agreed: "Please look at the rebase onto main and".to_owned(),
-            tentative: "check whether".to_owned(),
-        },
-        OverlayEvent::LimitNear { seconds: 60 },
-        OverlayEvent::AtLimit,
-        OverlayEvent::Transcribing,
-        OverlayEvent::Done,
-        OverlayEvent::Cancelled,
-        OverlayEvent::Failed,
-    ]
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn documented_overlay_lines() -> Vec<String> {
-    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/overlay-protocol.md"))
-        .unwrap()
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("{\"event\""))
-        .map(str::to_owned)
-        .collect()
 }
 
 /// Hears speech in every sample that is not zero.
@@ -715,18 +321,8 @@ pub(crate) fn quiet_speech_clip() -> Vec<i16> {
                 .map(|sample| sample / divisor)
                 .collect::<Vec<_>>()
         })
-        .find(|quieter| mean_dbfs(quieter) <= -41.0)
+        .find(|quieter| audio::dbfs(quieter).unwrap() <= -41.0)
         .unwrap()
-}
-
-fn mean_dbfs(samples: &[i16]) -> f64 {
-    let full_scale = f64::from(i16::MAX) + 1.0;
-    let power = samples
-        .iter()
-        .map(|sample| (f64::from(*sample) / full_scale).powi(2))
-        .sum::<f64>()
-        / f64::from(u32::try_from(samples.len()).unwrap());
-    10.0 * power.log10()
 }
 
 /// 150 ms, by which earshot's segment edges miss the speech: the preroll moves the start earlier, the
@@ -742,155 +338,6 @@ pub(crate) fn quiet_noise(seconds: usize) -> Vec<i16> {
             i16::from(u8::try_from(state >> 24).unwrap()) - 128
         })
         .collect()
-}
-
-/// A session with a [`FakeSpeechDetector`] whose final texts go to a [`FakeInsertion`] nobody looks
-/// at.
-#[cfg(feature = "desktop")]
-pub(crate) fn test_session(
-    audio: Box<dyn AudioSource>,
-    final_server: Box<dyn FinalServer>,
-    max_recording: Duration,
-) -> Arc<Session> {
-    test_session_inserting(audio, final_server, FakeInsertion::default(), max_recording)
-}
-
-/// A [`test_session`] whose final texts go to `insertion`.
-#[cfg(feature = "desktop")]
-pub(crate) fn test_session_inserting(
-    audio: Box<dyn AudioSource>,
-    final_server: Box<dyn FinalServer>,
-    insertion: FakeInsertion,
-    max_recording: Duration,
-) -> Arc<Session> {
-    Session::new(
-        Parts {
-            insertion: Box::new(insertion),
-            ..parts(audio, final_server)
-        },
-        Vec::new(),
-        max_recording,
-    )
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) struct Watched {
-    pub(crate) session: Arc<Session>,
-    insertion: FakeInsertion,
-    notifier: FakeNotifier,
-}
-
-#[cfg(feature = "desktop")]
-impl Watched {
-    pub(crate) fn build(
-        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
-    ) -> Self {
-        Self::inserting_with(FakeInsertion::default(), build)
-    }
-
-    fn inserting_with(
-        insertion: FakeInsertion,
-        build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
-    ) -> Self {
-        let notifier = FakeNotifier::default();
-        let session = build(
-            Box::new(insertion.clone()),
-            Box::new(insertion.clone()),
-            Box::new(notifier.clone()),
-        );
-        Self {
-            session,
-            insertion,
-            notifier,
-        }
-    }
-
-    pub(crate) fn of(
-        parts: Parts,
-        replacements: Vec<Replacement>,
-        max_recording: Duration,
-    ) -> Self {
-        Self::of_inserting(FakeInsertion::default(), parts, replacements, max_recording)
-    }
-
-    pub(crate) fn of_inserting(
-        insertion: FakeInsertion,
-        parts: Parts,
-        replacements: Vec<Replacement>,
-        max_recording: Duration,
-    ) -> Self {
-        Self::inserting_with(insertion, |insertion, copying, notifier| {
-            Session::new(
-                Parts {
-                    insertion,
-                    copying,
-                    notifier,
-                    ..parts
-                },
-                replacements,
-                max_recording,
-            )
-        })
-    }
-
-    pub(crate) fn keeping(
-        audio: Box<dyn AudioSource>,
-        final_server: Box<dyn FinalServer>,
-        kept: &FakeKeptRecording,
-    ) -> Self {
-        Self::keeping_inserting(FakeInsertion::default(), audio, final_server, kept)
-    }
-
-    pub(crate) fn keeping_inserting(
-        insertion: FakeInsertion,
-        audio: Box<dyn AudioSource>,
-        final_server: Box<dyn FinalServer>,
-        kept: &FakeKeptRecording,
-    ) -> Self {
-        Self::of_inserting(
-            insertion,
-            Parts {
-                kept: Box::new(kept.clone()),
-                ..parts(audio, final_server)
-            },
-            Vec::new(),
-            Duration::from_secs(3600),
-        )
-    }
-
-    pub(crate) fn dictate(&self) -> Outcome {
-        self.session.toggle();
-        self.session.toggle()
-    }
-
-    pub(crate) fn inserted(&self) -> Vec<String> {
-        self.insertion.inserted.lock().unwrap().clone()
-    }
-
-    pub(crate) fn copied(&self) -> Vec<String> {
-        self.insertion.copied.lock().unwrap().clone()
-    }
-
-    pub(crate) fn notices(&self) -> Vec<Notice> {
-        self.notifier.notices.lock().unwrap().clone()
-    }
-}
-
-/// The parts of a [`test_session`], each a fake nobody looks at.
-#[cfg(feature = "desktop")]
-pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServer>) -> Parts {
-    Parts {
-        audio,
-        speech_detector: Box::new(FakeSpeechDetector),
-        final_server: Some(final_server),
-        live_server: None,
-        correction: None,
-        insertion: Box::new(FakeInsertion::default()),
-        copying: Box::new(FakeInsertion::default()),
-        kept: Box::new(FakeKeptRecording::default()),
-        notifier: Box::new(FakeNotifier::default()),
-        overlay: Box::new(FakeOverlay::default()),
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -933,15 +380,6 @@ pub(crate) fn decode(wav: &[u8]) -> Decoded {
     }
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) fn wait_until(condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !condition() {
-        assert!(Instant::now() < deadline, "timed out");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
 /// Every `.rs` file under `src/`, by its path relative to `src/`, with its content.
 pub(crate) fn source_files() -> BTreeMap<String, String> {
     fn collect(dir: &Path, src: &Path, files: &mut BTreeMap<String, String>) {
@@ -974,4 +412,538 @@ pub(crate) fn production_code() -> BTreeMap<String, String> {
             (name, production)
         })
         .collect()
+}
+
+#[cfg(feature = "desktop")]
+mod desktop {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::FakeSpeechDetector;
+    use crate::audio::microphone;
+    use crate::dictation::{BoxError, FinalServer, NotTranscribed, Recording, ServerFailure};
+    use crate::session::{
+        AudioSource, Capture, Copying, Failure, Insertion, KeptRecording, NotPasted, Notifier,
+        Outcome, Overlay, OverlayEvent, Parts, Refusal, Session, Stopped, Unpasted,
+    };
+    use crate::text::Replacement;
+
+    pub(crate) struct FakeMicrophone {
+        stopped: Stopped,
+        events: Sender<&'static str>,
+    }
+
+    impl FakeMicrophone {
+        pub(crate) fn new(samples: Vec<i16>) -> (Self, Receiver<&'static str>) {
+            Self::glitching(samples, 0)
+        }
+
+        pub(crate) fn glitching(
+            samples: Vec<i16>,
+            glitches: u32,
+        ) -> (Self, Receiver<&'static str>) {
+            let (events, received) = mpsc::channel();
+            let stopped = Stopped {
+                recording: Recording { samples },
+                glitches,
+            };
+            (Self { stopped, events }, received)
+        }
+    }
+
+    impl AudioSource for FakeMicrophone {
+        fn start(&self) -> Result<Box<dyn Capture>, BoxError> {
+            self.events.send("start")?;
+            Ok(Box::new(FakeCapture {
+                stopped: self.stopped.clone(),
+                events: self.events.clone(),
+            }))
+        }
+    }
+
+    struct FakeCapture {
+        stopped: Stopped,
+        events: Sender<&'static str>,
+    }
+
+    impl Capture for FakeCapture {
+        fn level(&self) -> Option<f64> {
+            microphone::level(&self.stopped.recording.samples)
+        }
+
+        fn recorded(&self, from: usize) -> Vec<i16> {
+            self.stopped
+                .recording
+                .samples
+                .get(from..)
+                .unwrap_or_default()
+                .to_vec()
+        }
+
+        fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
+            self.events.send("stop")?;
+            Ok(self.stopped)
+        }
+    }
+
+    pub(crate) struct MicrophoneThatStops;
+
+    impl AudioSource for MicrophoneThatStops {
+        fn start(&self) -> Result<Box<dyn Capture>, BoxError> {
+            Ok(Box::new(MicrophoneThatStops))
+        }
+    }
+
+    impl Capture for MicrophoneThatStops {
+        fn level(&self) -> Option<f64> {
+            None
+        }
+
+        fn recorded(&self, _: usize) -> Vec<i16> {
+            Vec::new()
+        }
+
+        fn stop(self: Box<Self>) -> Result<Stopped, BoxError> {
+            Err("the device is gone".into())
+        }
+    }
+
+    pub(crate) struct BrokenMicrophone;
+
+    impl AudioSource for BrokenMicrophone {
+        fn start(&self) -> Result<Box<dyn Capture>, BoxError> {
+            Err("no input device".into())
+        }
+    }
+
+    pub(crate) struct FakeFinalServer {
+        answers: Mutex<Vec<Result<String, String>>>,
+        pub(crate) received: Arc<Mutex<Vec<Recording>>>,
+        release: Option<Mutex<Receiver<()>>>,
+    }
+
+    impl FakeFinalServer {
+        pub(crate) fn answering(answers: &[Result<&str, &str>]) -> Self {
+            Self {
+                answers: Mutex::new(
+                    answers
+                        .iter()
+                        .rev()
+                        .map(|answer| answer.map(str::to_owned).map_err(str::to_owned))
+                        .collect(),
+                ),
+                received: Arc::default(),
+                release: None,
+            }
+        }
+
+        pub(crate) fn held(mut self) -> (Self, Sender<()>) {
+            let (release, wait) = mpsc::channel();
+            self.release = Some(Mutex::new(wait));
+            (self, release)
+        }
+    }
+
+    impl FinalServer for FakeFinalServer {
+        fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
+            self.received.lock().unwrap().push(recording.clone());
+            if let Some(release) = &self.release {
+                release
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .map_err(|error| ServerFailure::Unreachable(error.to_string()))?;
+            }
+            let answer = self.answers.lock().unwrap().pop().expect("an answer left");
+            Ok(answer.map_err(ServerFailure::Unreachable)?)
+        }
+    }
+
+    /// Takes every final text it inserts or copies; copies each unless made with
+    /// [`FakeInsertion::not_copying`], and says each inserted one is on the clipboard instead when
+    /// made with [`FakeInsertion::not_pasting`].
+    #[derive(Clone, Default)]
+    pub(crate) struct FakeInsertion {
+        pub(crate) prepared: Arc<Mutex<usize>>,
+        pub(crate) inserted: Arc<Mutex<Vec<String>>>,
+        copied: Arc<Mutex<Vec<String>>>,
+        not_copying: bool,
+        not_pasting: Option<NotPasted>,
+    }
+
+    impl FakeInsertion {
+        pub(crate) const NOT_COPIED: &str = "the clipboard is gone";
+
+        pub(crate) fn not_copying() -> Self {
+            Self {
+                not_copying: true,
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn not_pasting(what: NotPasted) -> Self {
+            Self {
+                not_pasting: Some(what),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Insertion for FakeInsertion {
+        fn prepare(&self) {
+            *self.prepared.lock().unwrap() += 1;
+        }
+
+        fn insert(&self, text: String, unpasted: Unpasted) {
+            self.inserted.lock().unwrap().push(text);
+            if let Some(what) = self.not_pasting {
+                unpasted(what, Ok(()));
+            }
+        }
+    }
+
+    impl Copying for FakeInsertion {
+        fn copy(&self, text: String) -> Result<(), String> {
+            if self.not_copying {
+                return Err(Self::NOT_COPIED.to_owned());
+            }
+            self.copied.lock().unwrap().push(text);
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct FakeKeptRecording {
+        kept: Arc<Mutex<Option<Recording>>>,
+    }
+
+    impl FakeKeptRecording {
+        pub(crate) fn holding(recording: Recording) -> Self {
+            Self {
+                kept: Arc::new(Mutex::new(Some(recording))),
+            }
+        }
+
+        pub(crate) fn current(&self) -> Option<Recording> {
+            self.kept.lock().unwrap().clone()
+        }
+    }
+
+    impl KeptRecording for FakeKeptRecording {
+        fn keep(&self, recording: &Recording) -> Result<(), String> {
+            *self.kept.lock().unwrap() = Some(recording.clone());
+            Ok(())
+        }
+
+        fn recording(&self) -> Result<Option<Recording>, String> {
+            Ok(self.kept.lock().unwrap().clone())
+        }
+
+        fn discard(&self) {
+            *self.kept.lock().unwrap() = None;
+        }
+
+        fn place(&self) -> String {
+            "the fake's place".to_owned()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Notice {
+        Refused(Refusal),
+        Failed(Failure),
+        Retrying,
+        Unreadable(String),
+        Copied,
+        NotCopied {
+            reason: String,
+            kept: bool,
+        },
+        Blank,
+        Kept,
+        Uncorrected(String),
+        Incomplete(String),
+        NotPasted {
+            what: NotPasted,
+            copied: Result<(), String>,
+        },
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct FakeNotifier {
+        pub(crate) notices: Arc<Mutex<Vec<Notice>>>,
+    }
+
+    impl Notifier for FakeNotifier {
+        fn refused(&self, refusal: &Refusal) {
+            self.notices
+                .lock()
+                .unwrap()
+                .push(Notice::Refused(refusal.clone()));
+        }
+
+        fn failed(&self, failure: &Failure) {
+            self.notices
+                .lock()
+                .unwrap()
+                .push(Notice::Failed(failure.clone()));
+        }
+
+        fn retrying(&self) {
+            self.notices.lock().unwrap().push(Notice::Retrying);
+        }
+
+        fn unreadable(&self, reason: &str) {
+            self.notices
+                .lock()
+                .unwrap()
+                .push(Notice::Unreadable(reason.to_owned()));
+        }
+
+        fn copied(&self) {
+            self.notices.lock().unwrap().push(Notice::Copied);
+        }
+
+        fn not_copied(&self, reason: &str, kept: bool) {
+            self.notices.lock().unwrap().push(Notice::NotCopied {
+                reason: reason.to_owned(),
+                kept,
+            });
+        }
+
+        fn blank(&self) {
+            self.notices.lock().unwrap().push(Notice::Blank);
+        }
+
+        fn kept(&self) {
+            self.notices.lock().unwrap().push(Notice::Kept);
+        }
+
+        fn uncorrected(&self, reason: &str) {
+            self.notices
+                .lock()
+                .unwrap()
+                .push(Notice::Uncorrected(reason.to_owned()));
+        }
+
+        fn incomplete(&self, reason: &str) {
+            self.notices
+                .lock()
+                .unwrap()
+                .push(Notice::Incomplete(reason.to_owned()));
+        }
+
+        fn not_pasted(&self, what: NotPasted, copied: Result<(), &str>) {
+            self.notices.lock().unwrap().push(Notice::NotPasted {
+                what,
+                copied: copied.map_err(str::to_owned),
+            });
+        }
+    }
+
+    /// Takes every event the overlay gets, with the time it came.
+    #[derive(Clone, Default)]
+    pub(crate) struct FakeOverlay {
+        pub(crate) shown: Arc<Mutex<Vec<(Instant, OverlayEvent)>>>,
+    }
+
+    impl FakeOverlay {
+        pub(crate) fn events(&self) -> Vec<OverlayEvent> {
+            self.shown
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, event)| event.clone())
+                .collect()
+        }
+    }
+
+    impl Overlay for FakeOverlay {
+        fn show(&self, event: OverlayEvent) {
+            self.shown.lock().unwrap().push((Instant::now(), event));
+        }
+    }
+
+    pub(crate) fn every_overlay_event() -> [OverlayEvent; 9] {
+        [
+            OverlayEvent::Recording,
+            OverlayEvent::Level { dbfs: -23.5 },
+            OverlayEvent::LiveText {
+                agreed: "Please look at the rebase onto main and".to_owned(),
+                tentative: "check whether".to_owned(),
+            },
+            OverlayEvent::LimitNear { seconds: 60 },
+            OverlayEvent::AtLimit,
+            OverlayEvent::Transcribing,
+            OverlayEvent::Done,
+            OverlayEvent::Cancelled,
+            OverlayEvent::Failed,
+        ]
+    }
+
+    pub(crate) fn documented_overlay_lines() -> Vec<String> {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/overlay-protocol.md"))
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("{\"event\""))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A session with a [`FakeSpeechDetector`] whose final texts go to a [`FakeInsertion`] nobody looks
+    /// at.
+    pub(crate) fn test_session(
+        audio: Box<dyn AudioSource>,
+        final_server: Box<dyn FinalServer>,
+        max_recording: Duration,
+    ) -> Arc<Session> {
+        test_session_inserting(audio, final_server, FakeInsertion::default(), max_recording)
+    }
+
+    /// A [`test_session`] whose final texts go to `insertion`.
+    pub(crate) fn test_session_inserting(
+        audio: Box<dyn AudioSource>,
+        final_server: Box<dyn FinalServer>,
+        insertion: FakeInsertion,
+        max_recording: Duration,
+    ) -> Arc<Session> {
+        Session::new(
+            Parts {
+                insertion: Box::new(insertion),
+                ..parts(audio, final_server)
+            },
+            Vec::new(),
+            max_recording,
+        )
+    }
+
+    pub(crate) struct Watched {
+        pub(crate) session: Arc<Session>,
+        insertion: FakeInsertion,
+        notifier: FakeNotifier,
+    }
+
+    impl Watched {
+        pub(crate) fn build(
+            build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
+        ) -> Self {
+            Self::inserting_with(FakeInsertion::default(), build)
+        }
+
+        fn inserting_with(
+            insertion: FakeInsertion,
+            build: impl FnOnce(Box<dyn Insertion>, Box<dyn Copying>, Box<dyn Notifier>) -> Arc<Session>,
+        ) -> Self {
+            let notifier = FakeNotifier::default();
+            let session = build(
+                Box::new(insertion.clone()),
+                Box::new(insertion.clone()),
+                Box::new(notifier.clone()),
+            );
+            Self {
+                session,
+                insertion,
+                notifier,
+            }
+        }
+
+        pub(crate) fn of(
+            parts: Parts,
+            replacements: Vec<Replacement>,
+            max_recording: Duration,
+        ) -> Self {
+            Self::of_inserting(FakeInsertion::default(), parts, replacements, max_recording)
+        }
+
+        pub(crate) fn of_inserting(
+            insertion: FakeInsertion,
+            parts: Parts,
+            replacements: Vec<Replacement>,
+            max_recording: Duration,
+        ) -> Self {
+            Self::inserting_with(insertion, |insertion, copying, notifier| {
+                Session::new(
+                    Parts {
+                        insertion,
+                        copying,
+                        notifier,
+                        ..parts
+                    },
+                    replacements,
+                    max_recording,
+                )
+            })
+        }
+
+        pub(crate) fn keeping(
+            audio: Box<dyn AudioSource>,
+            final_server: Box<dyn FinalServer>,
+            kept: &FakeKeptRecording,
+        ) -> Self {
+            Self::keeping_inserting(FakeInsertion::default(), audio, final_server, kept)
+        }
+
+        pub(crate) fn keeping_inserting(
+            insertion: FakeInsertion,
+            audio: Box<dyn AudioSource>,
+            final_server: Box<dyn FinalServer>,
+            kept: &FakeKeptRecording,
+        ) -> Self {
+            Self::of_inserting(
+                insertion,
+                Parts {
+                    kept: Box::new(kept.clone()),
+                    ..parts(audio, final_server)
+                },
+                Vec::new(),
+                Duration::from_secs(3600),
+            )
+        }
+
+        pub(crate) fn dictate(&self) -> Outcome {
+            self.session.toggle();
+            self.session.toggle()
+        }
+
+        pub(crate) fn inserted(&self) -> Vec<String> {
+            self.insertion.inserted.lock().unwrap().clone()
+        }
+
+        pub(crate) fn copied(&self) -> Vec<String> {
+            self.insertion.copied.lock().unwrap().clone()
+        }
+
+        pub(crate) fn notices(&self) -> Vec<Notice> {
+            self.notifier.notices.lock().unwrap().clone()
+        }
+    }
+
+    /// The parts of a [`test_session`], each a fake nobody looks at.
+    pub(crate) fn parts(audio: Box<dyn AudioSource>, final_server: Box<dyn FinalServer>) -> Parts {
+        Parts {
+            audio,
+            speech_detector: Box::new(FakeSpeechDetector),
+            final_server: Some(final_server),
+            live_server: None,
+            correction: None,
+            insertion: Box::new(FakeInsertion::default()),
+            copying: Box::new(FakeInsertion::default()),
+            kept: Box::new(FakeKeptRecording::default()),
+            notifier: Box::new(FakeNotifier::default()),
+            overlay: Box::new(FakeOverlay::default()),
+        }
+    }
+
+    pub(crate) fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }

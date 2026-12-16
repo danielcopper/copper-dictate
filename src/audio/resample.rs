@@ -1,6 +1,6 @@
 use dasp_sample::Sample;
 
-use crate::session::Recording;
+use crate::dictation::Recording;
 
 /// Turns a microphone's interleaved samples, at any rate and channel count, into
 /// 16 kHz mono, one chunk at a time.

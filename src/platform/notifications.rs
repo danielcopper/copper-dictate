@@ -11,9 +11,10 @@ use zbus::wire::Variant;
 use zbus::{Connection, Proxy};
 
 use super::shortcuts::DESKTOP_ENTRY_NAME;
-use crate::config::NotificationConfig;
+use crate::daemon::config::NotificationConfig;
+use crate::dictation::ServerFailure;
 use crate::log;
-use crate::session::{Busy, Failure, NoPaste, NotPasted, Notifier, Refusal, ServerFailure};
+use crate::session::{Busy, Failure, NoPaste, NotPasted, Notifier, Refusal};
 
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
@@ -567,9 +568,10 @@ mod tests {
     use super::{
         Desktop, Message, Notifications, RETRY, Shown, on_action, run, server_name, start_with,
     };
-    use crate::config::NotificationConfig;
+    use crate::daemon::config::NotificationConfig;
+    use crate::dictation::ServerFailure;
     use crate::platform::shortcuts::desktop_entry_path;
-    use crate::session::{Busy, Failure, NoPaste, NotPasted, Notifier, Refusal, ServerFailure};
+    use crate::session::{Busy, Failure, NoPaste, NotPasted, Notifier, Refusal};
     use crate::test_support::wait_until;
 
     fn kept(failure: ServerFailure) -> Failure {

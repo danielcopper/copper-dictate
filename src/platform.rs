@@ -16,10 +16,11 @@ use std::time::Instant;
 
 use rustix::event::{PollFd, Timespec, poll};
 
-use crate::config::InsertionConfig;
+use crate::daemon::config::InsertionConfig;
 use crate::daemon::overlay::OverlayProcess;
+use crate::dictation::BoxError;
 use crate::log;
-use crate::session::{BoxError, Copying, Insertion, Overlay, OverlayEvent, Unpasted};
+use crate::session::{Copying, Insertion, Overlay, OverlayEvent, Unpasted};
 use crate::xdg::Env;
 
 pub(crate) use autostart::UNIT;
@@ -157,7 +158,7 @@ mod tests {
     use rustix::event::{PollFd, PollFlags};
 
     use super::{insertion, overlay, poll_until};
-    use crate::config::InsertionConfig;
+    use crate::daemon::config::InsertionConfig;
     use crate::session::OverlayEvent;
     use crate::test_support::{TempDir, wait_until};
 

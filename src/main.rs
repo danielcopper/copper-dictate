@@ -2,14 +2,17 @@ mod audio;
 mod config;
 #[cfg(feature = "desktop")]
 mod daemon;
+mod dictation;
 mod gateway;
 mod log;
 #[cfg(feature = "desktop")]
 mod platform;
 mod servers;
+#[cfg(feature = "desktop")]
 mod session;
 #[cfg(test)]
 mod test_support;
+mod text;
 mod xdg;
 
 use std::ffi::OsString;
@@ -30,11 +33,15 @@ use crate::audio::kept::{self, KeptFile};
 #[cfg(feature = "desktop")]
 use crate::audio::microphone::Microphone;
 use crate::audio::speech::EarshotDetector;
-#[cfg(feature = "desktop")]
-use crate::config::Config;
 use crate::config::{FinalServerConfig, LiveServerConfig, LiveServerKind};
 #[cfg(feature = "desktop")]
+use crate::daemon::config::Config;
+#[cfg(feature = "desktop")]
 use crate::daemon::protocol::{self, Request};
+#[cfg(feature = "desktop")]
+#[cfg(feature = "desktop")]
+use crate::dictation::Correction;
+use crate::dictation::{BoxError, FinalServer, LiveServer, SpeechDetector};
 use crate::gateway::Gateway;
 use crate::gateway::config::GatewayConfig;
 use crate::gateway::dictate::{DictateEndpoint, ModelCorrection};
@@ -45,9 +52,8 @@ use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
 use crate::servers::live_server::WindowedLiveServer;
 #[cfg(feature = "desktop")]
 use crate::session::{
-    AudioSource, Copying, Correction, Insertion, KeptRecording, Notifier, Overlay, Parts, Session,
+    AudioSource, Copying, Insertion, KeptRecording, Notifier, Overlay, Parts, Session,
 };
-use crate::session::{BoxError, FinalServer, LiveServer, SpeechDetector};
 use crate::xdg::Env;
 
 #[derive(Debug, Parser)]
@@ -170,7 +176,7 @@ fn send(env: Env<'_>, request: &Request, print_text: bool) -> bool {
 
 #[cfg(feature = "desktop")]
 fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
-    let config = config::load(&config::path(env)?, env)?;
+    let config = daemon::config::load(&daemon::config::path(env)?, env)?;
     let socket = protocol::socket_path(env)?;
     let listener = daemon::bind(&socket)?;
     let (insertion, copying) = platform::insertion(env, &config.insertion);
@@ -300,12 +306,14 @@ mod tests {
     use crate::test_support::source_files;
 
     const ROLES: [&str; 5] = ["audio", "daemon", "gateway", "platform", "servers"];
-    const AT_THE_TOP: [&str; 6] = [
+    const AT_THE_TOP: [&str; 8] = [
         "config.rs",
+        "dictation.rs",
         "log.rs",
         "main.rs",
         "session.rs",
         "test_support.rs",
+        "text.rs",
         "xdg.rs",
     ];
 
@@ -395,20 +403,20 @@ mod daemon_tests {
 
     use super::session;
     use crate::audio::kept::KeptFile;
-    use crate::config::{self, Config, CorrectionConfig, InsertionConfig, NotificationConfig};
+    use crate::config::CorrectionConfig;
+    use crate::daemon::config::{self, Config, InsertionConfig, NotificationConfig};
     use crate::daemon::overlay::OverlayProcess;
     use crate::daemon::protocol::Request;
     use crate::daemon::{self, client};
+    use crate::dictation::{SPEECH_MARGIN, ServerFailure};
     use crate::platform;
-    use crate::session::{
-        Failure, FinalText, NoText, Outcome, OverlayEvent, Replacement, RetryBy, SPEECH_MARGIN,
-        ServerFailure, Session,
-    };
+    use crate::session::{Failure, FinalText, NoText, Outcome, OverlayEvent, RetryBy, Session};
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
         FakeNotifier, FakeOverlay, HttpAnswer, Notice, TempDir, Watched, decode,
         final_server_config, live_server_config, quiet_noise, speech_clip, wait_until,
     };
+    use crate::text::Replacement;
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
         session(

@@ -7,9 +7,11 @@ use cpal::{
     SupportedStreamConfigRange,
 };
 
+use crate::audio::dbfs;
 use crate::audio::resample::Resampler;
+use crate::dictation::{BoxError, Recording};
 use crate::log;
-use crate::session::{AudioSource, BoxError, Capture, LEVEL_INTERVAL, Recording, Stopped};
+use crate::session::{AudioSource, Capture, LEVEL_INTERVAL, Stopped};
 
 const LEVEL_SAMPLES: usize =
     Recording::SAMPLE_RATE as usize * LEVEL_INTERVAL.subsec_millis() as usize / 1000;
@@ -19,20 +21,6 @@ const SILENCE_DBFS: f64 = -120.0;
 pub(crate) fn level(samples: &[i16]) -> Option<f64> {
     let dbfs = dbfs(&samples[samples.len().saturating_sub(LEVEL_SAMPLES)..])?.max(SILENCE_DBFS);
     Some((dbfs * 10.0).round() / 10.0)
-}
-
-/// The RMS loudness of the samples; `None` without samples.
-pub(crate) fn dbfs(samples: &[i16]) -> Option<f64> {
-    let count = u32::try_from(samples.len())
-        .ok()
-        .filter(|count| *count > 0)?;
-    let full_scale = f64::from(i16::MAX) + 1.0;
-    let power = samples
-        .iter()
-        .map(|sample| (f64::from(*sample) / full_scale).powi(2))
-        .sum::<f64>()
-        / f64::from(count);
-    Some(10.0 * power.log10())
 }
 
 /// The default input device of the default audio host (ALSA on Linux).

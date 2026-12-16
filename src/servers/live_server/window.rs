@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::config::LiveServerConfig;
-use crate::session::{Recording, SpeechDetector};
+use crate::dictation::{Recording, SpeechDetector};
 
 /// The recorded sound a window keeps before and after each stretch of speech, so that a pause in
 /// it lasts at most twice as long.
@@ -253,7 +253,7 @@ fn sample_at(seconds: f64) -> usize {
 mod tests {
     use super::{Speech, Window};
     use crate::audio::speech::EarshotDetector;
-    use crate::session::SpeechDetector;
+    use crate::dictation::SpeechDetector;
     use crate::test_support::{DETECTION_SLACK as SLACK, quiet_noise, quiet_speech_clip};
 
     const SECOND: usize = 16_000;
