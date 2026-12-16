@@ -504,20 +504,21 @@ it with a line in its log and exit status 0; a dictation still open then ends wi
 
 A client connects to `ws://<host>:<port>/v1/realtime`, the path OpenAI's realtime API uses (Dictate derives it from the
 base URL `http://<host>:<port>/v1`), with the gateway's key in the `Authorization` header; a request without it, or with
-another key, gets `401`, and one to another path `404`. The gateway speaks plain `ws://`: put a reverse proxy in front
-of it for TLS. It reads the events Dictate sends: a `session.update` whose audio format, when it names one, is
-`audio/pcm` at 24 kHz, the audio as base64 `input_audio_buffer.append`, and an `input_audio_buffer.commit` when the
-client stops. At the commit, it trims the audio since the last commit to its speech, sends it as 16 kHz mono WAV with
-the vocabulary prompt to the final server, and answers with one `conversation.item.input_audio_transcription.completed`
-that holds the final text, once the final server has answered. A recording without speech gets an empty text and sends
-nothing to the final server. When the final server fails, the client gets an `error` event and the gateway's log, on
-stderr, says why. A commit without audio since the last one gets an `error` event (`input_audio_buffer_commit_empty`)
-and a line in the log, not an empty text. Audio since the last commit longer than `max_seconds` gets one `error` event
-and a line in the log: the gateway discards it and the rest of that audio up to the next commit, which then gets no
-answer, and the next item gets a new `item_id`. The gateway does no turn detection of its own, so a `session.update`
-whose `turn_detection` is not `null` gets an `error` event. Another audio format, another event or a binary frame also
-gets an `error` event. The model and language a client names are not used: the final server gets the configured model
-and no language, so it detects the language unless it has a default of its own.
+another key, gets `401`, and one to another path `404`. The gateway speaks plain `ws://` and `http://`: put a reverse
+proxy in front of it for TLS. It reads the events Dictate sends: a `session.update` whose audio format, when it names
+one, is `audio/pcm` at 24 kHz, the audio as base64 `input_audio_buffer.append`, and an `input_audio_buffer.commit` when
+the client stops. At the commit, it trims the audio since the last commit to its speech, sends it as 16 kHz mono WAV
+with the vocabulary prompt to the final server, and answers with one
+`conversation.item.input_audio_transcription.completed` that holds the final text, once the final server has answered. A
+recording without speech gets an empty text and sends nothing to the final server. When the final server fails, the
+client gets an `error` event and the gateway's log, on stderr, says why. A commit without audio since the last one gets
+an `error` event (`input_audio_buffer_commit_empty`) and a line in the log, not an empty text. Audio since the last
+commit longer than `max_seconds` gets one `error` event and a line in the log: the gateway discards it and the rest of
+that audio up to the next commit, which then gets no answer, and the next item gets a new `item_id`. The gateway does no
+turn detection of its own, so a `session.update` whose `turn_detection` is not `null` gets an `error` event. Another
+audio format, another event or a binary frame also gets an `error` event. The model and language a client names are not
+used: the final server gets the configured model and no language, so it detects the language unless it has a default of
+its own.
 
 With `[live]`, the gateway follows each item's audio as the client does a dictation's: it sends windows of its speech,
 its pauses shortened, to the live server every `interval_ms` while new speech comes and until the live server has
@@ -531,18 +532,19 @@ final text, and one line per item in the log at the item's end, with the client'
 With `[correction]`, the gateway serves the Dictate endpoint for Dictate's rewording at `POST /v1/chat/completions` on
 the same port and behind the same key: point Dictate's rewording provider at the base URL `http://<host>:<port>/v1` with
 the gateway's key, and let a prompt run after each dictation (an auto-apply prompt). Turn off Dictate's auto-formatting,
-its custom words and its mappings, so that the term list and the replacement list come from `gateway.toml` alone. The
-endpoint reads the Chat Completions request Dictate sends and takes the text between `<text>` and `</text>` at the end
-of its last user message; the rest of Dictate's prompt is not used. The correction gets that text with copper-dictate's
-instructions and the whole term list, as the client's does, with the same time limit, and the replacement list, then the
-filter for a repeated last sentence, run on what it returns. The answer is a `chat.completion` whose one choice holds
-the result as the assistant's message. A request without that frame gets `400`, and a correction that fails or runs past
-its time limit `502`, each with an error in OpenAI's shape and the reason in the gateway's log; Dictate then keeps the
-text it sent and says it was not corrected, and the replacement list does not run on it. Without `[correction]`, or with
-it turned off, the endpoint answers `501` and the log says the correction is not configured. A request without the
-gateway's key gets `401`; one whose body is over 1 MiB `413`, one with a transfer coding instead of a `Content-Length`
-`411`, one with a head over 16 KiB `431`, one that is not HTTP `400`, and any other request that is not a WebSocket
-upgrade `404`. A request has 10 seconds to come whole, its body included.
+whose request holds no `<text>` frame and gets `400`, and its custom words and its mappings, so that the term list and
+the replacement list come from `gateway.toml` alone. The endpoint reads the Chat Completions request Dictate sends and
+takes the text between `<text>` and `</text>` at the end of its last user message; the rest of Dictate's prompt is not
+used. The correction gets that text with copper-dictate's instructions and the whole term list, as the client's does,
+with the same time limit, and the replacement list, then the filter for a repeated last sentence, run on what it
+returns. The answer is a `chat.completion` whose one choice holds the result as the assistant's message. A request
+without that frame gets `400`, and a correction that fails or runs past its time limit `502`, each with an error in
+OpenAI's shape and the reason in the gateway's log; Dictate then keeps the text it sent and says it was not corrected,
+and the replacement list does not run on it. Without `[correction]`, or with it turned off, the endpoint answers `501`
+and the log says the correction is not configured. The gateway checks a request's path and key before it reads its body:
+one to the Dictate endpoint without the gateway's key gets `401`, and any other request that is not a WebSocket upgrade
+`404`. One whose body is over 1 MiB gets `413`, one with a transfer coding instead of a `Content-Length` `411`, one with
+a head over 16 KiB `431` and one that is not HTTP `400`. A request has 10 seconds to come whole, its body included.
 
 ## Development
 
