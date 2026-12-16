@@ -477,16 +477,17 @@ or an address without a port, stops the gateway at start.
 
 A client connects to `ws://<host>:<port>/v1/realtime`, the path OpenAI's realtime API uses (Dictate derives it from the
 base URL `http://<host>:<port>/v1`), with the gateway's key in the `Authorization` header; a request without it, or with
-another key, gets `401`, and one to another path `404`. The gateway speaks plain `ws://`: put a reverse proxy in front
-of it for TLS. It reads the events Dictate sends: a `session.update` whose audio format, when it names one, is
-`audio/pcm` at 24 kHz, the audio as base64 `input_audio_buffer.append`, and an `input_audio_buffer.commit` when the
-client stops. At the commit, it trims the audio since the last commit to its speech, sends it as 16 kHz mono WAV with
-the vocabulary prompt to the final server, and answers with one `conversation.item.input_audio_transcription.completed`
-that holds the final text, once the final server has answered. A recording without speech gets an empty text and sends
-nothing to the final server. When the final server fails, the client gets an `error` event and the gateway's log, on
-stderr, says why. Another audio format, another event or a binary frame also gets an `error` event. The gateway sends no
-live text yet, and the model and language a client names are not used: the final server gets the configured model and
-detects the language.
+another key, gets `401`, one to another path `404`, and a request that is not a WebSocket upgrade is closed without an
+answer. The gateway speaks plain `ws://`: put a reverse proxy in front of it for TLS. It reads the events Dictate sends:
+a `session.update` whose audio format, when it names one, is `audio/pcm` at 24 kHz, the audio as base64
+`input_audio_buffer.append`, and an `input_audio_buffer.commit` when the client stops. At the commit, it trims the audio
+since the last commit to its speech, sends it as 16 kHz mono WAV with the vocabulary prompt to the final server, and
+answers with one `conversation.item.input_audio_transcription.completed` that holds the final text, once the final
+server has answered. A recording without speech gets an empty text and sends nothing to the final server. When the final
+server fails, the client gets an `error` event and the gateway's log, on stderr, says why. Another audio format, another
+event or a binary frame also gets an `error` event. The gateway sends no live text yet, and the model and language a
+client names are not used: the final server gets the configured model and no language, so it detects the language unless
+it has a default of its own.
 
 ## Development
 

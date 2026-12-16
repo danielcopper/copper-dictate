@@ -4,7 +4,7 @@ decided: 2026-11-26
 updated: 2026-12-16
 ---
 
-# Orchestrate existing servers instead of shipping one
+# Orchestrate existing servers instead of shipping a model server
 
 Decided in the PRD, [#4](https://github.com/danielcopper/copper-dictate/issues/4) (D2), extended in
 [#44](https://github.com/danielcopper/copper-dictate/issues/44) (D1, D2, D19 and D20), and updated for the gateway in
@@ -20,12 +20,12 @@ OpenAI-compatible chat endpoint.
 
 ## Decision
 
-copper-dictate ships no server code of its own. The client orchestrates existing servers: the final text comes from an
-OpenAI-compatible `/v1/audio/transcriptions` endpoint, the live text from a live server of one of two kinds, a realtime
-WebSocket server that streams text or a transcription endpoint the client sends short windows of the recording to, and
-the optional correction of the text from an OpenAI-compatible `/v1/chat/completions` endpoint (#44, D2). Either the
-final server or the live server alone works: without a final server, the live text at stop takes the final text's place
-(#44, D1 and D19). Which models they serve is configuration, not code.
+The client orchestrates existing servers: the final text comes from an OpenAI-compatible `/v1/audio/transcriptions`
+endpoint, the live text from a live server of one of two kinds, a realtime WebSocket server that streams text or a
+transcription endpoint the client sends short windows of the recording to, and the optional correction of the text from
+an OpenAI-compatible `/v1/chat/completions` endpoint (#44, D2). Either the final server or the live server alone works:
+without a final server, the live text at stop takes the final text's place (#44, D1 and D19). Which models they serve is
+configuration, not code.
 
 copper-dictate serves no model of its own. Besides the desktop client, `copper-dictate gateway` offers the same
 orchestration of the existing servers to other clients, such as Dictate on Android, over a protocol they already speak,
