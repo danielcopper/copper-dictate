@@ -1,8 +1,10 @@
 pub(crate) mod config;
+mod live;
 mod realtime;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -17,17 +19,20 @@ use tungstenite::{Message, WebSocket};
 
 use crate::config::ApiKey;
 use crate::log;
-use crate::session::{FinalServer, NotTranscribed, Recording, SpeechDetector};
+use crate::session::{FinalServer, LiveServer, NotTranscribed, Recording, SpeechDetector};
 
+use self::live::{Live, LiveItem, Outgoing};
 use self::realtime::{Action, Realtime, ServerEvent};
 
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds the threads and sockets the gateway holds: one thread per handshake, two per connection
-/// after it. A peer without the key can still hold every slot, one handshake deadline at a time.
+/// after it, three with a live server. A peer without the key can still hold every slot, one
+/// handshake deadline at a time.
 const MAX_CONNECTIONS: usize = 64;
-/// How long a read waits for the client before the connection looks for a finished final text.
+/// How long a read waits for the client before the connection looks for a delta or a finished
+/// final text.
 const POLL: Duration = Duration::from_millis(50);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
@@ -45,6 +50,7 @@ pub(crate) fn exit_on_sigterm() -> io::Result<()> {
 pub(crate) struct Gateway {
     key: ApiKey,
     final_server: Box<dyn FinalServer>,
+    live_server: Option<Box<dyn LiveServer>>,
     speech_detector: Box<dyn SpeechDetector>,
     max_recording: Duration,
 }
@@ -53,12 +59,14 @@ impl Gateway {
     pub(crate) fn new(
         key: ApiKey,
         final_server: Box<dyn FinalServer>,
+        live_server: Option<Box<dyn LiveServer>>,
         speech_detector: Box<dyn SpeechDetector>,
         max_recording: Duration,
     ) -> Self {
         Self {
             key,
             final_server,
+            live_server,
             speech_detector,
             max_recording,
         }
@@ -107,19 +115,48 @@ impl Gateway {
         };
         thread::scope(|scope| {
             let (jobs, queued) = mpsc::channel::<(String, Recording)>();
-            let (finished, results) = mpsc::channel();
-            let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                for (item_id, recording) in queued {
-                    let _ = finished.send((item_id, self.final_text(recording)));
+            let (outgoing, incoming) = mpsc::channel();
+            let worker = thread::Builder::new().spawn_scoped(scope, {
+                let outgoing = outgoing.clone();
+                move || {
+                    for (item_id, recording) in queued {
+                        let result = self.final_text(recording);
+                        let _ = outgoing.send(Outgoing::Final { item_id, result });
+                    }
                 }
             });
             if let Err(error) = worker {
                 log::eprint(format_args!("cannot serve {peer}: {error}"));
                 return;
             }
+            let mut live = self.live_server.as_deref().and_then(|live_server| {
+                let (items, queued_items) = mpsc::channel::<Arc<LiveItem>>();
+                let follower = thread::Builder::new().spawn_scoped(scope, move || {
+                    for item in queued_items {
+                        live_server.follow(&*item);
+                    }
+                });
+                match follower {
+                    Ok(_) => Some(Live::new(items, outgoing.clone())),
+                    Err(error) => {
+                        log::eprint(format_args!("no live text for {peer}: {error}"));
+                        None
+                    }
+                }
+            });
+            drop(outgoing);
             let mut pending = 0;
             let realtime = Realtime::new(self.max_recording);
-            if let Err(error) = talk(&mut socket, peer, realtime, &jobs, &results, &mut pending) {
+            let talked = talk(
+                &mut socket,
+                peer,
+                realtime,
+                &mut live,
+                &jobs,
+                &incoming,
+                &mut pending,
+            );
+            if let Err(error) = talked {
                 log::eprint(format_args!("the connection with {peer} broke: {error}"));
             }
             drop(socket);
@@ -129,12 +166,17 @@ impl Gateway {
                 ));
             }
             drop(jobs);
-            for (_, result) in results {
-                match result {
-                    Ok(_) => log::eprint(format_args!(
+            drop(live);
+            for outgoing in incoming {
+                match outgoing {
+                    Outgoing::Delta { .. } => {}
+                    Outgoing::Final { result: Ok(_), .. } => log::eprint(format_args!(
                         "the final text for {peer} came after the client had left"
                     )),
-                    Err(failure) => log::eprint(format_args!(
+                    Outgoing::Final {
+                        result: Err(failure),
+                        ..
+                    } => log::eprint(format_args!(
                         "no final text for {peer} (the client had left): {failure}"
                     )),
                 }
@@ -280,28 +322,34 @@ fn talk(
     socket: &mut WebSocket<DeadlineStream>,
     peer: &str,
     mut realtime: Realtime,
+    live: &mut Option<Live>,
     jobs: &Sender<(String, Recording)>,
-    results: &Receiver<(String, Result<String, NotTranscribed>)>,
+    incoming: &Receiver<Outgoing>,
     pending: &mut usize,
 ) -> Result<(), tungstenite::Error> {
     loop {
-        while let Ok((item_id, result)) = results.try_recv() {
-            *pending -= 1;
-            let event = match result {
-                Ok(text) => realtime.completed(item_id, text),
-                Err(failure) => {
-                    log::eprint(format_args!("no final text for {peer}: {failure}"));
-                    realtime.error(
-                        "server_error",
-                        "final_text_failed",
-                        "the final text failed; the gateway's log says why".to_owned(),
-                    )
+        while let Ok(outgoing) = incoming.try_recv() {
+            let event = match outgoing {
+                Outgoing::Delta { item_id, delta } => realtime.delta(item_id, delta),
+                Outgoing::Final { item_id, result } => {
+                    *pending -= 1;
+                    match result {
+                        Ok(text) => realtime.completed(item_id, text),
+                        Err(failure) => {
+                            log::eprint(format_args!("no final text for {peer}: {failure}"));
+                            realtime.error(
+                                "server_error",
+                                "final_text_failed",
+                                "the final text failed; the gateway's log says why".to_owned(),
+                            )
+                        }
+                    }
                 }
             };
             send(socket, &event)?;
         }
         match socket.read() {
-            Ok(Message::Text(text)) => match realtime.receive(&text) {
+            Ok(Message::Text(text)) => match received(&mut realtime, live, &text) {
                 Action::Answer(event) => send(socket, &event)?,
                 Action::Refuse { event, reason } => {
                     log::eprint(format_args!("refused an event from {peer}: {reason}"));
@@ -332,6 +380,16 @@ fn talk(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Reads one event and hands the audio it brought to the live server; an item ends there before
+/// its commit goes to the final server, so that no delta follows its `completed`.
+fn received(realtime: &mut Realtime, live: &mut Option<Live>, text: &str) -> Action {
+    let action = realtime.receive(text);
+    if let Some(live) = live {
+        live.hear(realtime.heard());
+    }
+    action
 }
 
 fn send(

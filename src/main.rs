@@ -178,6 +178,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
         listen,
         key,
         final_server: final_server_config,
+        live_server: live_server_config,
         terms,
         max_recording,
     } = gateway::config::load(&path)?;
@@ -187,6 +188,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
     let gateway = Gateway::new(
         key,
         final_server(final_server_config, &terms),
+        live_server_config.map(live_server),
         Box::new(EarshotDetector),
         max_recording,
     );

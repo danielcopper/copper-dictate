@@ -233,7 +233,7 @@ fn default_answer_timeout_seconds() -> u64 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LiveSection {
+pub(crate) struct LiveSection {
     #[serde(default = "default_enabled")]
     enabled: bool,
     kind: LiveServerKind,
@@ -471,7 +471,7 @@ fn correction(
     }))
 }
 
-fn live_server(
+pub(crate) fn live_server(
     live: LiveSection,
     path: &Path,
     env: Env<'_>,

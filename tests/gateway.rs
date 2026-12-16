@@ -92,6 +92,91 @@ fn read_request(stream: &mut TcpStream) -> Vec<u8> {
     [head.into_bytes(), body].concat()
 }
 
+/// The words the fake live server hears, one every 0.4 seconds of a window.
+const SCRIPT: [&str; 12] = [
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet",
+    "kilo", "lima",
+];
+
+/// An HTTP server standing in for the live server: it answers each window with the words of
+/// [`SCRIPT`] that end 0.4 seconds before the window's end, and after them a word no other window
+/// hears, which therefore stays tentative.
+struct FakeLiveServer {
+    url: String,
+}
+
+impl FakeLiveServer {
+    fn hearing() -> Self {
+        Self::start(None)
+    }
+
+    fn failing() -> Self {
+        Self::start(Some("live model down"))
+    }
+
+    fn start(failure: Option<&'static str>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v1/audio/transcriptions",
+            listener.local_addr().unwrap()
+        );
+        thread::spawn(move || {
+            for (window, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let request = read_request(&mut stream);
+                let (status, body) = match failure {
+                    Some(failure) => (500, failure.to_owned()),
+                    None => (200, words_in(&request, window).to_string()),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+            }
+        });
+        Self { url }
+    }
+}
+
+/// A `verbose_json` answer to one window.
+fn words_in(request: &[u8], window: usize) -> Value {
+    let riff = request
+        .windows(4)
+        .position(|bytes| bytes == b"RIFF")
+        .expect("a WAV file");
+    let wav = &request[riff..];
+    let bytes = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]);
+    let length = f64::from(bytes) / 2.0 / 16_000.0;
+    let mut words: Vec<Value> = SCRIPT
+        .iter()
+        .enumerate()
+        .map(|(index, word)| {
+            let index = f64::from(u32::try_from(index).unwrap());
+            ((*word).to_owned(), 0.3 + 0.4 * index)
+        })
+        .take_while(|(_, start)| start + 0.3 <= length - 0.4)
+        .map(|(word, start)| json!({"word": word, "start": start, "end": start + 0.3}))
+        .collect();
+    if length > 0.3 {
+        words.push(
+            json!({"word": format!("unheard{window}"), "start": length - 0.3, "end": length - 0.1}),
+        );
+    }
+    let text: Vec<&str> = words
+        .iter()
+        .map(|word| word["word"].as_str().unwrap())
+        .collect();
+    json!({"task": "transcribe", "text": text.join(" "), "words": words})
+}
+
+fn live_section(live_server: &FakeLiveServer) -> String {
+    format!(
+        "[live]\nkind = \"transcription\"\nendpoint = {:?}\nmodel = \"parakeet\"\ninterval_ms = 100\n",
+        live_server.url
+    )
+}
+
 /// A running `copper-dictate gateway` and the lines of its log.
 struct Gateway {
     child: Child,
@@ -300,6 +385,164 @@ fn dictate(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) {
         );
     }
     send(socket, &json!({"type": "input_audio_buffer.commit"}));
+}
+
+/// Speaks as Dictate does, but sends the audio twice as fast as it plays, reading the events that
+/// come meanwhile, and commits once no event came for two seconds after it; every event until the
+/// first `completed` or `error`, and how many came before the last audio was sent.
+fn dictate_live(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) -> (Vec<Value>, usize) {
+    let mut events = Vec::new();
+    send(
+        socket,
+        &json!({
+            "type": "session.update",
+            "session": {"type": "transcription", "audio": {"input": {"turn_detection": null}}}
+        }),
+    );
+    for piece in samples_24_khz.chunks(2400) {
+        let bytes: Vec<u8> = piece
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        send(
+            socket,
+            &json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&bytes)}),
+        );
+        events.extend(events_within(socket, Duration::from_millis(50)));
+    }
+    let while_sending = events.len();
+    loop {
+        let came = events_within(socket, Duration::from_secs(2));
+        if came.is_empty() {
+            break;
+        }
+        events.extend(came);
+    }
+    send(socket, &json!({"type": "input_audio_buffer.commit"}));
+    socket.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    loop {
+        let event = next_event(socket);
+        let last = event["type"] != "conversation.item.input_audio_transcription.delta";
+        events.push(event);
+        if last {
+            return (events, while_sending);
+        }
+    }
+}
+
+/// The events that come within `time`.
+fn events_within(socket: &mut WebSocket<TcpStream>, time: Duration) -> Vec<Value> {
+    let deadline = Instant::now() + time;
+    let mut events = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return events;
+        }
+        socket.get_ref().set_read_timeout(Some(left)).unwrap();
+        match socket.read() {
+            Ok(Message::Text(text)) => events.push(serde_json::from_str(&text).unwrap()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                return events;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// The deltas of a dictation and its last event.
+fn live_dictation(gateway: &Gateway) -> (Vec<Value>, Value, usize) {
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+    let (mut events, while_sending) = dictate_live(&mut socket, &speech_between_silence());
+    let last = events.pop().unwrap();
+    for delta in &events {
+        assert_eq!(
+            delta["type"], "conversation.item.input_audio_transcription.delta",
+            "{delta}"
+        );
+    }
+    (events, last, while_sending)
+}
+
+fn joined(deltas: &[Value]) -> String {
+    deltas
+        .iter()
+        .map(|delta| delta["delta"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn while_a_client_sends_speech_its_deltas_add_up_to_the_agreed_text_with_no_word_twice() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let live_server = FakeLiveServer::hearing();
+    let gateway = Gateway::start_with(&final_server, "deltas", &[], &live_section(&live_server));
+
+    let (deltas, completed, while_sending) = live_dictation(&gateway);
+
+    assert!(while_sending > 0, "no delta came while the audio came");
+    let text = joined(&deltas);
+    let words = text.split(' ').count();
+    assert!(words >= 3, "{text:?}");
+    assert_eq!(
+        Some(text),
+        SCRIPT.get(..words).map(|script| script.join(" ")),
+        "{deltas:?}"
+    );
+    assert_eq!(
+        completed["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert_eq!(completed["transcript"], "Once upon a midnight dreary");
+    for delta in &deltas {
+        assert_eq!(delta["item_id"], completed["item_id"], "{delta}");
+        assert_eq!(delta["content_index"], 0, "{delta}");
+        assert!(delta["event_id"].is_string(), "{delta}");
+    }
+}
+
+#[test]
+fn tentative_words_never_reach_the_client() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let live_server = FakeLiveServer::hearing();
+    let gateway = Gateway::start_with(&final_server, "tentative", &[], &live_section(&live_server));
+
+    let (deltas, _, _) = live_dictation(&gateway);
+
+    let text = joined(&deltas);
+    assert!(text.starts_with("alpha"), "no agreed words came: {text:?}");
+    assert!(!text.contains("unheard"), "{text:?}");
+}
+
+#[test]
+fn with_a_failing_live_server_no_delta_comes_the_final_text_does_and_the_log_says_once_why() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let live_server = FakeLiveServer::failing();
+    let mut gateway = Gateway::start_with(
+        &final_server,
+        "live-failing",
+        &[],
+        &live_section(&live_server),
+    );
+
+    let (deltas, completed, _) = live_dictation(&gateway);
+    gateway.stop().unwrap();
+
+    assert_eq!(deltas, Vec::<Value>::new());
+    assert_eq!(completed["transcript"], "Once upon a midnight dreary");
+    let failures: Vec<String> = gateway
+        .log
+        .iter()
+        .filter(|line| line.contains("the live server failed"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].ends_with("it answered 500: live model down"),
+        "{}",
+        failures[0]
+    );
 }
 
 fn send(socket: &mut WebSocket<TcpStream>, event: &Value) {

@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::config::{self, ApiKey, ConfigError, FinalSection, FinalServerConfig, RecordingSection};
+use crate::config::{
+    self, ApiKey, ConfigError, FinalSection, FinalServerConfig, LiveSection, LiveServerConfig,
+    RecordingSection,
+};
 use crate::xdg::Env;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +16,8 @@ pub(crate) struct GatewayConfig {
     /// The key every client sends as its bearer token.
     pub(crate) key: ApiKey,
     pub(crate) final_server: FinalServerConfig,
+    /// `None` without a `[live]` section or with one turned off.
+    pub(crate) live_server: Option<LiveServerConfig>,
     pub(crate) terms: Vec<String>,
     /// The most audio one item may hold.
     pub(crate) max_recording: Duration,
@@ -24,6 +29,8 @@ struct File {
     gateway: GatewaySection,
     #[serde(rename = "final")]
     final_server: FinalSection,
+    #[serde(rename = "live")]
+    live_server: Option<LiveSection>,
     #[serde(default)]
     text: TextSection,
     #[serde(default)]
@@ -65,6 +72,10 @@ pub(crate) fn load(path: &Path) -> Result<GatewayConfig, ConfigError> {
         listen,
         key: config::from_key_file(&file.gateway.api_key_file, path)?,
         final_server: config::final_server(file.final_server, path, &|_| None)?,
+        live_server: match file.live_server {
+            Some(live) => config::live_server(live, path, &|_| None)?,
+            None => None,
+        },
         terms: config::terms(&file.text.terms).map_err(invalid)?,
         max_recording: config::recording_limit(&file.recording).map_err(invalid)?,
     })
@@ -135,6 +146,7 @@ mod tests {
                     api_key: Some(ApiKey::parse(b"sk-final").unwrap()),
                     answer_timeout: Duration::from_secs(30),
                 },
+                live_server: None,
                 terms: vec!["Claude Code".to_owned(), "Parakeet".to_owned()],
                 max_recording: Duration::from_mins(15),
             }
@@ -231,6 +243,35 @@ mod tests {
                 "{field}: {message}"
             );
         }
+    }
+
+    const LIVE: &str = "[live]\nkind = \"transcription\"\nendpoint = \"http://gpu:8080/v1/audio/transcriptions\"\nmodel = \"parakeet\"\n";
+
+    #[test]
+    fn the_live_interval_is_interval_ms_in_live_and_one_second_without_it() {
+        let dir = TempDir::new();
+        let set = write(&dir, &format!("{GATEWAY}{FINAL}{LIVE}interval_ms = 250\n"));
+        let set = load(&set).unwrap().live_server.unwrap().interval;
+        let unset = write(&dir, &format!("{GATEWAY}{FINAL}{LIVE}"));
+        let unset = load(&unset).unwrap().live_server.unwrap().interval;
+
+        assert_eq!(set, Duration::from_millis(250));
+        assert_eq!(unset, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_live_servers_key_file_is_read_beside_gateway_toml() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("live.key"), "sk-live\n").unwrap();
+        let path = write(
+            &dir,
+            &format!("{GATEWAY}{FINAL}{LIVE}api_key_file = \"live.key\"\n"),
+        );
+
+        assert_eq!(
+            load(&path).unwrap().live_server.unwrap().api_key,
+            Some(ApiKey::parse(b"sk-live").unwrap())
+        );
     }
 
     #[test]
