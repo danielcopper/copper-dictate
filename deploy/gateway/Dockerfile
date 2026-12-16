@@ -4,7 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src src
 
-# PKG_CONFIG=false fails the build of any crate that still looks for a system library.
+# PKG_CONFIG=false fails the build of a crate that looks for a system library through pkg-config, as ALSA's does.
 RUN set -eu; \
     rustup toolchain install; \
     PKG_CONFIG=false cargo build --release --locked --no-default-features

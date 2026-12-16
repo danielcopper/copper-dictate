@@ -86,10 +86,10 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
 - **Setup** `mise run setup` (the toolchain from `rust-toolchain.toml`, the cargo tools and deno from `mise.toml`, and
   `core.hooksPath .githooks`; building also needs the ALSA development files and pkg-config: `libasound2-dev` and
   `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font, which README.md's Development names; a build
-  without default features, for a server, needs neither) · **Tests** `mise run test` (nextest; unit tests beside the
-  code in `src/`, the binary's tests, CI's and the live server's and the gateway's deployments' in `tests/`, the audio
-  the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage**
-  `mise run coverage` → `lcov.info`.
+  without default features, for a server, needs neither; the gate also needs Docker or Podman and curl, for the
+  gateway's image) · **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests, CI's
+  and the live server's and the gateway's deployments' in `tests/`, the audio the tests read in `tests/data/`) ·
+  **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage** `mise run coverage` → `lcov.info`.
 - **Layout** by role, in one binary crate: `src/session.rs` is the core, with what it shares with the gateway (the
   recording and the interfaces of the speech detection, the final server, the correction and the live server) in
   `dictation.rs` and the replacement list and the filter for a repeated last sentence in `text.rs`, both at the top;

@@ -555,11 +555,11 @@ client still sending a large body may see it reset instead.
 
 `deploy/gateway/` runs the gateway with Docker Compose beside the live server of `deploy/live-server/` (see
 [Live server](#live-server)). Compose builds the image on your machine from the repository: a Rust image builds the
-binary without the `desktop` feature, with the toolchain `rust-toolchain.toml` pins, and a Debian slim image that holds
-nothing else but the CA certificates runs it. No image is published, and the image holds no configuration and no key.
-The container runs `copper-dictate gateway --config /config/gateway.toml` as user 1000, with `/config` the directory
-`config/` beside `compose.yaml`, mounted read-only: put `gateway.toml` and its key files there, readable by user 1000.
-Git ignores that directory. The container joins the network of the live server's Compose project,
+binary without the `desktop` feature, with the toolchain `rust-toolchain.toml` pins, and a Debian slim image, with the
+CA certificates added, runs it. No image is published, and the image holds no configuration and no key. The container
+runs `copper-dictate gateway --config /config/gateway.toml` as user 1000, with `/config` the directory `config/` beside
+`compose.yaml`, mounted read-only: put `gateway.toml` and its key files there, readable only by user 1000. Git ignores
+that directory. The container joins the network of the live server's Compose project,
 `copper-dictate-live-server_default`, so start the live server first; on that network the gateway reaches it as
 `live-server` (or `live-server-cpu`) on port 8080, for the final text as well as the live text. The gateway listens on
 port 8090 inside the container:
@@ -584,11 +584,12 @@ When the live server asks for a key (`NEMO_SPEECH_HTTP_API_KEY`), put it in a fi
 
 ```sh
 cd deploy/gateway
-mkdir -p config
-openssl rand -hex 32 > config/gateway.key   # the key a client such as Dictate sends
+mkdir -m 700 config
+(umask 077; openssl rand -hex 32 > config/gateway.key)   # the key a client such as Dictate sends
 # write config/gateway.toml as above
+sudo chown -R 1000:1000 config                           # only when your own user is not user 1000
 docker compose up -d
-docker compose logs gateway                  # "listening at 0.0.0.0:8090"
+docker compose logs gateway                              # "listening at 0.0.0.0:8090"
 ```
 
 The port is published on `127.0.0.1` only, so only this machine reaches it. `GATEWAY_ADDRESS` and `GATEWAY_PORT` in a
@@ -609,7 +610,8 @@ platform parts, the microphone, the kept recording, the dictation session and it
 `desktop` Cargo feature, which is on by default. A build for a server leaves it out with
 `cargo build --release --no-default-features`: that binary has only the `gateway` subcommand, needs neither the ALSA
 development files nor `pkg-config`, and holds no ALSA, Wayland or D-Bus code; `mise run server` lints, builds and tests
-it that way, and `scripts/check-server-build.sh` checks the libraries it needs.
+it that way, and `scripts/check-server-build.sh` checks the libraries it needs. The gate also builds the gateway's
+container image and runs it, which needs Docker or Podman, and `curl`.
 
 ```sh
 mise run setup   # install the toolchain, the cargo tools and deno, enable the repository's git hooks
