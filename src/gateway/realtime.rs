@@ -143,7 +143,7 @@ impl Realtime {
         }
         let from = std::mem::replace(&mut self.heard, self.samples.len());
         Some((
-            format!("item_{}", self.items + 1),
+            item_id(self.items + 1),
             self.samples.get(from..).unwrap_or_default(),
         ))
     }
@@ -281,7 +281,7 @@ impl Realtime {
         }
         self.items += 1;
         Action::Transcribe {
-            item_id: format!("item_{}", self.items),
+            item_id: item_id(self.items),
             recording: Recording {
                 samples: std::mem::take(&mut self.samples),
             },
@@ -307,6 +307,10 @@ impl Realtime {
         self.events += 1;
         format!("event_{}", self.events)
     }
+}
+
+fn item_id(item: u64) -> String {
+    format!("item_{item}")
 }
 
 #[cfg(test)]
