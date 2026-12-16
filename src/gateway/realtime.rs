@@ -305,6 +305,25 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_drops_a_stray_byte_held_from_the_last_append() {
+        let audio: Vec<u8> = [1000i16; 2400]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let mut fresh = Realtime::new();
+        let mut after_stray = Realtime::new();
+
+        fresh.receive(&append(&audio));
+        after_stray.receive(&append(&[1, 2, 3]));
+        committed(&mut after_stray);
+        after_stray.receive(&append(&audio));
+        let (_, samples) = committed(&mut fresh);
+
+        assert!(!samples.is_empty());
+        assert_eq!(committed(&mut after_stray).1, samples);
+    }
+
+    #[test]
     fn an_event_it_cannot_read_answers_an_error() {
         let mut realtime = Realtime::new();
 
