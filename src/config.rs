@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use ureq::http::Uri;
@@ -203,8 +202,6 @@ pub(crate) struct FinalSection {
     api_key_file: Option<PathBuf>,
     #[serde(default = "default_answer_timeout_seconds")]
     answer_timeout_seconds: u64,
-    terms: Option<IgnoredAny>,
-    replacements: Option<IgnoredAny>,
 }
 
 #[derive(Default, Deserialize)]
@@ -325,6 +322,11 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         path: path.to_owned(),
         message,
     };
+    if let Some(field) = moved_to_text(&text) {
+        return Err(invalid(format!(
+            "{field} is no longer read from [final]: move it to [text]"
+        )));
+    }
     let file: File = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
     if file.recording.max_seconds == 0 {
         return Err(invalid(
@@ -388,6 +390,14 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
     })
 }
 
+fn moved_to_text(text: &str) -> Option<&'static str> {
+    let file: toml::Table = text.parse().ok()?;
+    let final_section = file.get("final")?.as_table()?;
+    ["terms", "replacements"]
+        .into_iter()
+        .find(|field| final_section.contains_key(*field))
+}
+
 pub(crate) fn read(path: &Path) -> Result<String, ConfigError> {
     fs::read_to_string(path).map_err(|source| match source.kind() {
         io::ErrorKind::NotFound => ConfigError::Missing(path.to_owned()),
@@ -407,16 +417,6 @@ pub(crate) fn final_server(
         path: path.to_owned(),
         message,
     };
-    for (field, present) in [
-        ("terms", section.terms.is_some()),
-        ("replacements", section.replacements.is_some()),
-    ] {
-        if present {
-            return Err(invalid(format!(
-                "{field} is no longer read from [final]: move it to [text]"
-            )));
-        }
-    }
     if section.answer_timeout_seconds == 0 {
         return Err(invalid(
             "answer_timeout_seconds in [final] must be at least 1".to_owned(),

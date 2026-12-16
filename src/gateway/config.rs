@@ -209,6 +209,24 @@ mod tests {
     }
 
     #[test]
+    fn a_term_list_or_replacement_list_in_final_is_an_unknown_field() {
+        for (field, value) in [
+            ("terms", "[\"Claude Code\"]"),
+            ("replacements", "[{ from = \"Cloud\", to = \"Claude\" }]"),
+        ] {
+            let dir = TempDir::new();
+            let path = write(&dir, &format!("{GATEWAY}{FINAL}{field} = {value}\n"));
+
+            let message = invalid(load(&path));
+
+            assert!(
+                message.contains(&format!("unknown field `{field}`")),
+                "{field}: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn the_final_server_is_required() {
         let dir = TempDir::new();
         let path = write(&dir, GATEWAY);
