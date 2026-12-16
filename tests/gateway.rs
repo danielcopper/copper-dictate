@@ -1008,35 +1008,38 @@ fn the_final_server_gets_no_key_from_the_environment() {
 
 #[test]
 fn a_head_has_one_deadline_however_slowly_its_bytes_come() {
-    assert_one_deadline("deadline-head", "GET /v1/realtime HTTP/1.1\r\nX-Slow: ");
+    assert_one_deadline("deadline-head", "GET /v1/realtime HTTP/1.1\r\nX-Slow: ", "");
 }
 
 #[test]
 fn a_body_has_one_deadline_with_its_head_however_slowly_its_bytes_come() {
     assert_one_deadline(
         "deadline-body",
-        &format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 1000\r\n\r\n"
-        ),
+        "POST /v1/chat/completions HTTP/1.1\r\nX-Slow: ",
+        &format!("\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 1000\r\n\r\n"),
     );
 }
 
-fn assert_one_deadline(name: &str, start: &str) {
+fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, name);
     let started = Instant::now();
     let mut stream = TcpStream::connect(&gateway.address).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
+        .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
     stream.write_all(start.as_bytes()).unwrap();
+    let mut rest = Some(after_5_s);
 
     let closed = loop {
         assert!(
-            started.elapsed() < Duration::from_secs(15),
+            started.elapsed() < Duration::from_secs(20),
             "the gateway still waits for the request"
         );
-        if stream.write_all(b"a").is_err() {
+        let bytes = rest
+            .take_if(|_| started.elapsed() >= Duration::from_secs(5))
+            .map_or(&b"a"[..], str::as_bytes);
+        if stream.write_all(bytes).is_err() {
             break started.elapsed();
         }
         match stream.read(&mut [0; 64]) {
@@ -1044,10 +1047,13 @@ fn assert_one_deadline(name: &str, start: &str) {
             Ok(0) | Err(_) => break started.elapsed(),
             Ok(_) => panic!("an answer to an unfinished request"),
         }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(250));
     };
 
-    assert!(closed >= Duration::from_secs(9), "closed after {closed:?}");
+    assert!(
+        (Duration::from_secs(9)..Duration::from_secs(12)).contains(&closed),
+        "closed after {closed:?}"
+    );
     assert!(
         gateway
             .log_line(|line| line.contains("the request from"))
@@ -1464,6 +1470,36 @@ fn a_body_over_the_bound_is_refused_unread() {
 
     assert_eq!(status, 413, "{error}");
     assert_eq!(error["error"]["code"], "request_too_large", "{error}");
+}
+
+#[test]
+fn a_request_for_another_path_or_without_the_key_is_refused_before_its_body_is_bounded() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "refused-before-body");
+
+    for (request, wanted, code) in [
+        (
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY + 1
+            ),
+            401,
+            "invalid_api_key",
+        ),
+        (
+            format!(
+                "POST /v1/other HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY + 1
+            ),
+            404,
+            "unknown_url",
+        ),
+    ] {
+        let (status, error) = gateway.exchange(request.as_bytes());
+
+        assert_eq!(status, wanted, "{request}: {error}");
+        assert_eq!(error["error"]["code"], code, "{error}");
+    }
 }
 
 #[test]
