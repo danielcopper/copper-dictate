@@ -366,9 +366,10 @@ mod tests {
         assert_eq!(realtime.receive(&append(&pcm(24_000))), Action::None);
         let (first_item, samples) = committed(&mut realtime);
         realtime.receive(&append(&pcm(2400)));
-        let (second_item, _) = committed(&mut realtime);
+        let (second_item, second) = committed(&mut realtime);
 
         assert_eq!(samples.len(), 16_000);
+        assert_eq!(second.len(), 1600);
         assert!(samples.iter().all(|&sample| sample == 8192), "{samples:?}");
         assert_eq!(first_item, "item_1");
         assert_eq!(second_item, "item_2");
