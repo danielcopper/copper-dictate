@@ -33,8 +33,8 @@ fail() {
 "$engine" build --file deploy/gateway/Dockerfile --tag "$image" .
 
 exited=0
-missing=$(timeout 60 "$engine" run --rm --name "$container" "$image" 2>&1) || exited=$?
-if ((exited == 124)); then
+missing=$(timeout --kill-after 10 60 "$engine" run --rm --name "$container" "$image" 2>&1) || exited=$?
+if ((exited == 124 || exited == 137)); then
     fail "the container without a configuration file did not exit within 60 s: $missing"
 fi
 if ((exited == 0)); then

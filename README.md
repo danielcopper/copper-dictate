@@ -642,8 +642,9 @@ request's head and body and the writing of an HTTP answer in `src/gateway/http.r
 fake correction server, and `tests/ci.rs` checks that CI lints and builds with and without the `desktop` feature and
 that the gate lints, builds and tests without it. Beside the crate, `deploy/live-server/` holds the live server's
 reference deployment, which `tests/live_server.rs` tests, and `deploy/gateway/` the gateway's, which
-`tests/gateway_image.rs` tests and `scripts/check-gateway-image.sh` builds and runs as a container with Docker, or
-Podman where Docker is missing (`mise run gateway-image`, CI's `gateway-image` job).
+`tests/gateway_image.rs` tests and `scripts/check-gateway-image.sh` builds and runs as a container
+(`mise run
+gateway-image`, CI's `gateway-image` job).
 
 ## License
 
