@@ -52,10 +52,10 @@ server and answers one `conversation.item.input_audio_transcription.completed` w
 speech, or an `error` event whose reason goes to its log; a commit without audio, audio past `max_seconds` in
 `[recording]` and a `turn_detection` that is not `null` get an `error` event too. With a `[live]` section in
 `gateway.toml`, the gateway follows each item's audio with the desktop's windowed live server at its interval until the
-commit and sends the client the words two windows newly agree on as `conversation.item.input_audio_transcription.delta`
-events, never tentative words, each after the first starting with the space before its first word; a failing live server
-costs the live text and one log line per item. Planned: the live text from a realtime WebSocket server, and the
-gateway's Dictate endpoint and container image.
+commit and sends the client the words newly added to the agreed text as
+`conversation.item.input_audio_transcription.delta` events, never tentative words, each after the first starting with
+the space before its first word; a failing live server costs the live text and one log line per item. Planned: the live
+text from a realtime WebSocket server, and the gateway's Dictate endpoint and container image.
 
 ## Where decisions live
 

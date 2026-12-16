@@ -140,12 +140,12 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   With a `[live]` section that is not `enabled = false`, while a client streams, windows of the speech of its audio
   since its last commit, its pauses shortened, up to `window_ms` of 16 kHz mono WAV each, go about once every
   `interval_ms` to the live endpoint in `gateway.toml` only, with its `model` and no term list, under the same rules,
-  while new speech comes and until the live server has answered for the last of it, never after the commit; the words
-  two windows agree on go back to that client alone as `delta` events. Without the section, or with it turned off, no
-  connection to a live server is opened. Every key comes from its file in `gateway.toml`'s `api_key_file`, never from
-  the environment, and each server's key goes only into its own requests' `Authorization` header. The log on stderr
-  holds the address it listens on, the addresses of refused or broken connections, of a client whose commit held no
-  audio and of one whose audio since its last commit ran past `max_seconds`, why a final text failed, also when its
-  client had left, with up to 1000 characters of the final server's error answer, and, once per item, why the live
-  server failed, with up to 1000 characters of its error answer; no audio, no live text and no final text. A client
-  whose final text failed gets an `error` event without the reason.
+  while new speech comes and until the live server has answered for the last of it, never after the commit; the agreed
+  words go back to that client alone as `delta` events. Without the section, or with it turned off, no connection to a
+  live server is opened. Every key comes from its file in `gateway.toml`'s `api_key_file`, never from the environment,
+  and each server's key goes only into its own requests' `Authorization` header. The log on stderr holds the address it
+  listens on, the addresses of refused or broken connections, of a client whose commit held no audio and of one whose
+  audio since its last commit ran past `max_seconds`, why a final text failed, also when its client had left, with up to
+  1000 characters of the final server's error answer, and, once per item, why the live server failed, with up to 1000
+  characters of its error answer; no audio, no live text and no final text. A client whose final text failed gets an
+  `error` event without the reason.

@@ -77,8 +77,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 - **A gateway for other clients** — `copper-dictate gateway` runs on a server and speaks OpenAI's realtime transcription
   WebSocket as Dictate on Android does: it takes the audio a client streams, and at its commit trims the recording to
   its speech, sends it with the vocabulary prompt to the final server and answers with the final text, or with an empty
-  text when the recording holds no speech; with a live server configured, it sends the client the words two windows of
-  its speech newly agree on while it streams; only clients with the gateway's own key get in (see [Gateway](#gateway))
+  text when the recording holds no speech; with a live server configured, it sends the client the words newly added to
+  the agreed text while it streams; only clients with the gateway's own key get in (see [Gateway](#gateway))
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -511,7 +511,7 @@ gets the configured model and no language, so it detects the language unless it 
 
 With `[live]`, the gateway follows each item's audio as the client does a dictation's: it sends windows of its speech,
 its pauses shortened, to the live server every `interval_ms` while new speech comes and until the live server has
-answered for the last of it, and sends the client the words two windows newly agree on as a
+answered for the last of it, and sends the client the words newly added to the agreed text (as under Usage) as a
 `conversation.item.input_audio_transcription.delta` with the item's `item_id`. It never sends tentative words, since a
 client such as Dictate appends every delta and cannot take words back; a delta after the first starts with the space
 before its first word, so the deltas add up to the agreed text. The live text of an item ends at its commit: no delta
