@@ -125,8 +125,8 @@ impl Gateway {
         });
     }
 
-    fn handshake(&self, stream: TcpStream, peer: &str) -> Option<WebSocket<Stream>> {
-        let stream = Stream {
+    fn handshake(&self, stream: TcpStream, peer: &str) -> Option<WebSocket<DeadlineStream>> {
+        let stream = DeadlineStream {
             tcp: stream,
             deadline: Some(Instant::now() + HANDSHAKE_TIMEOUT),
         };
@@ -186,12 +186,12 @@ impl Gateway {
 
 /// A deadline for the whole handshake, which a read timeout alone cannot give a peer that
 /// sends a byte now and then.
-struct Stream {
+struct DeadlineStream {
     tcp: TcpStream,
     deadline: Option<Instant>,
 }
 
-impl Read for Stream {
+impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let Some(deadline) = self.deadline else {
             return self.tcp.read(buffer);
@@ -211,7 +211,7 @@ impl Read for Stream {
     }
 }
 
-impl Write for Stream {
+impl Write for DeadlineStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.tcp.write(buffer)
     }
@@ -260,7 +260,7 @@ impl Callback for Handshake<'_> {
 }
 
 fn talk(
-    socket: &mut WebSocket<Stream>,
+    socket: &mut WebSocket<DeadlineStream>,
     peer: &str,
     jobs: &Sender<(String, Recording)>,
     results: &Receiver<(String, Result<String, NotTranscribed>)>,
@@ -313,7 +313,10 @@ fn talk(
     }
 }
 
-fn send(socket: &mut WebSocket<Stream>, event: &ServerEvent) -> Result<(), tungstenite::Error> {
+fn send(
+    socket: &mut WebSocket<DeadlineStream>,
+    event: &ServerEvent,
+) -> Result<(), tungstenite::Error> {
     let text = serde_json::to_string(event).map_err(io::Error::other)?;
     socket.send(Message::text(text))
 }
