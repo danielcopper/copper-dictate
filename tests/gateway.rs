@@ -433,7 +433,6 @@ fn dictate_live(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) -> (V
     }
 }
 
-/// The events that come within `time`.
 fn events_within(socket: &mut WebSocket<TcpStream>, time: Duration) -> Vec<Value> {
     let deadline = Instant::now() + time;
     let mut events = Vec::new();
@@ -562,9 +561,7 @@ fn the_live_server_gets_no_key_from_the_environment() {
     live_dictation(&gateway);
 
     let request = live_server.requests.recv_timeout(WAIT).unwrap();
-    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
-    let head = &head[..head.find("\r\n\r\n").unwrap()];
-    assert!(!head.contains("\r\nauthorization:"), "{head}");
+    assert_no_authorization(&request);
 }
 
 #[test]
@@ -974,9 +971,7 @@ fn the_final_server_gets_no_key_from_the_environment() {
     dictate(&mut socket, &speech_between_silence());
 
     let request = final_server.requests.recv_timeout(WAIT).unwrap();
-    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
-    let head = &head[..head.find("\r\n\r\n").unwrap()];
-    assert!(!head.contains("\r\nauthorization:"), "{head}");
+    assert_no_authorization(&request);
 }
 
 #[test]
@@ -1051,4 +1046,10 @@ fn a_connection_over_the_cap_is_closed_unread_until_one_ends() {
         );
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn assert_no_authorization(request: &[u8]) {
+    let head = String::from_utf8_lossy(request).to_ascii_lowercase();
+    let head = &head[..head.find("\r\n\r\n").unwrap()];
+    assert!(!head.contains("\r\nauthorization:"), "{head}");
 }
