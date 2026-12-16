@@ -319,7 +319,7 @@ mod tests {
         after_stray.receive(&append(&audio));
         let (_, samples) = committed(&mut fresh);
 
-        assert!(!samples.is_empty());
+        assert_ne!(samples, Vec::<i16>::new());
         assert_eq!(committed(&mut after_stray).1, samples);
     }
 
