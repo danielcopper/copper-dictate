@@ -15,8 +15,8 @@ else
     exit 1
 fi
 
-image=copper-dictate-gateway:check
-container=copper-dictate-gateway-check
+image=copper-dictate-gateway-check:$$
+container=copper-dictate-gateway-check-$$
 config=$(mktemp -d)
 cleanup() {
     "$engine" rm --force "$container" >/dev/null 2>&1 || true
@@ -32,7 +32,12 @@ fail() {
 
 "$engine" build --file deploy/gateway/Dockerfile --tag "$image" .
 
-if missing=$("$engine" run --rm --name "$container" "$image" 2>&1); then
+exited=0
+missing=$(timeout 60 "$engine" run --rm --name "$container" "$image" 2>&1) || exited=$?
+if ((exited == 124)); then
+    fail "the container without a configuration file did not exit within 60 s: $missing"
+fi
+if ((exited == 0)); then
     fail "the container started without a configuration file: $missing"
 fi
 if [[ $missing != *"the configuration file /config/gateway.toml does not exist"* ]]; then
