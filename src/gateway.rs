@@ -65,13 +65,12 @@ impl Gateway {
                 let peer = stream
                     .peer_addr()
                     .map_or_else(|_| "an unknown address".to_owned(), |peer| peer.to_string());
-                if open.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                let Some(slot) = Slot::take(&open) else {
                     log::eprint(format_args!(
                         "refused a connection from {peer}: the gateway serves {MAX_CONNECTIONS} connections already"
                     ));
                     continue;
-                }
-                let slot = Slot::take(&open);
+                };
                 let spawned = thread::Builder::new().spawn_scoped(scope, {
                     let peer = peer.clone();
                     move || {
@@ -225,9 +224,12 @@ impl Write for Stream {
 struct Slot<'a>(&'a AtomicUsize);
 
 impl<'a> Slot<'a> {
-    fn take(open: &'a AtomicUsize) -> Self {
-        open.fetch_add(1, Ordering::AcqRel);
-        Self(open)
+    fn take(open: &'a AtomicUsize) -> Option<Self> {
+        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+            (taken < MAX_CONNECTIONS).then_some(taken + 1)
+        })
+        .ok()?;
+        Some(Self(open))
     }
 }
 
