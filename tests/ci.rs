@@ -81,3 +81,34 @@ fn the_gate_lints_builds_and_tests_without_the_desktop_feature() {
         "{server:#?}"
     );
 }
+
+#[test]
+fn ci_builds_the_gateway_image_and_runs_it_as_a_container() {
+    let runs = ci_runs();
+
+    assert!(
+        runs.iter()
+            .any(|run| run == "bash scripts/check-gateway-image.sh"),
+        "{runs:#?}"
+    );
+}
+
+#[test]
+fn the_gateway_image_check_is_part_of_the_gate() {
+    let mise: toml::Table = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/mise.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let tasks = &mise["tasks"];
+    let gate = tasks["gate"]["depends"].as_array().unwrap();
+
+    assert!(
+        gate.iter()
+            .any(|task| task.as_str() == Some("gateway-image")),
+        "{gate:?}"
+    );
+    assert_eq!(
+        tasks["gateway-image"]["run"].as_str(),
+        Some("bash scripts/check-gateway-image.sh")
+    );
+}

@@ -60,8 +60,10 @@ endpoint for Dictate's rewording, both behind the same key; with a `[correction]
 endpoint takes the text between `<text>` and `</text>` at the end of the request's last user message, runs the desktop's
 correction on it with the whole term list and its growing time limit, then the replacement list from `[text]` and the
 filter for a repeated last sentence, and answers a `chat.completion` with the result; a request without that frame, a
-failed or late correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line. Planned:
-the live text from a realtime WebSocket server, and the gateway's container image.
+failed or late correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line.
+`deploy/gateway/` builds the gateway into a container image without the desktop parts and runs it as user 1000 beside
+the live server's reference deployment, on its Compose network, with `gateway.toml` and its key files mounted read-only
+at `/config`. Planned: the live text from a realtime WebSocket server.
 
 ## Where decisions live
 
@@ -85,9 +87,9 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   `core.hooksPath .githooks`; building also needs the ALSA development files and pkg-config: `libasound2-dev` and
   `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font, which README.md's Development names; a build
   without default features, for a server, needs neither) · **Tests** `mise run test` (nextest; unit tests beside the
-  code in `src/`, the binary's tests, CI's and the live server deployment's in `tests/`, the audio the tests read in
-  `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage** `mise run coverage` →
-  `lcov.info`.
+  code in `src/`, the binary's tests, CI's and the live server's and the gateway's deployments' in `tests/`, the audio
+  the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage**
+  `mise run coverage` → `lcov.info`.
 - **Layout** by role, in one binary crate: `src/session.rs` is the core, with what it shares with the gateway (the
   recording and the interfaces of the speech detection, the final server, the correction and the live server) in
   `dictation.rs` and the replacement list and the filter for a repeated last sentence in `text.rs`, both at the top;
@@ -114,7 +116,9 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   crate, which `scripts/check-server-build.sh` checks (`mise run server`, CI's `server` job). A directory's module is
   the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or
   a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live server's reference
-  deployment (Dockerfile, compose file and its start step).
+  deployment (Dockerfile, compose file and its start step) and `deploy/gateway/` the gateway's (Dockerfile and compose
+  file; the image builds from the repository, which `.dockerignore` cuts to what the Dockerfile copies, and
+  `scripts/check-gateway-image.sh` builds and runs it: `mise run gateway-image`, CI's `gateway-image` job).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
