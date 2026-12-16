@@ -1,40 +1,57 @@
 mod audio;
 mod config;
+#[cfg(feature = "desktop")]
 mod daemon;
+mod dictation;
 mod gateway;
 mod log;
+#[cfg(feature = "desktop")]
 mod platform;
 mod servers;
+#[cfg(feature = "desktop")]
 mod session;
 #[cfg(test)]
 mod test_support;
+mod text;
 mod xdg;
 
 use std::ffi::OsString;
+#[cfg(feature = "desktop")]
 use std::io;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
+#[cfg(feature = "desktop")]
 use std::thread;
 
 use clap::{Parser, Subcommand};
 
+#[cfg(feature = "desktop")]
 use crate::audio::kept::{self, KeptFile};
+#[cfg(feature = "desktop")]
 use crate::audio::microphone::Microphone;
 use crate::audio::speech::EarshotDetector;
-use crate::config::{Config, FinalServerConfig, LiveServerConfig, LiveServerKind};
+use crate::config::{FinalServerConfig, LiveServerConfig, LiveServerKind};
+#[cfg(feature = "desktop")]
+use crate::daemon::config::Config;
+#[cfg(feature = "desktop")]
 use crate::daemon::protocol::{self, Request};
+#[cfg(feature = "desktop")]
+use crate::dictation::Correction;
+use crate::dictation::{BoxError, FinalServer, LiveServer, SpeechDetector};
 use crate::gateway::Gateway;
 use crate::gateway::config::GatewayConfig;
 use crate::gateway::dictate::{DictateEndpoint, ModelCorrection};
+#[cfg(feature = "desktop")]
 use crate::platform::SystemPrograms;
 use crate::servers::correction::HttpCorrection;
 use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
 use crate::servers::live_server::WindowedLiveServer;
+#[cfg(feature = "desktop")]
 use crate::session::{
-    AudioSource, BoxError, Copying, Correction, FinalServer, Insertion, KeptRecording, LiveServer,
-    Notifier, Overlay, Parts, Session, SpeechDetector,
+    AudioSource, Copying, Insertion, KeptRecording, Notifier, Overlay, Parts, Session,
 };
 use crate::xdg::Env;
 
@@ -49,17 +66,21 @@ struct Cli {
 enum Command {
     /// Run the daemon that records from the default microphone and inserts the dictation's text at the cursor
     /// on KDE Plasma (Wayland)
+    #[cfg(feature = "desktop")]
     Daemon,
     /// Start a recording, or stop the running one and print its final text
+    #[cfg(feature = "desktop")]
     Toggle {
         /// Do not print the final text; errors and warnings still go to stderr
         #[arg(long)]
         no_print: bool,
     },
     /// Discard the running dictation: its recording, or the final text its transcription returns
+    #[cfg(feature = "desktop")]
     Cancel,
     /// Send the kept recording of the last dictation the final server failed to it again, insert the final text
     /// and print it
+    #[cfg(feature = "desktop")]
     Retry {
         /// Do not print the final text; errors and warnings still go to stderr
         #[arg(long)]
@@ -68,9 +89,11 @@ enum Command {
     /// Set up the shortcuts on KDE Plasma and the start of the daemon with the desktop session: write the desktop
     /// entry and the systemd user unit, both naming this binary, enable and restart the unit, rebuild KDE's
     /// application database, and check that the daemon runs
+    #[cfg(feature = "desktop")]
     InstallDesktop,
     /// Show the overlay of a running dictation on KDE Plasma (Wayland), as the events on standard input
     /// ask; the daemon starts it and writes them
+    #[cfg(feature = "desktop")]
     Overlay,
     /// Serve the final text over OpenAI's realtime transcription WebSocket, and the correction over
     /// an OpenAI-compatible chat completions endpoint, to other clients, such as Dictate on Android,
@@ -87,6 +110,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let env = |name: &str| -> Option<OsString> { std::env::var_os(name) };
     let succeeded = match cli.command {
+        #[cfg(feature = "desktop")]
         Command::Daemon => match run_daemon(&env) {
             Ok(()) => true,
             Err(error) => {
@@ -94,9 +118,13 @@ fn main() -> ExitCode {
                 false
             }
         },
+        #[cfg(feature = "desktop")]
         Command::Toggle { no_print } => send(&env, &Request::Toggle, !no_print),
+        #[cfg(feature = "desktop")]
         Command::Cancel => send(&env, &Request::Cancel, true),
+        #[cfg(feature = "desktop")]
         Command::Retry { no_print } => send(&env, &Request::Retry, !no_print),
+        #[cfg(feature = "desktop")]
         Command::InstallDesktop => match std::env::current_exe() {
             Ok(binary) => platform::install_desktop(
                 &env,
@@ -114,6 +142,7 @@ fn main() -> ExitCode {
                 false
             }
         },
+        #[cfg(feature = "desktop")]
         Command::Overlay => platform::run_overlay(&env),
         Command::Gateway { config } => match run_gateway(&env, config) {
             Ok(()) => true,
@@ -130,6 +159,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn send(env: Env<'_>, request: &Request, print_text: bool) -> bool {
     let mut stdout = io::stdout().lock();
     let mut sink = io::sink();
@@ -143,8 +173,9 @@ fn send(env: Env<'_>, request: &Request, print_text: bool) -> bool {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
-    let config = config::load(&config::path(env)?, env)?;
+    let config = daemon::config::load(&daemon::config::path(env)?, env)?;
     let socket = protocol::socket_path(env)?;
     let listener = daemon::bind(&socket)?;
     let (insertion, copying) = platform::insertion(env, &config.insertion);
@@ -225,6 +256,7 @@ fn live_server(
     }
 }
 
+#[cfg(feature = "desktop")]
 fn session(
     config: Config,
     audio: Box<dyn AudioSource>,
@@ -266,9 +298,97 @@ fn session(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::time::Duration;
 
     use clap::CommandFactory;
+
+    use super::Cli;
+    use crate::test_support::source_files;
+
+    const ROLES: [&str; 5] = ["audio", "daemon", "gateway", "platform", "servers"];
+    const AT_THE_TOP: [&str; 8] = [
+        "config.rs",
+        "dictation.rs",
+        "log.rs",
+        "main.rs",
+        "session.rs",
+        "test_support.rs",
+        "text.rs",
+        "xdg.rs",
+    ];
+
+    #[test]
+    fn only_the_core_the_shared_modules_and_the_roles_sit_at_the_top() {
+        let misplaced: Vec<String> = source_files()
+            .into_keys()
+            .filter(|name| !name.contains('/'))
+            .filter(|name| {
+                !AT_THE_TOP.contains(&name.as_str())
+                    && !ROLES.iter().any(|role| *name == format!("{role}.rs"))
+            })
+            .collect();
+
+        assert!(misplaced.is_empty(), "{misplaced:?}");
+    }
+
+    #[test]
+    fn every_directory_is_a_role() {
+        let unknown: BTreeSet<String> = source_files()
+            .into_keys()
+            .filter_map(|name| Some(name.split_once('/')?.0.to_owned()))
+            .filter(|directory| !ROLES.contains(&directory.as_str()))
+            .collect();
+
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    #[test]
+    fn a_directorys_module_is_the_file_beside_it() {
+        let files = source_files();
+        let misplaced: Vec<&String> = files
+            .keys()
+            .filter(|name| {
+                name.rsplit_once('/').is_some_and(|(directory, file)| {
+                    file == "mod.rs" || !files.contains_key(&format!("{directory}.rs"))
+                })
+            })
+            .collect();
+
+        assert!(misplaced.is_empty(), "{misplaced:?}");
+    }
+
+    #[test]
+    fn only_a_build_with_the_desktop_feature_has_the_desktop_subcommands() {
+        let subcommands: Vec<String> = Cli::command()
+            .get_subcommands()
+            .map(|subcommand| subcommand.get_name().to_owned())
+            .collect();
+
+        let expected: &[&str] = if cfg!(feature = "desktop") {
+            &[
+                "daemon",
+                "toggle",
+                "cancel",
+                "retry",
+                "install-desktop",
+                "overlay",
+                "gateway",
+            ]
+        } else {
+            &["gateway"]
+        };
+        assert_eq!(subcommands, expected);
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[cfg(test)]
+mod daemon_tests {
+    use std::time::Duration;
 
     use std::fs;
     use std::io;
@@ -280,23 +400,22 @@ mod tests {
     use std::sync::mpsc::Receiver;
     use std::thread;
 
-    use super::{Cli, session};
+    use super::session;
     use crate::audio::kept::KeptFile;
-    use crate::config::{self, Config, CorrectionConfig, InsertionConfig, NotificationConfig};
+    use crate::config::CorrectionConfig;
+    use crate::daemon::config::{self, Config, InsertionConfig, NotificationConfig};
     use crate::daemon::overlay::OverlayProcess;
     use crate::daemon::protocol::Request;
     use crate::daemon::{self, client};
+    use crate::dictation::{SPEECH_MARGIN, ServerFailure};
     use crate::platform;
-    use crate::session::{
-        Failure, FinalText, NoText, Outcome, OverlayEvent, Replacement, RetryBy, SPEECH_MARGIN,
-        ServerFailure, Session,
-    };
+    use crate::session::{Failure, FinalText, NoText, Outcome, OverlayEvent, RetryBy, Session};
     use crate::test_support::{
         DETECTION_SLACK, FakeHttpServer, FakeInsertion, FakeKeptRecording, FakeMicrophone,
         FakeNotifier, FakeOverlay, HttpAnswer, Notice, TempDir, Watched, decode,
-        final_server_config, live_server_config, quiet_noise, source_files, speech_clip,
-        wait_until,
+        final_server_config, live_server_config, quiet_noise, speech_clip, wait_until,
     };
+    use crate::text::Replacement;
 
     fn with_fakes(config: Config, microphone: FakeMicrophone) -> Arc<Session> {
         session(
@@ -845,16 +964,6 @@ mod tests {
         assert_eq!(*inserted.lock().unwrap(), ["retried"]);
     }
 
-    const ROLES: [&str; 5] = ["audio", "daemon", "gateway", "platform", "servers"];
-    const AT_THE_TOP: [&str; 6] = [
-        "config.rs",
-        "log.rs",
-        "main.rs",
-        "session.rs",
-        "test_support.rs",
-        "xdg.rs",
-    ];
-
     #[test]
     fn the_daemons_session_stops_at_the_configured_limit_and_sends_to_the_configured_endpoint() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"at the limit"}"#.to_owned())]);
@@ -947,50 +1056,5 @@ mod tests {
         session.toggle();
 
         assert_eq!(session.toggle(), Outcome::Done(Err(NoText::NoSpeech)));
-    }
-
-    #[test]
-    fn only_the_core_the_shared_modules_and_the_roles_sit_at_the_top() {
-        let misplaced: Vec<String> = source_files()
-            .into_keys()
-            .filter(|name| !name.contains('/'))
-            .filter(|name| {
-                !AT_THE_TOP.contains(&name.as_str())
-                    && !ROLES.iter().any(|role| *name == format!("{role}.rs"))
-            })
-            .collect();
-
-        assert!(misplaced.is_empty(), "{misplaced:?}");
-    }
-
-    #[test]
-    fn every_directory_is_a_role() {
-        let unknown: BTreeSet<String> = source_files()
-            .into_keys()
-            .filter_map(|name| Some(name.split_once('/')?.0.to_owned()))
-            .filter(|directory| !ROLES.contains(&directory.as_str()))
-            .collect();
-
-        assert!(unknown.is_empty(), "{unknown:?}");
-    }
-
-    #[test]
-    fn a_directorys_module_is_the_file_beside_it() {
-        let files = source_files();
-        let misplaced: Vec<&String> = files
-            .keys()
-            .filter(|name| {
-                name.rsplit_once('/').is_some_and(|(directory, file)| {
-                    file == "mod.rs" || !files.contains_key(&format!("{directory}.rs"))
-                })
-            })
-            .collect();
-
-        assert!(misplaced.is_empty(), "{misplaced:?}");
-    }
-
-    #[test]
-    fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
     }
 }

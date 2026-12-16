@@ -1,6 +1,6 @@
-use cpal::Sample;
+use dasp_sample::Sample;
 
-use crate::session::Recording;
+use crate::dictation::Recording;
 
 /// Turns a microphone's interleaved samples, at any rate and channel count, into
 /// 16 kHz mono, one chunk at a time.
@@ -61,7 +61,7 @@ fn to_i16(sample: f64) -> i16 {
 mod tests {
     use std::f64::consts::TAU;
 
-    use cpal::Sample;
+    use dasp_sample::Sample;
 
     use super::Resampler;
 

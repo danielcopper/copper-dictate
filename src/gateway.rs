@@ -19,8 +19,8 @@ use tungstenite::http::StatusCode;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use crate::config::ApiKey;
+use crate::dictation::{FinalServer, LiveServer, NotTranscribed, Recording, SpeechDetector};
 use crate::log;
-use crate::session::{FinalServer, LiveServer, NotTranscribed, Recording, SpeechDetector};
 
 use self::dictate::{CHAT_COMPLETIONS_PATH, DictateEndpoint};
 use self::http::{Answer, BodyLength, Head, HeadError, MAX_BODY, MAX_HEAD};
@@ -593,7 +593,7 @@ mod tests {
     use super::live::{Live, LiveItem, Outgoing};
     use super::realtime::{Action, Realtime, ServerEvent};
     use super::received;
-    use crate::session::{LiveRecording, LiveText};
+    use crate::dictation::{LiveRecording, LiveText};
 
     fn append(samples: usize) -> String {
         json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&vec![0; 2 * samples])})

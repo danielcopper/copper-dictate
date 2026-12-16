@@ -8,7 +8,7 @@ use crate::config::{
     self, ApiKey, ConfigError, CorrectionConfig, CorrectionSection, FinalSection,
     FinalServerConfig, LiveSection, LiveServerConfig, RecordingSection, ReplacementEntry,
 };
-use crate::session::Replacement;
+use crate::text::Replacement;
 use crate::xdg::Env;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,8 +101,8 @@ mod tests {
 
     use super::{GatewayConfig, load, path};
     use crate::config::{ApiKey, ConfigError, CorrectionConfig, FinalServerConfig};
-    use crate::session::Replacement;
     use crate::test_support::TempDir;
+    use crate::text::Replacement;
 
     const GATEWAY: &str =
         "[gateway]\nlisten = \"127.0.0.1:8090\"\napi_key_file = \"gateway.key\"\n";

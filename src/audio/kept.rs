@@ -3,8 +3,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::audio::wav;
+use crate::dictation::Recording;
 use crate::log;
-use crate::session::{KeptRecording, Recording};
+use crate::session::KeptRecording;
 use crate::xdg::{self, Env};
 
 const FILE: &str = "failed-recording.wav";
@@ -110,7 +111,8 @@ mod tests {
     use std::path::Path;
 
     use super::{KeptFile, path};
-    use crate::session::{KeptRecording, Recording};
+    use crate::dictation::Recording;
+    use crate::session::KeptRecording;
     use crate::test_support::TempDir;
 
     fn recording(samples: &[i16]) -> Recording {

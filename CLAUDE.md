@@ -60,8 +60,10 @@ endpoint for Dictate's rewording, both behind the same key; with a `[correction]
 endpoint takes the text between `<text>` and `</text>` at the end of the request's last user message, runs the desktop's
 correction on it with the whole term list and its growing time limit, then the replacement list from `[text]` and the
 filter for a repeated last sentence, and answers a `chat.completion` with the result; a request without that frame, a
-failed or late correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line. Planned:
-the live text from a realtime WebSocket server, and the gateway's container image.
+failed or late correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line.
+`deploy/gateway/` builds the gateway into a container image without the desktop parts and runs it as user 1000 beside
+the live server's reference deployment, on its Compose network, with `gateway.toml` and its key files mounted read-only
+at `/config`. Planned: the live text from a realtime WebSocket server.
 
 ## Where decisions live
 
@@ -83,30 +85,40 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
 
 - **Setup** `mise run setup` (the toolchain from `rust-toolchain.toml`, the cargo tools and deno from `mise.toml`, and
   `core.hooksPath .githooks`; building also needs the ALSA development files and pkg-config: `libasound2-dev` and
-  `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font, which README.md's Development names) ·
-  **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests and the live server
-  deployment's in `tests/`, the audio the tests read in `tests/data/`) · **Lint** `mise run lint` (clippy, warnings as
-  errors) · **Coverage** `mise run coverage` → `lcov.info`.
-- **Layout** by role, in one binary crate: `src/session.rs` is the core; `src/audio/` the audio source, the speech
-  detection and the kept recording of a failed dictation; `src/servers/` the server clients (the final server's, which
-  builds its vocabulary prompt in `servers/final_server/vocabulary_prompt.rs`, the correction's in
-  `servers/correction.rs`, and the live server's, which `servers/live_server.rs` puts together from the windows of the
-  recording's speech in `window.rs` and their agreement in `agreement.rs` in `servers/live_server/`); `src/daemon.rs`
-  the daemon, with `daemon/protocol.rs` (the socket path and the one-JSON-message-per-line framing, for the socket and
-  the overlay's standard input), `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and
-  `daemon/overlay.rs` (the overlay process the daemon starts and feeds); `config.rs`, `xdg.rs` and `log.rs` (every log
-  line, which adds the `copper-dictate:` prefix) at the top; `src/gateway.rs` the gateway, with the realtime protocol's
-  events in `gateway/realtime.rs`, an item's audio as the live server follows it and its deltas in `gateway/live.rs`,
-  the Dictate endpoint in `gateway/dictate.rs`, the reading of a request and the writing of an HTTP answer in
-  `gateway/http.rs` and its configuration in `gateway/config.rs`; `src/platform/` the platform parts (today the
-  insertion on KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs`
-  and `remote_desktop.rs` beside it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which
-  `platform/kde_overlay.rs` puts together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in
-  `platform/kde_overlay/`; and the setup of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together
-  from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module
-  is the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary
-  or a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live server's reference
-  deployment (Dockerfile, compose file and its start step).
+  `pkg-config` on Debian and Ubuntu, and the tests fontconfig and a font, which README.md's Development names; a build
+  without default features, for a server, needs neither; the gate also needs Docker or Podman and curl, for the
+  gateway's image) · **Tests** `mise run test` (nextest; unit tests beside the code in `src/`, the binary's tests, CI's
+  and the live server's and the gateway's deployments' in `tests/`, the audio the tests read in `tests/data/`) ·
+  **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage** `mise run coverage` → `lcov.info`.
+- **Layout** by role, in one binary crate: `src/session.rs` is the core, with what it shares with the gateway (the
+  recording and the interfaces of the speech detection, the final server, the correction and the live server) in
+  `dictation.rs` and the replacement list and the filter for a repeated last sentence in `text.rs`, both at the top;
+  `src/audio/` the audio source, the speech detection and the kept recording of a failed dictation; `src/servers/` the
+  server clients (the final server's, which builds its vocabulary prompt in `servers/final_server/vocabulary_prompt.rs`,
+  the correction's in `servers/correction.rs`, and the live server's, which `servers/live_server.rs` puts together from
+  the windows of the recording's speech in `window.rs` and their agreement in `agreement.rs` in `servers/live_server/`);
+  `src/daemon.rs` the daemon, with `daemon/config.rs` (the desktop's configuration file), `daemon/protocol.rs` (the
+  socket path and the one-JSON-message-per-line framing, for the socket and the overlay's standard input),
+  `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and `daemon/overlay.rs` (the overlay process the
+  daemon starts and feeds); `config.rs` (the sections and keys the desktop's and the gateway's configuration share),
+  `xdg.rs` and `log.rs` (every log line, which adds the `copper-dictate:` prefix) at the top; `src/gateway.rs` the
+  gateway, with the realtime protocol's events in `gateway/realtime.rs`, an item's audio as the live server follows it
+  and its deltas in `gateway/live.rs`, the Dictate endpoint in `gateway/dictate.rs`, the reading of a request and the
+  writing of an HTTP answer in `gateway/http.rs` and its configuration in `gateway/config.rs`; `src/platform/` the
+  platform parts (today the insertion on KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`,
+  `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in `notifications.rs`;
+  the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts together from `lines.rs`, `motion.rs`, `scene.rs`,
+  `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on KDE Plasma, which
+  `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in
+  `autostart.rs`). The desktop parts (`session.rs`, `daemon.rs` and `daemon/`, `platform.rs` and `platform/`,
+  `audio/microphone.rs`, `audio/kept.rs`, and the `desktop` modules inside `xdg.rs` and `test_support.rs`) sit behind
+  the `desktop` Cargo feature, on by default; without it the binary has only `gateway` and no ALSA, Wayland or D-Bus
+  crate, which `scripts/check-server-build.sh` checks (`mise run server`, CI's `server` job). A directory's module is
+  the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or
+  a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live server's reference
+  deployment (Dockerfile, compose file and its start step) and `deploy/gateway/` the gateway's (Dockerfile and compose
+  file; the image builds from the repository, which `.dockerignore` cuts to what the Dockerfile copies, and
+  `scripts/check-gateway-image.sh` builds and runs it: `mise run gateway-image`, CI's `gateway-image` job).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
@@ -121,8 +133,9 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
 
 ## Pipeline
 
-- **Gate**: `mise run gate`. **Review checks**: `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`.
-  **Worktree task**: `mise run worktree-new` (a global mise task from the owner's dotfiles, not in this repository).
+- **Gate**: `mise run gate`. **Review checks**: `cargo clippy --all-targets -- -D warnings`,
+  `cargo clippy --all-targets --no-default-features -- -D warnings`, `cargo fmt --check`. **Worktree task**:
+  `mise run worktree-new` (a global mise task from the owner's dotfiles, not in this repository).
 - **Agent rules**:
   - On the Steam Deck, gate steps run one at a time: `mise run --jobs 1 gate`. Never start a second run while one is
     going.

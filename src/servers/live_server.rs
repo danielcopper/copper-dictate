@@ -11,9 +11,9 @@ use ureq::Agent;
 
 use crate::audio::wav;
 use crate::config::LiveServerConfig;
+use crate::dictation::{EndedLive, LiveRecording, LiveServer, LiveText, SpeechDetector};
 use crate::log;
 use crate::servers::{self, AgentTimeouts, PostFailure};
-use crate::session::{EndedLive, LiveRecording, LiveServer, LiveText, SpeechDetector};
 
 use self::agreement::{Agreement, Word};
 use self::window::{Lengths, Speech, Window, seconds};
@@ -43,6 +43,7 @@ pub(crate) struct WindowedLiveServer {
 }
 
 impl WindowedLiveServer {
+    #[cfg(feature = "desktop")]
     pub(crate) fn new(config: LiveServerConfig, detector: Box<dyn SpeechDetector>) -> Self {
         Self::with(config, detector, &TIMEOUTS, Box::new(io::stderr()))
     }
@@ -286,7 +287,7 @@ mod tests {
 
     use super::{TIMEOUTS, WindowedLiveServer};
     use crate::config::LiveServerConfig;
-    use crate::session::{EndedLive, LiveRecording, LiveServer, LiveText, SpeechDetector};
+    use crate::dictation::{EndedLive, LiveRecording, LiveServer, LiveText, SpeechDetector};
     use crate::test_support::{
         FakeHttpServer, FakeSpeechDetector, Log, Request, decode, live_server_config, runs,
     };

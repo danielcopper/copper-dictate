@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::config::CorrectionConfig;
+use crate::dictation::Correction;
 use crate::log;
 use crate::servers::{self, AgentTimeouts, PostFailure};
-use crate::session::Correction;
 
 const INSTRUCTIONS: &str = "You correct the output of a speech recognizer. A user dictated the text; the recognizer may have misheard words.
 Rules:
@@ -63,6 +63,7 @@ struct AnswerMessage {
 }
 
 impl HttpCorrection {
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn new(config: CorrectionConfig, terms: Vec<String>) -> Self {
         Self::with(config, terms, Box::new(io::stderr()))
     }
@@ -212,8 +213,8 @@ mod tests {
 
     use super::{HttpCorrection, INSTRUCTIONS, failure_reason, time_limit};
     use crate::config::{ApiKey, CorrectionConfig};
+    use crate::dictation::Correction;
     use crate::servers::PostFailure;
-    use crate::session::Correction;
     use crate::test_support::{FakeHttpServer, HttpAnswer, Log};
 
     fn config(url: &str, timeout: Duration) -> CorrectionConfig {

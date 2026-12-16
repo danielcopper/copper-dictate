@@ -158,4 +158,8 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   item the live server failed on, the item's id and why, with up to 1000 characters of its error answer, and the address
   of a client whose correction failed and why, with up to 1000 characters of the correction server's error answer; no
   audio, no live text, no final text and no text sent for correction. A client whose final text failed gets an `error`
-  event without the reason, and one whose correction failed an error answer without it.
+  event without the reason, and one whose correction failed an error answer without it. The reference deployment in
+  `deploy/gateway/` runs it in a container as user 1000, not as root, with `gateway.toml` and its key files mounted
+  read-only from the directory `config/` beside its compose file, which Git ignores; the image holds no configuration
+  and no key, and the container publishes the gateway's port on `127.0.0.1` only unless `GATEWAY_ADDRESS` names another
+  address.
