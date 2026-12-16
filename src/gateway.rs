@@ -1,4 +1,6 @@
 pub(crate) mod config;
+pub(crate) mod dictate;
+mod http;
 mod live;
 mod realtime;
 
@@ -21,15 +23,18 @@ use crate::config::ApiKey;
 use crate::log;
 use crate::session::{FinalServer, LiveServer, NotTranscribed, Recording, SpeechDetector};
 
+use self::dictate::{CHAT_COMPLETIONS_PATH, DictateEndpoint};
+use self::http::{Answer, BodyLength, Head, HeadError, MAX_BODY, MAX_HEAD};
 use self::live::{Live, LiveItem, Outgoing};
 use self::realtime::{Action, Realtime, ServerEvent};
 
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
+/// How long a request may take to come, its body included, and a WebSocket's handshake to end.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounds the threads and sockets the gateway holds: one thread per handshake, two per connection
-/// after it, three with a live server. A peer without the key can still hold every slot, one
-/// handshake deadline at a time.
+/// Bounds the threads and sockets the gateway holds: one thread per request or handshake, two per
+/// WebSocket after it, three with a live server. A peer without the key can still hold every
+/// slot, one handshake deadline at a time.
 const MAX_CONNECTIONS: usize = 64;
 /// How long a read waits for the client before the connection looks for a delta or a finished
 /// final text.
@@ -53,6 +58,7 @@ pub(crate) struct Gateway {
     live_server: Option<Box<dyn LiveServer>>,
     speech_detector: Box<dyn SpeechDetector>,
     max_recording: Duration,
+    dictate: DictateEndpoint,
 }
 
 impl Gateway {
@@ -62,6 +68,7 @@ impl Gateway {
         live_server: Option<Box<dyn LiveServer>>,
         speech_detector: Box<dyn SpeechDetector>,
         max_recording: Duration,
+        dictate: DictateEndpoint,
     ) -> Self {
         Self {
             key,
@@ -69,6 +76,7 @@ impl Gateway {
             live_server,
             speech_detector,
             max_recording,
+            dictate,
         }
     }
 
@@ -110,6 +118,135 @@ impl Gateway {
     }
 
     fn connection(&self, stream: TcpStream, peer: &str) {
+        let mut stream = DeadlineStream {
+            tcp: stream,
+            deadline: Some(Instant::now() + HANDSHAKE_TIMEOUT),
+            read_ahead: Vec::new(),
+        };
+        let head = match http::read_head(&mut stream) {
+            Ok(head) => head,
+            Err(HeadError::Io(error)) => {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    log::eprint(format_args!(
+                        "the handshake with {peer} did not end within {} seconds",
+                        HANDSHAKE_TIMEOUT.as_secs()
+                    ));
+                } else {
+                    log::eprint(format_args!("the handshake with {peer} failed: {error}"));
+                }
+                return;
+            }
+            Err(HeadError::TooLarge) => {
+                refuse(
+                    &mut stream,
+                    peer,
+                    &format!("its head is longer than {MAX_HEAD} bytes or has too many headers"),
+                    &Answer::error(
+                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        "invalid_request_error",
+                        "request_head_too_large",
+                        "the request's head is too large",
+                    ),
+                );
+                return;
+            }
+            Err(HeadError::Malformed(reason)) => {
+                refuse(
+                    &mut stream,
+                    peer,
+                    &format!("it is no HTTP request: {reason}"),
+                    &Answer::error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_request",
+                        "the gateway reads HTTP/1.1 requests only",
+                    ),
+                );
+                return;
+            }
+        };
+        if head.upgrade {
+            stream.read_ahead = head.read;
+            self.realtime(stream, peer);
+        } else if let Some(answer) = self.request(&mut stream, peer, &head)
+            && let Err(error) = http::write_answer(&mut stream, &answer)
+        {
+            log::eprint(format_args!("cannot answer {peer}: {error}"));
+        }
+    }
+
+    /// The answer to a request that is not a WebSocket upgrade; `None` when it did not come whole.
+    fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head) -> Option<Answer> {
+        let length = match head.body {
+            BodyLength::Bytes(length) if length <= MAX_BODY => length,
+            BodyLength::Bytes(length) => {
+                log::eprint(format_args!(
+                    "refused a request from {peer}: its body of {length} bytes is longer than {MAX_BODY}"
+                ));
+                return Some(Answer::error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request_error",
+                    "request_too_large",
+                    &format!("the gateway reads a body of at most {MAX_BODY} bytes"),
+                ));
+            }
+            BodyLength::Unknown => {
+                log::eprint(format_args!(
+                    "refused a request from {peer}: its body has a transfer coding"
+                ));
+                return Some(Answer::error(
+                    StatusCode::LENGTH_REQUIRED,
+                    "invalid_request_error",
+                    "length_required",
+                    "the gateway reads a body with a Content-Length and no transfer coding",
+                ));
+            }
+        };
+        let body = match http::read_body(stream, head, length) {
+            Ok(body) => body,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                log::eprint(format_args!(
+                    "the request from {peer} did not end within {} seconds",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ));
+                return None;
+            }
+            Err(error) => {
+                log::eprint(format_args!("the request from {peer} broke: {error}"));
+                return None;
+            }
+        };
+        if head.method != "POST" || head.path != CHAT_COMPLETIONS_PATH {
+            let reason = format!("the gateway serves no {} {}", head.method, head.path);
+            log::eprint(format_args!("refused a request from {peer}: {reason}"));
+            return Some(Answer::error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "unknown_url",
+                &format!(
+                    "{reason}: it serves POST {CHAT_COMPLETIONS_PATH} and a WebSocket at {REALTIME_PATH}"
+                ),
+            ));
+        }
+        if !head
+            .authorization
+            .as_deref()
+            .is_some_and(|value| self.key.authorizes(value))
+        {
+            log::eprint(format_args!(
+                "refused a request from {peer}: it carries no valid gateway key"
+            ));
+            return Some(Answer::error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_request_error",
+                "invalid_api_key",
+                "the request carries no valid gateway key",
+            ));
+        }
+        Some(self.dictate.answer(&body, peer))
+    }
+
+    fn realtime(&self, stream: DeadlineStream, peer: &str) {
         let Some(mut socket) = self.handshake(stream, peer) else {
             return;
         };
@@ -189,11 +326,7 @@ impl Gateway {
         });
     }
 
-    fn handshake(&self, stream: TcpStream, peer: &str) -> Option<WebSocket<DeadlineStream>> {
-        let stream = DeadlineStream {
-            tcp: stream,
-            deadline: Some(Instant::now() + HANDSHAKE_TIMEOUT),
-        };
+    fn handshake(&self, stream: DeadlineStream, peer: &str) -> Option<WebSocket<DeadlineStream>> {
         let handshake = Handshake {
             gateway: self,
             peer,
@@ -248,15 +381,23 @@ impl Gateway {
     }
 }
 
-/// A deadline for the whole handshake, which a read timeout alone cannot give a peer that
-/// sends a byte now and then.
+/// A deadline for the whole request or handshake, which a read timeout alone cannot give a peer
+/// that sends a byte now and then.
 struct DeadlineStream {
     tcp: TcpStream,
     deadline: Option<Instant>,
+    /// Read before the WebSocket handshake took the stream over, so read again first.
+    read_ahead: Vec<u8>,
 }
 
 impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !self.read_ahead.is_empty() {
+            let count = buffer.len().min(self.read_ahead.len());
+            buffer[..count].copy_from_slice(&self.read_ahead[..count]);
+            self.read_ahead.drain(..count);
+            return Ok(count);
+        }
         let Some(deadline) = self.deadline else {
             return self.tcp.read(buffer);
         };
@@ -320,6 +461,13 @@ impl Callback for Handshake<'_> {
         let mut refusal = ErrorResponse::new(Some(reason.to_owned()));
         *refusal.status_mut() = status;
         Err(refusal)
+    }
+}
+
+fn refuse(stream: &mut DeadlineStream, peer: &str, reason: &str, answer: &Answer) {
+    log::eprint(format_args!("refused a request from {peer}: {reason}"));
+    if let Err(error) = http::write_answer(stream, answer) {
+        log::eprint(format_args!("cannot answer {peer}: {error}"));
     }
 }
 

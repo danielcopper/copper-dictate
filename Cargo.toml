@@ -14,6 +14,7 @@ cpal = "0.18"
 data-encoding = "2"
 earshot = "2"
 futures-core = "0.3"
+httparse = "1"
 reis = "0.7"
 rustix = { version = "1", features = ["event", "time"] }
 # ring, not aws-lc-rs: aws-lc-sys carries the OpenSSL licence, which deny.toml rejects.

@@ -77,6 +77,12 @@ copper-dictate's server that offers the client's orchestration of the existing s
 on Android, over a protocol they already speak; `copper-dictate gateway` runs it. It serves no model of its own.\
 _Avoid_: proxy, relay
 
+**Dictate endpoint**:\
+The gateway's OpenAI-compatible chat completions endpoint for Dictate's rewording: it takes the text between the
+`<text>` and `</text>` tags of Dictate's request, runs the correction, the replacement list and the filter for a
+repeated last sentence on it, and answers the result. It works only with that frame of Dictate's requests.\
+_Avoid_: rewording proxy, adapter
+
 ### Client
 
 **Core**:\

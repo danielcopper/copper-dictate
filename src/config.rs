@@ -213,7 +213,7 @@ struct TextSection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CorrectionSection {
+pub(crate) struct CorrectionSection {
     #[serde(default = "default_enabled")]
     enabled: bool,
     endpoint: String,
@@ -272,7 +272,7 @@ fn default_live_settled_after_ms() -> u64 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReplacementEntry {
+pub(crate) struct ReplacementEntry {
     from: String,
     to: String,
 }
@@ -354,20 +354,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
     };
 
     let terms = terms(&file.text.terms).map_err(invalid)?;
-    let replacements = file
-        .text
-        .replacements
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            Replacement::new(&entry.from, &entry.to).ok_or_else(|| {
-                invalid(format!(
-                    "from in entry {} of replacements in [text] must not be empty",
-                    index + 1
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let replacements = replacements(&file.text.replacements).map_err(invalid)?;
 
     Ok(Config {
         final_server,
@@ -439,7 +426,7 @@ pub(crate) fn final_server(
     })
 }
 
-fn correction(
+pub(crate) fn correction(
     section: CorrectionSection,
     path: &Path,
     env: Env<'_>,
@@ -557,6 +544,21 @@ pub(crate) fn terms(terms: &[String]) -> Result<Vec<String>, String> {
             } else {
                 Ok(term.to_owned())
             }
+        })
+        .collect()
+}
+
+pub(crate) fn replacements(entries: &[ReplacementEntry]) -> Result<Vec<Replacement>, String> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            Replacement::new(&entry.from, &entry.to).ok_or_else(|| {
+                format!(
+                    "from in entry {} of replacements in [text] must not be empty",
+                    index + 1
+                )
+            })
         })
         .collect()
 }

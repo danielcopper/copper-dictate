@@ -26,7 +26,8 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 > shows it in full instead of as "[Pasted text #N]". When the transcription server fails, a desktop notification says
 > why and the recording is kept for a retry. On a server, `copper-dictate gateway` serves the same final text to other
 > clients, such as Dictate on Android, over OpenAI's realtime transcription WebSocket, and, with a live server
-> configured, the agreed live text while they speak. A realtime WebSocket live server is planned.
+> configured, the agreed live text while they speak; with a correction configured, Dictate's rewording gets the text
+> corrected, with the term list and the replacement list. A realtime WebSocket live server is planned.
 
 ---
 
@@ -78,7 +79,9 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   WebSocket as Dictate on Android does: it takes the audio a client streams, and at its commit trims the recording to
   its speech, sends it with the vocabulary prompt to the final server and answers with the final text, or with an empty
   text when the recording holds no speech; with a live server configured, it sends the client the words newly added to
-  the agreed text while it streams; only clients with the gateway's own key get in (see [Gateway](#gateway))
+  the agreed text while it streams; with a correction configured, its Dictate endpoint, an OpenAI-compatible chat
+  completions endpoint for Dictate's rewording, runs the correction, the replacement list and the filter for a repeated
+  last sentence on the text Dictate sends; only clients with the gateway's own key get in (see [Gateway](#gateway))
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -90,8 +93,7 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 - **A realtime live server** — the live preview from a realtime WebSocket server that streams text, beside the windowed
   one that works today
 - **Overlays for other desktops** — behind the same protocol as the KDE Plasma one
-- **More of the client in the gateway** — the correction, the replacement list and the filter for a repeated last
-  sentence through an endpoint for Dictate's rewording, and a container image released with copper-dictate
+- **A container image for the gateway** — released with copper-dictate
 
 ## Usage
 
@@ -451,7 +453,7 @@ the containers of both services and the downloaded model. NeMo-Speech.cpp's lice
 
 ## Gateway
 
-`copper-dictate gateway` offers the final text and the live text to other clients, such as
+`copper-dictate gateway` offers the final text, the live text and the correction to other clients, such as
 [Dictate](https://github.com/DevEmperor/DictateKeyboard) on Android, on a server beside your transcription server. It
 reads `gateway.toml` in copper-dictate's configuration directory (`$XDG_CONFIG_HOME/copper-dictate/`,
 `~/.config/copper-dictate/` when the variable is unset), or the file `--config` names:
@@ -478,37 +480,44 @@ model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out
 # enabled = true # false turns the live text off and keeps the section; true when left out
 
+# [correction] # the Dictate endpoint's language model; without this section the endpoint answers 501
+# endpoint = "http://litellm.lan:4000/v1/chat/completions"
+# model = "claude-haiku"
+# api_key_file = "correction.key"
+# timeout_ms = 3000 # as in the client's [correction]; 3000 when left out
+# enabled = true # false turns the correction off and keeps the section; true when left out
+
 [text]
-# terms = ["Claude Code", "copper-dictate"] # the term list the vocabulary prompt is built from
+# terms = ["Claude Code", "copper-dictate"] # the term list for the vocabulary prompt and the correction
+# replacements = [{ from = "Cloud Code", to = "Claude Code" }] # the replacement list for the Dictate endpoint
 
 [recording]
 # max_seconds = 900 # the most audio one commit may hold; 15 minutes when left out
 ```
 
 A relative key file counts from the configuration file's directory. The gateway reads every key from its file, none from
-the environment; without `api_key_file` in `[final]` or `[live]`, that server's requests carry no key. `[live]` takes
-the settings of the client's, with the same rules (see [Usage](#usage)). A missing or invalid key file, an address
-without a port, a `max_seconds` under 1 or an invalid `[live]` stops the gateway at start. SIGTERM, which `docker stop`
-and systemd send, stops it with a line in its log and exit status 0; a dictation still open then ends without its final
-text.
+the environment; without `api_key_file` in `[final]`, `[live]` or `[correction]`, that server's requests carry no key.
+`[live]`, `[correction]` and `replacements` take the settings of the client's, with the same rules (see
+[Usage](#usage)). A missing or invalid key file, an address without a port, a `max_seconds` under 1, an empty `from` or
+an invalid `[live]` or `[correction]` stops the gateway at start. SIGTERM, which `docker stop` and systemd send, stops
+it with a line in its log and exit status 0; a dictation still open then ends without its final text.
 
 A client connects to `ws://<host>:<port>/v1/realtime`, the path OpenAI's realtime API uses (Dictate derives it from the
 base URL `http://<host>:<port>/v1`), with the gateway's key in the `Authorization` header; a request without it, or with
-another key, gets `401`, one to another path `404`, and a request that is not a WebSocket upgrade is closed without an
-answer. The gateway speaks plain `ws://`: put a reverse proxy in front of it for TLS. It reads the events Dictate sends:
-a `session.update` whose audio format, when it names one, is `audio/pcm` at 24 kHz, the audio as base64
-`input_audio_buffer.append`, and an `input_audio_buffer.commit` when the client stops. At the commit, it trims the audio
-since the last commit to its speech, sends it as 16 kHz mono WAV with the vocabulary prompt to the final server, and
-answers with one `conversation.item.input_audio_transcription.completed` that holds the final text, once the final
-server has answered. A recording without speech gets an empty text and sends nothing to the final server. When the final
-server fails, the client gets an `error` event and the gateway's log, on stderr, says why. A commit without audio since
-the last one gets an `error` event (`input_audio_buffer_commit_empty`) and a line in the log, not an empty text. Audio
-since the last commit longer than `max_seconds` gets one `error` event and a line in the log: the gateway discards it
-and the rest of that audio up to the next commit, which then gets no answer, and the next item gets a new `item_id`. The
-gateway does no turn detection of its own, so a `session.update` whose `turn_detection` is not `null` gets an `error`
-event. Another audio format, another event or a binary frame also gets an `error` event. The model and language a client
-names are not used: the final server gets the configured model and no language, so it detects the language unless it has
-a default of its own.
+another key, gets `401`, and one to another path `404`. The gateway speaks plain `ws://`: put a reverse proxy in front
+of it for TLS. It reads the events Dictate sends: a `session.update` whose audio format, when it names one, is
+`audio/pcm` at 24 kHz, the audio as base64 `input_audio_buffer.append`, and an `input_audio_buffer.commit` when the
+client stops. At the commit, it trims the audio since the last commit to its speech, sends it as 16 kHz mono WAV with
+the vocabulary prompt to the final server, and answers with one `conversation.item.input_audio_transcription.completed`
+that holds the final text, once the final server has answered. A recording without speech gets an empty text and sends
+nothing to the final server. When the final server fails, the client gets an `error` event and the gateway's log, on
+stderr, says why. A commit without audio since the last one gets an `error` event (`input_audio_buffer_commit_empty`)
+and a line in the log, not an empty text. Audio since the last commit longer than `max_seconds` gets one `error` event
+and a line in the log: the gateway discards it and the rest of that audio up to the next commit, which then gets no
+answer, and the next item gets a new `item_id`. The gateway does no turn detection of its own, so a `session.update`
+whose `turn_detection` is not `null` gets an `error` event. Another audio format, another event or a binary frame also
+gets an `error` event. The model and language a client names are not used: the final server gets the configured model
+and no language, so it detects the language unless it has a default of its own.
 
 With `[live]`, the gateway follows each item's audio as the client does a dictation's: it sends windows of its speech,
 its pauses shortened, to the live server every `interval_ms` while new speech comes and until the live server has
@@ -518,6 +527,22 @@ client such as Dictate appends every delta and cannot take words back; a delta a
 before its first word, so the deltas add up to the agreed text. The live text of an item ends at its commit: no delta
 follows its `completed`, whose final text replaces the live text. A failing live server costs the live text, not the
 final text, and one line per item in the log at the item's end, with the client's address.
+
+With `[correction]`, the gateway serves the Dictate endpoint for Dictate's rewording at `POST /v1/chat/completions` on
+the same port and behind the same key: point Dictate's rewording provider at the base URL `http://<host>:<port>/v1` with
+the gateway's key, and let a prompt run after each dictation (an auto-apply prompt). Turn off Dictate's auto-formatting,
+its custom words and its mappings, so that the term list and the replacement list come from `gateway.toml` alone. The
+endpoint reads the Chat Completions request Dictate sends and takes the text between `<text>` and `</text>` at the end
+of its last user message; the rest of Dictate's prompt is not used. The correction gets that text with copper-dictate's
+instructions and the whole term list, as the client's does, with the same time limit, and the replacement list, then the
+filter for a repeated last sentence, run on what it returns. The answer is a `chat.completion` whose one choice holds
+the result as the assistant's message. A request without that frame gets `400`, and a correction that fails or runs past
+its time limit `502`, each with an error in OpenAI's shape and the reason in the gateway's log; Dictate then keeps the
+text it sent and says it was not corrected, and the replacement list does not run on it. Without `[correction]`, or with
+it turned off, the endpoint answers `501` and the log says the correction is not configured. A request without the
+gateway's key gets `401`; one whose body is over 1 MiB `413`, one with a transfer coding instead of a `Content-Length`
+`411`, one with a head over 16 KiB `431`, one that is not HTTP `400`, and any other request that is not a WebSocket
+upgrade `404`. A request has 10 seconds to come whole, its body included.
 
 ## Development
 
@@ -544,10 +569,11 @@ the socket protocol it shares with `toggle`, `cancel` and `retry`, and the frami
 `src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the overlay process it starts
 and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines
 (`log.rs`) sit at the top, and `src/gateway.rs` is the gateway, with the realtime protocol's events in
-`src/gateway/realtime.rs`, the audio of an item as the live server follows it and its deltas in `src/gateway/live.rs`
-and its configuration in `src/gateway/config.rs`; `tests/gateway.rs` runs it as a process against a fake final server
-and a fake live server. Beside the crate, `deploy/live-server/` holds the live server's reference deployment, which
-`tests/live_server.rs` tests.
+`src/gateway/realtime.rs`, the audio of an item as the live server follows it and its deltas in `src/gateway/live.rs`,
+the Dictate endpoint in `src/gateway/dictate.rs`, the reading of a request's head and body and the writing of an HTTP
+answer in `src/gateway/http.rs` and its configuration in `src/gateway/config.rs`; `tests/gateway.rs` runs it as a
+process against a fake final server, a fake live server and a fake correction server. Beside the crate,
+`deploy/live-server/` holds the live server's reference deployment, which `tests/live_server.rs` tests.
 
 ## License
 

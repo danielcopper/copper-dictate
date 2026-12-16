@@ -54,8 +54,14 @@ speech, or an `error` event whose reason goes to its log; a commit without audio
 `gateway.toml`, the gateway follows each item's audio with the desktop's windowed live server at its interval until the
 commit and sends the client the words newly added to the agreed text as
 `conversation.item.input_audio_transcription.delta` events, never tentative words, each after the first starting with
-the space before its first word; a failing live server costs the live text and one log line per item. Planned: the live
-text from a realtime WebSocket server, and the gateway's Dictate endpoint and container image.
+the space before its first word; a failing live server costs the live text and one log line per item. With a
+`[correction]` section in `gateway.toml`, the gateway reads each request's head, routes a WebSocket upgrade to the
+realtime path and serves `POST /v1/chat/completions`, behind the same key, as the Dictate endpoint for Dictate's
+rewording: it takes the text between `<text>` and `</text>` at the end of the request's last user message, runs the
+desktop's correction on it with the whole term list and its growing time limit, then the replacement list from `[text]`
+and the filter for a repeated last sentence, and answers a `chat.completion` with the result; a request without that
+frame, a failed or late correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line.
+Planned: the live text from a realtime WebSocket server, and the gateway's container image.
 
 ## Where decisions live
 
@@ -90,16 +96,17 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   the overlay's standard input), `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and
   `daemon/overlay.rs` (the overlay process the daemon starts and feeds); `config.rs`, `xdg.rs` and `log.rs` (every log
   line, which adds the `copper-dictate:` prefix) at the top; `src/gateway.rs` the gateway, with the realtime protocol's
-  events in `gateway/realtime.rs`, an item's audio as the live server follows it and its deltas in `gateway/live.rs` and
-  its configuration in `gateway/config.rs`; `src/platform/` the platform parts (today the insertion on KDE Plasma, which
-  `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside
-  it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts
-  together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup
-  of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in
-  `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module is the file beside it (`audio.rs`
-  next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or a test under `tests/` needs
-  the modules. Beside the crate, `deploy/live-server/` is the live server's reference deployment (Dockerfile, compose
-  file and its start step).
+  events in `gateway/realtime.rs`, an item's audio as the live server follows it and its deltas in `gateway/live.rs`,
+  the Dictate endpoint in `gateway/dictate.rs`, the reading of a request and the writing of an HTTP answer in
+  `gateway/http.rs` and its configuration in `gateway/config.rs`; `src/platform/` the platform parts (today the
+  insertion on KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs`
+  and `remote_desktop.rs` beside it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which
+  `platform/kde_overlay.rs` puts together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in
+  `platform/kde_overlay/`; and the setup of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together
+  from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module
+  is the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary
+  or a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live server's reference
+  deployment (Dockerfile, compose file and its start step).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or

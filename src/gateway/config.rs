@@ -5,9 +5,10 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::config::{
-    self, ApiKey, ConfigError, FinalSection, FinalServerConfig, LiveSection, LiveServerConfig,
-    RecordingSection,
+    self, ApiKey, ConfigError, CorrectionConfig, CorrectionSection, FinalSection,
+    FinalServerConfig, LiveSection, LiveServerConfig, RecordingSection, ReplacementEntry,
 };
+use crate::session::Replacement;
 use crate::xdg::Env;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +19,10 @@ pub(crate) struct GatewayConfig {
     pub(crate) final_server: FinalServerConfig,
     /// `None` without a `[live]` section or with one turned off.
     pub(crate) live_server: Option<LiveServerConfig>,
+    /// `None` without a `[correction]` section or with one turned off.
+    pub(crate) correction: Option<CorrectionConfig>,
     pub(crate) terms: Vec<String>,
+    pub(crate) replacements: Vec<Replacement>,
     /// The most audio one item may hold.
     pub(crate) max_recording: Duration,
 }
@@ -31,6 +35,7 @@ struct File {
     final_server: FinalSection,
     #[serde(rename = "live")]
     live_server: Option<LiveSection>,
+    correction: Option<CorrectionSection>,
     #[serde(default)]
     text: TextSection,
     #[serde(default)]
@@ -48,6 +53,7 @@ struct GatewaySection {
 #[serde(default, deny_unknown_fields)]
 struct TextSection {
     terms: Vec<String>,
+    replacements: Vec<ReplacementEntry>,
 }
 
 pub(crate) fn path(env: Env<'_>) -> Result<PathBuf, ConfigError> {
@@ -76,7 +82,12 @@ pub(crate) fn load(path: &Path) -> Result<GatewayConfig, ConfigError> {
             Some(live) => config::live_server(live, path, &|_| None)?,
             None => None,
         },
+        correction: match file.correction {
+            Some(section) => config::correction(section, path, &|_| None)?,
+            None => None,
+        },
         terms: config::terms(&file.text.terms).map_err(invalid)?,
+        replacements: config::replacements(&file.text.replacements).map_err(invalid)?,
         max_recording: config::recording_limit(&file.recording).map_err(invalid)?,
     })
 }
@@ -89,7 +100,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{GatewayConfig, load, path};
-    use crate::config::{ApiKey, ConfigError, FinalServerConfig};
+    use crate::config::{ApiKey, ConfigError, CorrectionConfig, FinalServerConfig};
+    use crate::session::Replacement;
     use crate::test_support::TempDir;
 
     const GATEWAY: &str =
@@ -147,7 +159,9 @@ mod tests {
                     answer_timeout: Duration::from_secs(30),
                 },
                 live_server: None,
+                correction: None,
                 terms: vec!["Claude Code".to_owned(), "Parakeet".to_owned()],
+                replacements: Vec::new(),
                 max_recording: Duration::from_mins(15),
             }
         );
@@ -224,6 +238,68 @@ mod tests {
         assert_eq!(
             invalid(load(&path)),
             "listen in [gateway] must be an IP address and port such as \"0.0.0.0:8090\", not \"localhost\""
+        );
+    }
+
+    #[test]
+    fn reads_the_correction_and_the_replacement_list_with_the_correction_key_from_its_file() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("correction.key"), "sk-correction\n").unwrap();
+        let path = write(
+            &dir,
+            &format!(
+                "{GATEWAY}{FINAL}[text]\nreplacements = [{{ from = \"Cloud Code\", to = \"Claude Code\" }}]\n\
+                 [correction]\nendpoint = \"http://llm:4000/v1/chat/completions\"\nmodel = \"claude-haiku\"\n\
+                 api_key_file = \"correction.key\"\ntimeout_ms = 2500\n"
+            ),
+        );
+
+        let config = load(&path).unwrap();
+
+        assert_eq!(
+            config.correction,
+            Some(CorrectionConfig {
+                endpoint: "http://llm:4000/v1/chat/completions".parse().unwrap(),
+                model: "claude-haiku".to_owned(),
+                api_key: Some(ApiKey::parse(b"sk-correction").unwrap()),
+                timeout: Duration::from_millis(2500),
+            })
+        );
+        assert_eq!(
+            config.replacements,
+            [Replacement::new("Cloud Code", "Claude Code").unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_correction_turned_off_or_without_a_key_file_has_no_key_and_no_correction() {
+        let dir = TempDir::new();
+        let correction =
+            "[correction]\nendpoint = \"http://llm:4000/v1/chat/completions\"\nmodel = \"m\"\n";
+        let off = write(
+            &dir,
+            &format!("{GATEWAY}{FINAL}{correction}enabled = false\n"),
+        );
+        assert_eq!(load(&off).unwrap().correction, None);
+
+        let without_key = write(&dir, &format!("{GATEWAY}{FINAL}{correction}"));
+        assert_eq!(
+            load(&without_key).unwrap().correction.unwrap().api_key,
+            None
+        );
+    }
+
+    #[test]
+    fn an_empty_replacement_is_refused() {
+        let dir = TempDir::new();
+        let path = write(
+            &dir,
+            &format!("{GATEWAY}{FINAL}[text]\nreplacements = [{{ from = \" \", to = \"x\" }}]\n"),
+        );
+
+        assert_eq!(
+            invalid(load(&path)),
+            "from in entry 1 of replacements in [text] must not be empty"
         );
     }
 

@@ -27,6 +27,7 @@ use crate::config::{Config, FinalServerConfig, LiveServerConfig, LiveServerKind}
 use crate::daemon::protocol::{self, Request};
 use crate::gateway::Gateway;
 use crate::gateway::config::GatewayConfig;
+use crate::gateway::dictate::{DictateEndpoint, ModelCorrection};
 use crate::platform::SystemPrograms;
 use crate::servers::correction::HttpCorrection;
 use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
@@ -71,8 +72,9 @@ enum Command {
     /// Show the overlay of a running dictation on KDE Plasma (Wayland), as the events on standard input
     /// ask; the daemon starts it and writes them
     Overlay,
-    /// Serve the final text over OpenAI's realtime transcription WebSocket to other clients, such as
-    /// Dictate on Android, with the settings in gateway.toml
+    /// Serve the final text over OpenAI's realtime transcription WebSocket, and the correction over
+    /// an OpenAI-compatible chat completions endpoint, to other clients, such as Dictate on Android,
+    /// with the settings in gateway.toml
     Gateway {
         /// The configuration file to read instead of gateway.toml in copper-dictate's configuration
         /// directory
@@ -179,7 +181,9 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
         key,
         final_server: final_server_config,
         live_server: live_server_config,
+        correction,
         terms,
+        replacements,
         max_recording,
     } = gateway::config::load(&path)?;
     gateway::exit_on_sigterm().map_err(|error| format!("cannot handle SIGTERM: {error}"))?;
@@ -191,6 +195,13 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
         live_server_config.map(|config| live_server(config, WindowedLiveServer::unlogged)),
         Box::new(EarshotDetector),
         max_recording,
+        DictateEndpoint::new(
+            correction.map(|correction| ModelCorrection {
+                model: correction.model.clone(),
+                correction: Box::new(HttpCorrection::new(correction, terms.clone())),
+            }),
+            replacements,
+        ),
     );
     log::eprint(format_args!("listening at {}", listener.local_addr()?));
     gateway.serve(&listener);
