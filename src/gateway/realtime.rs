@@ -1,4 +1,3 @@
-use cpal::Sample;
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 
@@ -174,7 +173,7 @@ impl Realtime {
         let mut pcm = Vec::new();
         while let Some(low) = bytes.next() {
             match bytes.next() {
-                Some(high) => pcm.push(i16::from_le_bytes([low, high]).to_sample::<f32>()),
+                Some(high) => pcm.push(f32::from(i16::from_le_bytes([low, high])) / 32_768.0),
                 None => self.odd_byte = Some(low),
             }
         }
