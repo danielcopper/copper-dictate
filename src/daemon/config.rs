@@ -172,7 +172,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{Config, InsertionConfig, NotificationConfig, load, path};
-    use crate::config::{ConfigError, FinalServerConfig};
+    use crate::config::{ApiKey, ConfigError, FinalServerConfig};
     use crate::test_support::TempDir;
     use crate::text::Replacement;
 
@@ -193,6 +193,10 @@ mod tests {
                 .find(|(candidate, _)| candidate == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    fn key(text: &str) -> ApiKey {
+        ApiKey::parse(text.as_bytes()).unwrap()
     }
 
     fn write_config(dir: &TempDir, text: &str) -> PathBuf {
@@ -292,6 +296,12 @@ mod tests {
         model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
     "#;
 
+    const CORRECTION: &str = r#"
+        [correction]
+        endpoint = "http://litellm.lan:4000/v1/chat/completions"
+        model = "claude-haiku"
+    "#;
+
     fn correction_config(text: &str, pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
         let dir = TempDir::new();
         let config_path = write_config(&dir, &format!("{MINIMAL}{text}"));
@@ -368,6 +378,32 @@ mod tests {
     #[test]
     fn without_a_correction_section_there_is_no_correction() {
         assert_eq!(correction_config("", &[]).unwrap().correction, None);
+    }
+
+    #[test]
+    fn each_server_section_reaches_the_configuration_with_its_key_from_the_environment() {
+        let config = correction_config(
+            &format!("{LIVE}{CORRECTION}"),
+            &[
+                ("COPPER_DICTATE_FINAL_API_KEY", "final-key"),
+                ("COPPER_DICTATE_LIVE_API_KEY", "live-key"),
+                ("COPPER_DICTATE_CORRECTION_API_KEY", "correction-key"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            (
+                config.final_server.and_then(|server| server.api_key),
+                config.live_server.and_then(|server| server.api_key),
+                config.correction.and_then(|correction| correction.api_key),
+            ),
+            (
+                Some(key("final-key")),
+                Some(key("live-key")),
+                Some(key("correction-key"))
+            )
+        );
     }
 
     #[test]
