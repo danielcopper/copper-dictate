@@ -24,7 +24,9 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 > shows that the microphone records, the time left near the recording limit and that the final text follows, and, with a
 > live server configured, the live text while you speak. A long text goes in as several pastes, so that Claude Code
 > shows it in full instead of as "[Pasted text #N]". When the transcription server fails, a desktop notification says
-> why and the recording is kept for a retry. A realtime WebSocket live server is planned.
+> why and the recording is kept for a retry. On a server, `copper-dictate gateway` serves the same final text to other
+> clients, such as Dictate on Android, over OpenAI's realtime transcription WebSocket. A realtime WebSocket live server
+> is planned.
 
 ---
 
@@ -72,6 +74,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   text, the newest words, in grey, up to three lines above the wave; with a final server configured, the live text is
   never inserted, and while the live server fails or cannot be reached, the overlay keeps the live text it shows, or
   shows the recording alone before the first words
+- **A gateway for other clients** — `copper-dictate gateway` runs on a server and speaks OpenAI's realtime transcription
+  WebSocket as Dictate on Android does: it takes the audio a client streams, and at its commit trims the recording to
+  its speech, sends it with the vocabulary prompt to the final server and answers with the final text, or with an empty
+  text when the recording holds no speech; only clients with the gateway's own key get in (see [Gateway](#gateway))
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -83,6 +89,9 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 - **A realtime live server** — the live preview from a realtime WebSocket server that streams text, beside the windowed
   one that works today
 - **Overlays for other desktops** — behind the same protocol as the KDE Plasma one
+- **More of the client in the gateway** — live text while the client speaks, the correction, the replacement list and
+  the filter for a repeated last sentence through an endpoint for Dictate's rewording, and a container image released
+  with copper-dictate
 
 ## Usage
 
@@ -440,6 +449,55 @@ After the repository's pins changed, `docker compose up -d --build` rebuilds the
 the containers of both services and the downloaded model. NeMo-Speech.cpp's licence and notices are in the image under
 `/opt/nemo-speech/share/licenses/`.
 
+## Gateway
+
+`copper-dictate gateway` offers the final text to other clients, such as
+[Dictate](https://github.com/DevEmperor/DictateKeyboard) on Android, on a server beside your transcription server. It
+reads `gateway.toml` in copper-dictate's configuration directory (`$XDG_CONFIG_HOME/copper-dictate/`,
+`~/.config/copper-dictate/` when the variable is unset), or the file `--config` names:
+
+```toml
+[gateway]
+listen = "0.0.0.0:8090" # the IP address and port the gateway listens on
+api_key_file = "gateway.key" # the key every client sends as "Authorization: Bearer <key>"; required
+
+[final]
+endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
+model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
+# api_key_file = "final.key"
+# answer_timeout_seconds = 30 # how long the server may take to answer, beyond the recording's length; 30 when left out
+
+[text]
+# terms = ["Claude Code", "copper-dictate"] # the term list the vocabulary prompt is built from
+
+[recording]
+# max_seconds = 900 # the most audio one commit may hold; 15 minutes when left out
+```
+
+A relative key file counts from the configuration file's directory. The gateway reads every key from its file, none from
+the environment; without `api_key_file` in `[final]`, the final request carries no key. A missing or invalid key file,
+an address without a port, or a `max_seconds` under 1 stops the gateway at start. SIGTERM, which `docker stop` and
+systemd send, stops it with a line in its log and exit status 0; a dictation still open then ends without its final
+text.
+
+A client connects to `ws://<host>:<port>/v1/realtime`, the path OpenAI's realtime API uses (Dictate derives it from the
+base URL `http://<host>:<port>/v1`), with the gateway's key in the `Authorization` header; a request without it, or with
+another key, gets `401`, one to another path `404`, and a request that is not a WebSocket upgrade is closed without an
+answer. The gateway speaks plain `ws://`: put a reverse proxy in front of it for TLS. It reads the events Dictate sends:
+a `session.update` whose audio format, when it names one, is `audio/pcm` at 24 kHz, the audio as base64
+`input_audio_buffer.append`, and an `input_audio_buffer.commit` when the client stops. At the commit, it trims the audio
+since the last commit to its speech, sends it as 16 kHz mono WAV with the vocabulary prompt to the final server, and
+answers with one `conversation.item.input_audio_transcription.completed` that holds the final text, once the final
+server has answered. A recording without speech gets an empty text and sends nothing to the final server. When the final
+server fails, the client gets an `error` event and the gateway's log, on stderr, says why. A commit without audio since
+the last one gets an `error` event (`input_audio_buffer_commit_empty`) and a line in the log, not an empty text. Audio
+since the last commit longer than `max_seconds` gets one `error` event and a line in the log: the gateway discards it
+and the rest of that audio up to the next commit, which then gets no answer. The gateway does no turn detection of its
+own, so a `session.update` whose `turn_detection` is not `null` gets an `error` event. Another audio format, another
+event or a binary frame also gets an `error` event. The gateway sends no live text yet, and the model and language a
+client names are not used: the final server gets the configured model and no language, so it detects the language unless
+it has a default of its own.
+
 ## Development
 
 The toolchain comes from [mise](https://mise.jdx.dev/): `rust-toolchain.toml` pins Rust, `mise.toml` the cargo tools and
@@ -464,7 +522,9 @@ which writes the shortcuts' desktop entry and the autostart's systemd user unit)
 the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing of the overlay's standard input, in
 `src/daemon/protocol.rs`, the client of those three commands in `src/daemon/client.rs` and the overlay process it starts
 and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG directories (`xdg.rs`) and the log lines
-(`log.rs`) sit at the top. Beside the crate, `deploy/live-server/` holds the live server's reference deployment, which
+(`log.rs`) sit at the top, and `src/gateway.rs` is the gateway, with the realtime protocol's events in
+`src/gateway/realtime.rs` and its configuration in `src/gateway/config.rs`; `tests/gateway.rs` runs it as a process
+against a fake final server. Beside the crate, `deploy/live-server/` holds the live server's reference deployment, which
 `tests/live_server.rs` tests.
 
 ## License

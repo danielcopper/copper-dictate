@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18"
+data-encoding = "2"
 earshot = "2"
 futures-core = "0.3"
 reis = "0.7"
@@ -19,16 +20,22 @@ rustix = { version = "1", features = ["event", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 smithay-client-toolkit = { version = "0.21", default-features = false }
+subtle = { version = "2.6", default-features = false }
 swash = "0.2"
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # The platform verifier, not webpki-roots: that crate's CDLA-Permissive-2.0 licence is not in deny.toml.
 ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-# Without the default tracing feature, whose proc-macro is still on syn 2 beside the syn 3 of the rest.
+# Without the default tracing feature: nothing in the client reads tracing events.
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
+
+[dev-dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [lints.rust]
 unsafe_code = "forbid"

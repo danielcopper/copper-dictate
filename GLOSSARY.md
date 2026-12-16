@@ -72,6 +72,11 @@ The existing chat server whose language model runs the correction. Its address i
 endpoint.\
 _Avoid_: LLM server
 
+**Gateway**:\
+copper-dictate's server that offers the client's orchestration of the existing servers to other clients, such as Dictate
+on Android, over a protocol they already speak; `copper-dictate gateway` runs it. It serves no model of its own.\
+_Avoid_: proxy, relay
+
 ### Client
 
 **Core**:\

@@ -31,7 +31,8 @@ wildcards = "deny"
 highlight = "all"
 deny = []
 skip = [
-    { crate = "syn@2.0.119", reason = "enumflags2_derive, the derive macro of reis's enumflags2 dependency, is still on syn 2 beside the syn 3 of the rest" },
+    { crate = "syn@2.0.119", reason = "enumflags2_derive, through reis, is still on syn 2 beside the syn 3 of the rest" },
+    { crate = "getrandom@0.4.3", reason = "tungstenite's rand 0.10 is on getrandom 0.4 beside the getrandom 0.2 that ring uses" },
 ]
 skip-tree = []
 

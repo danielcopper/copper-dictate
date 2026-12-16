@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 mod daemon;
+mod gateway;
 mod log;
 mod platform;
 mod servers;
@@ -11,6 +12,8 @@ mod xdg;
 
 use std::ffi::OsString;
 use std::io;
+use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
@@ -22,6 +25,8 @@ use crate::audio::microphone::Microphone;
 use crate::audio::speech::EarshotDetector;
 use crate::config::{Config, FinalServerConfig, LiveServerConfig, LiveServerKind};
 use crate::daemon::protocol::{self, Request};
+use crate::gateway::Gateway;
+use crate::gateway::config::GatewayConfig;
 use crate::platform::SystemPrograms;
 use crate::servers::correction::HttpCorrection;
 use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
@@ -66,6 +71,14 @@ enum Command {
     /// Show the overlay of a running dictation on KDE Plasma (Wayland), as the events on standard input
     /// ask; the daemon starts it and writes them
     Overlay,
+    /// Serve the final text over OpenAI's realtime transcription WebSocket to other clients, such as
+    /// Dictate on Android, with the settings in gateway.toml
+    Gateway {
+        /// The configuration file to read instead of gateway.toml in copper-dictate's configuration
+        /// directory
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -100,6 +113,13 @@ fn main() -> ExitCode {
             }
         },
         Command::Overlay => platform::run_overlay(&env),
+        Command::Gateway { config } => match run_gateway(&env, config) {
+            Ok(()) => true,
+            Err(error) => {
+                log::eprint(error);
+                false
+            }
+        },
     };
     if succeeded {
         ExitCode::SUCCESS
@@ -146,6 +166,32 @@ fn run_daemon(env: Env<'_>) -> Result<(), BoxError> {
     });
     log::eprint(format_args!("listening at {}", socket.display()));
     daemon::serve(&listener, &session);
+    Ok(())
+}
+
+fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
+    let path = match config {
+        Some(path) => path,
+        None => gateway::config::path(env)?,
+    };
+    let GatewayConfig {
+        listen,
+        key,
+        final_server: final_server_config,
+        terms,
+        max_recording,
+    } = gateway::config::load(&path)?;
+    gateway::exit_on_sigterm().map_err(|error| format!("cannot handle SIGTERM: {error}"))?;
+    let listener =
+        TcpListener::bind(listen).map_err(|error| format!("cannot listen at {listen}: {error}"))?;
+    let gateway = Gateway::new(
+        key,
+        final_server(final_server_config, &terms),
+        Box::new(EarshotDetector),
+        max_recording,
+    );
+    log::eprint(format_args!("listening at {}", listener.local_addr()?));
+    gateway.serve(&listener);
     Ok(())
 }
 
@@ -783,7 +829,7 @@ mod tests {
         assert_eq!(*inserted.lock().unwrap(), ["retried"]);
     }
 
-    const ROLES: [&str; 4] = ["audio", "daemon", "platform", "servers"];
+    const ROLES: [&str; 5] = ["audio", "daemon", "gateway", "platform", "servers"];
     const AT_THE_TOP: [&str; 6] = [
         "config.rs",
         "log.rs",

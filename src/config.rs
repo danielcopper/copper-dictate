@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use ureq::http::Uri;
 
@@ -114,6 +114,10 @@ impl ApiKey {
     pub(crate) fn bearer(&self) -> String {
         format!("Bearer {}", self.0)
     }
+
+    pub(crate) fn authorizes(&self, authorization: &[u8]) -> bool {
+        self.bearer().as_bytes().ct_eq(authorization).into()
+    }
 }
 
 impl fmt::Debug for ApiKey {
@@ -192,14 +196,12 @@ impl Default for NotificationsSection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FinalSection {
+pub(crate) struct FinalSection {
     endpoint: String,
     model: String,
     api_key_file: Option<PathBuf>,
     #[serde(default = "default_answer_timeout_seconds")]
     answer_timeout_seconds: u64,
-    terms: Option<IgnoredAny>,
-    replacements: Option<IgnoredAny>,
 }
 
 #[derive(Default, Deserialize)]
@@ -277,7 +279,7 @@ struct ReplacementEntry {
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RecordingSection {
+pub(crate) struct RecordingSection {
     max_seconds: u64,
 }
 
@@ -306,28 +308,27 @@ impl Default for InsertionSection {
 }
 
 pub(crate) fn path(env: Env<'_>) -> Result<PathBuf, ConfigError> {
+    file_path(env, "config.toml")
+}
+
+pub(crate) fn file_path(env: Env<'_>, name: &str) -> Result<PathBuf, ConfigError> {
     let config_home = xdg::config_home(env).ok_or(ConfigError::NoConfigDir)?;
-    Ok(xdg::app_dir(&config_home).join("config.toml"))
+    Ok(xdg::app_dir(&config_home).join(name))
 }
 
 pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
-    let text = fs::read_to_string(path).map_err(|source| match source.kind() {
-        io::ErrorKind::NotFound => ConfigError::Missing(path.to_owned()),
-        _ => ConfigError::Read {
-            path: path.to_owned(),
-            source,
-        },
-    })?;
+    let text = read(path)?;
     let invalid = |message: String| ConfigError::Invalid {
         path: path.to_owned(),
         message,
     };
-    let file: File = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-    if file.recording.max_seconds == 0 {
-        return Err(invalid(
-            "max_seconds in [recording] must be at least 1".to_owned(),
-        ));
+    if let Some(field) = moved_to_text(&text) {
+        return Err(invalid(format!(
+            "{field} is no longer read from [final]: move it to [text]"
+        )));
     }
+    let file: File = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
+    let max_recording = recording_limit(&file.recording).map_err(invalid)?;
     if file.insertion.restore_timeout_ms == 0 {
         return Err(invalid(
             "restore_timeout_ms in [insertion] must be at least 1".to_owned(),
@@ -374,7 +375,7 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
         correction,
         terms,
         replacements,
-        max_recording: Duration::from_secs(file.recording.max_seconds),
+        max_recording,
         insertion: InsertionConfig {
             restore_timeout: Duration::from_millis(file.insertion.restore_timeout_ms),
             piece_max_chars: file.insertion.piece_max_chars,
@@ -385,7 +386,32 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
     })
 }
 
-fn final_server(
+pub(crate) fn recording_limit(section: &RecordingSection) -> Result<Duration, String> {
+    if section.max_seconds == 0 {
+        return Err("max_seconds in [recording] must be at least 1".to_owned());
+    }
+    Ok(Duration::from_secs(section.max_seconds))
+}
+
+fn moved_to_text(text: &str) -> Option<&'static str> {
+    let file: toml::Table = text.parse().ok()?;
+    let final_section = file.get("final")?.as_table()?;
+    ["terms", "replacements"]
+        .into_iter()
+        .find(|field| final_section.contains_key(*field))
+}
+
+pub(crate) fn read(path: &Path) -> Result<String, ConfigError> {
+    fs::read_to_string(path).map_err(|source| match source.kind() {
+        io::ErrorKind::NotFound => ConfigError::Missing(path.to_owned()),
+        _ => ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        },
+    })
+}
+
+pub(crate) fn final_server(
     section: FinalSection,
     path: &Path,
     env: Env<'_>,
@@ -394,16 +420,6 @@ fn final_server(
         path: path.to_owned(),
         message,
     };
-    for (field, present) in [
-        ("terms", section.terms.is_some()),
-        ("replacements", section.replacements.is_some()),
-    ] {
-        if present {
-            return Err(invalid(format!(
-                "{field} is no longer read from [final]: move it to [text]"
-            )));
-        }
-    }
     if section.answer_timeout_seconds == 0 {
         return Err(invalid(
             "answer_timeout_seconds in [final] must be at least 1".to_owned(),
@@ -509,17 +525,7 @@ fn api_key(
     env: Env<'_>,
 ) -> Result<Option<ApiKey>, ConfigError> {
     match key_file {
-        Some(key_file) => {
-            let key_file = path.parent().unwrap_or(Path::new("")).join(key_file);
-            let key = fs::read(&key_file)
-                .map_err(KeyError::Read)
-                .and_then(|raw| ApiKey::parse(&raw));
-            Ok(Some(key.map_err(|problem| ConfigError::KeyFile {
-                path: key_file,
-                config: path.to_owned(),
-                problem,
-            })?))
-        }
+        Some(key_file) => from_key_file(&key_file, path).map(Some),
         None => match env(variable) {
             Some(value) if !value.is_empty() => Ok(Some(
                 ApiKey::parse(value.as_encoded_bytes()).map_err(variable_error)?,
@@ -529,7 +535,19 @@ fn api_key(
     }
 }
 
-fn terms(terms: &[String]) -> Result<Vec<String>, String> {
+pub(crate) fn from_key_file(key_file: &Path, path: &Path) -> Result<ApiKey, ConfigError> {
+    let key_file = path.parent().unwrap_or(Path::new("")).join(key_file);
+    fs::read(&key_file)
+        .map_err(KeyError::Read)
+        .and_then(|raw| ApiKey::parse(&raw))
+        .map_err(|problem| ConfigError::KeyFile {
+            path: key_file,
+            config: path.to_owned(),
+            problem,
+        })
+}
+
+pub(crate) fn terms(terms: &[String]) -> Result<Vec<String>, String> {
     terms
         .iter()
         .map(|term| {

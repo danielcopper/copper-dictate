@@ -16,7 +16,7 @@ use thiserror::Error;
 use crate::daemon::protocol::{ReadError, Reply, Request, read_message, write_message};
 use crate::log;
 use crate::session::{
-    Busy, Cancelled, Failure, NoText, Outcome, Refusal, RetryBy, ServerFailure, Session, Transcript,
+    Busy, Cancelled, Failure, NoText, Outcome, Refusal, RetryBy, Session, Transcript,
 };
 use crate::xdg;
 
@@ -203,25 +203,7 @@ fn no_text_message(no_text: &NoText) -> String {
             format!("the live server gave no text, so nothing was inserted: {reason}")
         }
         NoText::Failed(Failure::FinalServer { failure, .. }) => {
-            format!(
-                "the final server failed: {}",
-                server_failure_message(failure)
-            )
-        }
-    }
-}
-
-fn server_failure_message(failure: &ServerFailure) -> String {
-    match failure {
-        ServerFailure::Unreachable(reason) => reason.clone(),
-        ServerFailure::Status { status, answer } => {
-            format!("the final server answered {status}: {answer}")
-        }
-        ServerFailure::NoAnswer { seconds } => {
-            format!("the final server did not answer within {seconds} seconds")
-        }
-        ServerFailure::NoText(reason) => {
-            format!("the final server's answer holds no transcription: {reason}")
+            format!("the final server failed: {failure}")
         }
     }
 }

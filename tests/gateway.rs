@@ -1,0 +1,760 @@
+use std::fs;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use data_encoding::BASE64;
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value, json};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::{Message, WebSocket};
+
+const KEY: &str = "gw-secret";
+const WAIT: Duration = Duration::from_secs(20);
+
+/// The final server's answer and whether it waits for a release before giving it.
+#[derive(Clone, Copy)]
+struct Answer {
+    status: u16,
+    body: &'static str,
+    held: bool,
+}
+
+/// An HTTP server standing in for the final server: it hands each request it reads to the test
+/// and answers it.
+struct FakeFinalServer {
+    url: String,
+    requests: Receiver<Vec<u8>>,
+    release: Sender<()>,
+}
+
+impl FakeFinalServer {
+    fn start(answer: Answer) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v1/audio/transcriptions",
+            listener.local_addr().unwrap()
+        );
+        let (requested, requests) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let request = read_request(&mut stream);
+                if requested.send(request).is_err() {
+                    return;
+                }
+                if answer.held && released.recv().is_err() {
+                    return;
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.status,
+                    answer.body.len(),
+                    answer.body
+                );
+            }
+        });
+        Self {
+            url,
+            requests,
+            release,
+        }
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .expect("a content length");
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    [head.into_bytes(), body].concat()
+}
+
+/// A running `copper-dictate gateway` and the lines of its log.
+struct Gateway {
+    child: Child,
+    address: String,
+    log: Receiver<String>,
+    _dir: Sandbox,
+}
+
+impl Gateway {
+    fn start(final_server: &FakeFinalServer, name: &str) -> Self {
+        Self::start_with(final_server, name, &[], "")
+    }
+
+    /// `settings` go at the end of gateway.toml.
+    fn start_with(
+        final_server: &FakeFinalServer,
+        name: &str,
+        env: &[(&str, &str)],
+        settings: &str,
+    ) -> Self {
+        let dir = Sandbox::new(name);
+        fs::write(dir.0.join("gateway.key"), format!("{KEY}\n")).unwrap();
+        let config = dir.0.join("gateway.toml");
+        fs::write(
+            &config,
+            format!(
+                "[gateway]\nlisten = \"127.0.0.1:0\"\napi_key_file = \"gateway.key\"\n\
+                 [final]\nendpoint = {:?}\nmodel = \"parakeet\"\n\
+                 [text]\nterms = [\"Claude Code\", \"Parakeet\"]\n{settings}",
+                final_server.url
+            ),
+        )
+        .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_copper-dictate"));
+        command
+            .arg("gateway")
+            .arg("--config")
+            .arg(&config)
+            .env_clear()
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // cargo-llvm-cov collects the binary's coverage through this variable.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let mut child = command.spawn().unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let (logged, log) = mpsc::channel();
+        thread::spawn(move || {
+            for line in stderr.lines() {
+                if logged.send(line.unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut gateway = Self {
+            child,
+            address: String::new(),
+            log,
+            _dir: dir,
+        };
+        let listening = gateway.log_line(|line| line.contains("listening at "));
+        gateway.address = listening.rsplit(' ').next().unwrap().to_owned();
+        gateway
+    }
+
+    fn log_line(&self, wanted: impl Fn(&str) -> bool) -> String {
+        loop {
+            let line = self.log.recv_timeout(WAIT).expect("the log line came");
+            if wanted(&line) {
+                return line;
+            }
+        }
+    }
+
+    fn stop(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.child.try_wait()? {
+            return Ok(status);
+        }
+        kill_process(Pid::from_child(&self.child), Signal::TERM)?;
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.child.kill()?;
+        self.child.wait()
+    }
+
+    fn connect(&self, key: Option<&str>) -> Result<WebSocket<TcpStream>, u16> {
+        self.connect_at("/v1/realtime?intent=transcription", key)
+    }
+
+    fn connect_at(&self, path: &str, key: Option<&str>) -> Result<WebSocket<TcpStream>, u16> {
+        self.handshake(path, key)
+            .map_err(|status| status.expect("an HTTP answer"))
+    }
+
+    /// The socket, or the HTTP status of a refusal; `None` when the handshake failed otherwise.
+    fn handshake(
+        &self,
+        path: &str,
+        key: Option<&str>,
+    ) -> Result<WebSocket<TcpStream>, Option<u16>> {
+        let mut request = format!("ws://{}{path}", self.address)
+            .into_client_request()
+            .unwrap();
+        if let Some(key) = key {
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {key}").parse().unwrap());
+        }
+        let stream = TcpStream::connect(&self.address).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        match tungstenite::client(request, stream) {
+            Ok((socket, _)) => Ok(socket),
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => {
+                Err(Some(response.status().as_u16()))
+            }
+            Err(_) => Err(None),
+        }
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("cd-gateway-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The speech of the test clip at 16 kHz, as the final server gets it.
+fn speech_clip() -> Vec<i16> {
+    let wav =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/librivox-the-raven.wav"))
+            .unwrap();
+    wav[44..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| i16::from_le_bytes(pair))
+        .collect()
+}
+
+/// 16 kHz samples brought to the 24 kHz a client sends, by linear interpolation.
+fn at_24_khz(samples: &[i16]) -> Vec<i16> {
+    (0..samples.len() * 3 / 2)
+        .map(|index| {
+            let position = index * 2;
+            let (before, after) = (position / 3, (position / 3 + 1).min(samples.len() - 1));
+            let weight = i32::try_from(position % 3).unwrap();
+            let value = (i32::from(samples[before]) * (3 - weight)
+                + i32::from(samples[after]) * weight)
+                / 3;
+            i16::try_from(value).unwrap()
+        })
+        .collect()
+}
+
+/// Speaks as Dictate does: the session's settings, the audio in pieces of 100 ms, the commit.
+fn dictate(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) {
+    send(
+        socket,
+        &json!({
+            "type": "session.update",
+            "session": {
+                "type": "transcription",
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": 24_000},
+                        "transcription": {"model": "gpt-realtime-whisper", "language": "de"},
+                        "turn_detection": null
+                    }
+                }
+            }
+        }),
+    );
+    for piece in samples_24_khz.chunks(2400) {
+        let bytes: Vec<u8> = piece
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        send(
+            socket,
+            &json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&bytes)}),
+        );
+    }
+    send(socket, &json!({"type": "input_audio_buffer.commit"}));
+}
+
+fn send(socket: &mut WebSocket<TcpStream>, event: &Value) {
+    socket.send(Message::text(event.to_string())).unwrap();
+}
+
+fn next_event(socket: &mut WebSocket<TcpStream>) -> Value {
+    loop {
+        match socket.read().unwrap() {
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+            Message::Close(frame) => panic!("closed: {frame:?}"),
+            _ => {}
+        }
+    }
+}
+
+fn silence(seconds: usize) -> Vec<i16> {
+    vec![0; seconds * 24_000]
+}
+
+fn speech_between_silence() -> Vec<i16> {
+    [silence(2), at_24_khz(&speech_clip()), silence(2)].concat()
+}
+
+fn ok_answer(held: bool) -> Answer {
+    Answer {
+        status: 200,
+        body: r#"{"text":"Once upon a midnight dreary"}"#,
+        held,
+    }
+}
+
+#[test]
+fn a_dictation_gets_one_completed_with_the_final_servers_text_only_after_its_answer() {
+    let final_server = FakeFinalServer::start(ok_answer(true));
+    let gateway = Gateway::start(&final_server, "completed");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    match socket.read() {
+        Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("an event before the final server answered: {other:?}"),
+    }
+    final_server.release.send(()).unwrap();
+    socket.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    let completed = next_event(&mut socket);
+    assert_eq!(
+        completed["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert_eq!(completed["transcript"], "Once upon a midnight dreary");
+    assert_eq!(completed["content_index"], 0);
+    assert!(completed["item_id"].is_string(), "{completed}");
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    match socket.read() {
+        Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("a second event: {other:?}"),
+    }
+}
+
+#[test]
+fn the_final_request_carries_the_speech_at_16_khz_with_the_model_and_the_vocabulary_prompt() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "request");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+    let clip = speech_clip();
+
+    dictate(&mut socket, &speech_between_silence());
+
+    let request = final_server.requests.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        next_event(&mut socket)["transcript"],
+        "Once upon a midnight dreary"
+    );
+    let text = String::from_utf8_lossy(&request);
+    assert!(
+        text.starts_with("POST /v1/audio/transcriptions HTTP/1.1\r\n"),
+        "{}",
+        &text[..200]
+    );
+    assert!(
+        text.contains("name=\"model\"\r\n\r\nparakeet\r\n"),
+        "the model"
+    );
+    assert!(
+        text.contains(
+            "name=\"prompt\"\r\n\r\nThis dictation may mention Claude Code and Parakeet.\r\n"
+        ),
+        "the vocabulary prompt"
+    );
+    let riff = request
+        .windows(4)
+        .position(|window| window == b"RIFF")
+        .expect("a WAV file");
+    let wav = &request[riff..];
+    assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1, "mono");
+    assert_eq!(
+        u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+        16_000,
+        "the final server's sample rate"
+    );
+    let samples = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize / 2;
+    assert!(
+        (clip.len() * 9 / 10..clip.len() + 16_000).contains(&samples),
+        "{samples} samples: the clip's {} and less than a second of the four of silence",
+        clip.len()
+    );
+}
+
+#[test]
+fn a_recording_without_speech_gets_an_empty_completed_and_sends_nothing_to_the_final_server() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "silence");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &silence(3));
+
+    let completed = next_event(&mut socket);
+    assert_eq!(
+        completed["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert_eq!(completed["transcript"], "");
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn a_commit_without_audio_gets_an_error_event_and_the_log_notes_it() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "empty-commit");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &[]);
+
+    let error = next_event(&mut socket);
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(
+        error["error"]["code"], "input_audio_buffer_commit_empty",
+        "{error}"
+    );
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused an event from"))
+            .ends_with("a commit without audio since the last one")
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn audio_past_the_recording_limit_gets_one_error_event_and_its_item_is_discarded() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start_with(
+        &final_server,
+        "recording-limit",
+        &[],
+        "[recording]\nmax_seconds = 1\n",
+    );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+
+    let error = next_event(&mut socket);
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(error["error"]["code"], "recording_too_long", "{error}");
+    let logged = gateway.log_line(|line| line.contains("refused an event from"));
+    assert!(
+        logged.ends_with("audio since the last commit past max_seconds = 1"),
+        "{logged}"
+    );
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    match socket.read() {
+        Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("a second event for the discarded item: {other:?}"),
+    }
+    socket.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    dictate(&mut socket, &silence(1));
+    assert_eq!(
+        next_event(&mut socket)["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn a_failing_final_server_answers_an_error_event_and_the_log_says_why() {
+    let final_server = FakeFinalServer::start(Answer {
+        status: 500,
+        body: "model crashed",
+        held: false,
+    });
+    let gateway = Gateway::start(&final_server, "failing");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+
+    let error = next_event(&mut socket);
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(error["error"]["type"], "server_error", "{error}");
+    let logged = gateway.log_line(|line| line.contains("no final text"));
+    assert!(
+        logged.ends_with(": the final server failed: the final server answered 500: model crashed"),
+        "{logged}"
+    );
+}
+
+#[test]
+fn sigterm_stops_the_gateway_with_status_0_and_a_log_line() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let mut gateway = Gateway::start(&final_server, "sigterm");
+
+    let status = gateway.stop().unwrap();
+
+    assert!(status.success(), "{status}");
+    gateway.log_line(|line| line == "copper-dictate: stopping on SIGTERM");
+}
+
+#[test]
+fn a_connection_without_the_gateways_key_is_refused() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "refused");
+
+    assert_eq!(gateway.connect(None).err(), Some(401));
+    assert_eq!(gateway.connect(Some("gw-wrong")).err(), Some(401));
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a connection"))
+            .ends_with("the request carries no valid gateway key")
+    );
+    assert_eq!(gateway.connect_at("/v1/other", Some(KEY)).err(), Some(404));
+    assert!(gateway.connect(Some(KEY)).is_ok());
+}
+
+#[test]
+fn a_binary_frame_answers_an_error_event() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "binary");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    socket.send(Message::binary(vec![0u8; 4800])).unwrap();
+
+    let error = next_event(&mut socket);
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(error["error"]["code"], "invalid_event", "{error}");
+}
+
+#[test]
+fn the_docs_describe_the_gateway() {
+    let doc =
+        |path: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+
+    for path in [
+        "README.md",
+        "SECURITY.md",
+        "CLAUDE.md",
+        "docs/adr/0001-orchestrate-existing-servers.md",
+    ] {
+        assert!(doc(path).contains("copper-dictate gateway"), "{path}");
+    }
+    assert!(doc("GLOSSARY.md").contains("**Gateway**:"), "GLOSSARY.md");
+}
+
+#[test]
+fn a_failed_final_text_the_client_left_before_is_logged() {
+    let final_server = FakeFinalServer::start(Answer {
+        status: 500,
+        body: "model crashed",
+        held: true,
+    });
+    let gateway = Gateway::start(&final_server, "left-failed");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    close(socket);
+
+    assert!(
+        gateway
+            .log_line(|line| line.contains("ended before its final text came"))
+            .ends_with("(1 pending)")
+    );
+    final_server.release.send(()).unwrap();
+    let logged = gateway.log_line(|line| line.contains("no final text"));
+    assert!(
+        logged.ends_with(
+            "(the client had left): the final server failed: the final server answered 500: model crashed"
+        ),
+        "{logged}"
+    );
+}
+
+#[test]
+fn a_final_text_the_client_left_before_is_logged_without_its_text() {
+    let final_server = FakeFinalServer::start(ok_answer(true));
+    let gateway = Gateway::start(&final_server, "left-done");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    close(socket);
+    gateway.log_line(|line| line.contains("ended before its final text came"));
+    final_server.release.send(()).unwrap();
+
+    let logged = gateway.log_line(|line| line.contains("came after the client had left"));
+    assert!(!logged.contains("midnight"), "{logged}");
+}
+
+#[test]
+fn a_connection_left_with_one_of_two_final_texts_counts_one_pending() {
+    let final_server = FakeFinalServer::start(ok_answer(true));
+    final_server.release.send(()).unwrap();
+    let gateway = Gateway::start(&final_server, "left-one-of-two");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    assert_eq!(
+        next_event(&mut socket)["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    close(socket);
+
+    let logged = gateway.log_line(|line| line.contains("ended before its final text came"));
+    assert!(logged.ends_with("(1 pending)"), "{logged}");
+}
+
+#[test]
+fn the_socket_closes_before_a_held_final_text_comes_back() {
+    let final_server = FakeFinalServer::start(ok_answer(true));
+    let gateway = Gateway::start(&final_server, "closes-first");
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    socket.close(None).unwrap();
+    while socket.read().is_ok() {}
+
+    match socket.get_mut().read(&mut [0; 64]) {
+        Ok(0) => {}
+        other => panic!("the socket is still open while the final text is held: {other:?}"),
+    }
+    final_server.release.send(()).unwrap();
+}
+
+fn close(mut socket: WebSocket<TcpStream>) {
+    socket.close(None).unwrap();
+    while socket.read().is_ok() {}
+}
+
+#[test]
+fn the_final_server_gets_no_key_from_the_environment() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start_with(
+        &final_server,
+        "env-key",
+        &[("COPPER_DICTATE_FINAL_API_KEY", "sk-from-env")],
+        "",
+    );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    dictate(&mut socket, &speech_between_silence());
+
+    let request = final_server.requests.recv_timeout(WAIT).unwrap();
+    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    let head = &head[..head.find("\r\n\r\n").unwrap()];
+    assert!(!head.contains("\r\nauthorization:"), "{head}");
+}
+
+#[test]
+fn a_handshake_has_one_deadline_however_slowly_its_bytes_come() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "deadline");
+    let started = Instant::now();
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    stream
+        .write_all(b"GET /v1/realtime HTTP/1.1\r\nX-Slow: ")
+        .unwrap();
+
+    let closed = loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the gateway still waits for the handshake"
+        );
+        if stream.write_all(b"a").is_err() {
+            break started.elapsed();
+        }
+        match stream.read(&mut [0; 64]) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Ok(0) | Err(_) => break started.elapsed(),
+            Ok(_) => panic!("an answer to an unfinished request"),
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+
+    assert!(closed >= Duration::from_secs(9), "closed after {closed:?}");
+    assert!(
+        gateway
+            .log_line(|line| line.contains("the handshake with"))
+            .ends_with("did not end within 10 seconds")
+    );
+}
+
+/// `MAX_CONNECTIONS` in src/gateway.rs, which a test under tests/ cannot import.
+const MAX_CONNECTIONS: usize = 64;
+
+#[test]
+fn a_connection_over_the_cap_is_closed_unread_until_one_ends() {
+    let final_server = FakeFinalServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "cap");
+    let mut open: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+        .map(|_| TcpStream::connect(&gateway.address).unwrap())
+        .collect();
+
+    let mut over = TcpStream::connect(&gateway.address).unwrap();
+    over.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    match over.read(&mut [0; 64]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+        other => panic!("the connection over the cap is still open: {other:?}"),
+    }
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a connection"))
+            .ends_with(&format!(
+                "the gateway serves {MAX_CONNECTIONS} connections already"
+            ))
+    );
+
+    drop(open.pop());
+    let started = Instant::now();
+    while gateway.handshake("/v1/realtime", Some(KEY)).is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no connection after one ended"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
