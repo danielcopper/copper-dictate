@@ -33,7 +33,7 @@ use crate::servers::final_server::{HttpFinalServer, VocabularyPrompt};
 use crate::servers::live_server::WindowedLiveServer;
 use crate::session::{
     AudioSource, BoxError, Copying, Correction, FinalServer, Insertion, KeptRecording, LiveServer,
-    Notifier, Overlay, Parts, Session,
+    Notifier, Overlay, Parts, Session, SpeechDetector,
 };
 use crate::xdg::Env;
 
@@ -188,7 +188,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
     let gateway = Gateway::new(
         key,
         final_server(final_server_config, &terms),
-        live_server_config.map(live_server),
+        live_server_config.map(|config| live_server(config, WindowedLiveServer::unlogged)),
         Box::new(EarshotDetector),
         max_recording,
     );
@@ -205,11 +205,12 @@ fn final_server(config: FinalServerConfig, terms: &[String]) -> Box<dyn FinalSer
     Box::new(HttpFinalServer::new(config, vocabulary_prompt))
 }
 
-fn live_server(config: LiveServerConfig) -> Box<dyn LiveServer> {
+fn live_server(
+    config: LiveServerConfig,
+    windowed: fn(LiveServerConfig, Box<dyn SpeechDetector>) -> WindowedLiveServer,
+) -> Box<dyn LiveServer> {
     match config.kind {
-        LiveServerKind::Transcription => {
-            Box::new(WindowedLiveServer::new(config, Box::new(EarshotDetector)))
-        }
+        LiveServerKind::Transcription => Box::new(windowed(config, Box::new(EarshotDetector))),
     }
 }
 
@@ -229,7 +230,9 @@ fn session(
             final_server: config
                 .final_server
                 .map(|server| final_server(server, &config.terms)),
-            live_server: config.live_server.map(live_server),
+            live_server: config
+                .live_server
+                .map(|config| live_server(config, WindowedLiveServer::new)),
             correction: config.correction.map(|correction| {
                 Box::new(HttpCorrection::new(correction, config.terms.clone()))
                     as Box<dyn Correction>

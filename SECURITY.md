@@ -146,6 +146,6 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   and each server's key goes only into its own requests' `Authorization` header. The log on stderr holds the address it
   listens on, the addresses of refused or broken connections, of a client whose commit held no audio and of one whose
   audio since its last commit ran past `max_seconds`, why a final text failed, also when its client had left, with up to
-  1000 characters of the final server's error answer, and, once per item, why the live server failed, with up to 1000
-  characters of its error answer; no audio, no live text and no final text. A client whose final text failed gets an
-  `error` event without the reason.
+  1000 characters of the final server's error answer, and, once per item at its end, the address of a client whose item
+  the live server failed on, the item's id and why, with up to 1000 characters of its error answer; no audio, no live
+  text and no final text. A client whose final text failed gets an `error` event without the reason.

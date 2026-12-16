@@ -312,6 +312,9 @@ pub(crate) struct EndedLive {
     pub(crate) live_text: LiveText,
     /// Why the live text may miss words: the live server's failure on speech no answer held.
     pub(crate) missed: Option<String>,
+    /// The live server's first failure while it followed the recording, also when a later answer
+    /// covered it.
+    pub(crate) failed: Option<String>,
 }
 
 impl LiveText {
@@ -3952,6 +3955,7 @@ mod tests {
                 ended: EndedLive {
                     live_text: live_text(agreed, tentative),
                     missed: None,
+                    failed: None,
                 },
                 rests: Arc::default(),
                 release: None,
@@ -4275,6 +4279,7 @@ mod tests {
             EndedLive {
                 live_text: live_text("verworfen", ""),
                 missed: None,
+                failed: None,
             },
         );
 

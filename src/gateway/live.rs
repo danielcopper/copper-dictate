@@ -91,6 +91,10 @@ impl LiveItem {
         }
     }
 
+    pub(super) fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
     fn hear(&self, samples: &[i16]) {
         self.lock().samples.extend_from_slice(samples);
     }

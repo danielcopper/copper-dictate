@@ -133,7 +133,12 @@ impl Gateway {
                 let (items, queued_items) = mpsc::channel::<Arc<LiveItem>>();
                 let follower = thread::Builder::new().spawn_scoped(scope, move || {
                     for item in queued_items {
-                        live_server.follow(&*item);
+                        if let Some(reason) = live_server.follow(&*item).failed {
+                            log::eprint(format_args!(
+                                "the live server failed on {} from {peer}: {reason}",
+                                item.item_id()
+                            ));
+                        }
                     }
                 });
                 match follower {

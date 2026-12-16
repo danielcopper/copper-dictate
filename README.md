@@ -517,7 +517,7 @@ answered for the last of it, and sends the client the words newly added to the a
 client such as Dictate appends every delta and cannot take words back; a delta after the first starts with the space
 before its first word, so the deltas add up to the agreed text. The live text of an item ends at its commit: no delta
 follows its `completed`, whose final text replaces the live text. A failing live server costs the live text, not the
-final text, and one line per item in the log.
+final text, and one line per item in the log at the item's end, with the client's address.
 
 ## Development
 

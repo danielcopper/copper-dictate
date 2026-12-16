@@ -565,7 +565,8 @@ fn the_live_server_gets_no_key_from_the_environment() {
 }
 
 #[test]
-fn with_a_failing_live_server_no_delta_comes_the_final_text_does_and_the_log_says_once_why() {
+fn with_a_failing_live_server_no_delta_comes_the_final_text_does_and_the_log_says_once_per_item_why()
+ {
     let final_server = FakeFinalServer::start(ok_answer(false));
     let live_server = FakeLiveServer::failing();
     let mut gateway = Gateway::start_with(
@@ -574,22 +575,28 @@ fn with_a_failing_live_server_no_delta_comes_the_final_text_does_and_the_log_say
         &[],
         &live_section(&live_server),
     );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+    let peer = socket.get_ref().local_addr().unwrap();
 
-    let (deltas, completed, _) = live_dictation(&gateway);
+    let (first, _) = dictate_live(&mut socket, &speech_between_silence());
+    let (second, _) = dictate_live(&mut socket, &speech_between_silence());
+    close(socket);
     gateway.stop().unwrap();
 
-    assert_eq!(deltas, Vec::<Value>::new());
-    assert_eq!(completed["transcript"], "Once upon a midnight dreary");
+    for events in [first, second] {
+        assert_eq!(events.len(), 1, "no delta: {events:?}");
+        assert_eq!(events[0]["transcript"], "Once upon a midnight dreary");
+    }
     let failures: Vec<String> = gateway
         .log
         .iter()
         .filter(|line| line.contains("the live server failed"))
         .collect();
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(
-        failures[0].ends_with("it answered 500: live model down"),
-        "{}",
-        failures[0]
+    assert_eq!(
+        failures,
+        ["item_1", "item_2"].map(|item| format!(
+            "copper-dictate: the live server failed on {item} from {peer}: it answered 500: live model down"
+        ))
     );
 }
 
