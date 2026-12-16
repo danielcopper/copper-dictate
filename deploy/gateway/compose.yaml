@@ -1,0 +1,18 @@
+name: copper-dictate-gateway
+
+services:
+  gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/gateway/Dockerfile
+    image: copper-dictate-gateway
+    ports:
+      - "${GATEWAY_ADDRESS:-127.0.0.1}:${GATEWAY_PORT:-8090}:8090"
+    volumes:
+      - ./config:/config:ro
+    restart: unless-stopped
+
+networks:
+  default:
+    name: copper-dictate-live-server_default
+    external: true

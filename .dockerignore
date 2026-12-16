@@ -1,0 +1,6 @@
+# The gateway's image builds from the repository; it gets only what its Dockerfile copies.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!src/

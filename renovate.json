@@ -53,10 +53,15 @@
       "automerge": false
     },
     {
-      "description": "The Rust toolchain in rust-toolchain.toml: every bump gets human review, since a new compiler can bring new lints and clippy denies every warning.",
+      "description": "The Rust toolchain in rust-toolchain.toml and the Rust image the gateway's Dockerfile builds with: one pull request for both, and every bump gets human review, since a new compiler can bring new lints and clippy denies every warning.",
       "matchManagers": [
-        "rust-toolchain"
+        "rust-toolchain",
+        "dockerfile"
       ],
+      "matchDepNames": [
+        "rust"
+      ],
+      "groupName": "Rust",
       "automerge": false
     },
     {

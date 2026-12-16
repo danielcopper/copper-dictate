@@ -32,6 +32,10 @@ run = [
     "cargo nextest run --no-default-features --locked",
 ]
 
+[tasks.gateway-image]
+description = "Build the gateway's container image and check the container with and without its configuration"
+run = "bash scripts/check-gateway-image.sh"
+
 [tasks.deny]
 description = "Check the dependencies' advisories, licences, bans and sources"
 run = "cargo deny --locked check"
@@ -65,4 +69,4 @@ description = "Run every check in ci.yml but the Sonar scan, in one command"
 # mise starts them side by side (`--jobs 1` runs them one at a time); clippy,
 # doc and server queue on cargo's lock of target/debug, while coverage and the
 # release build each build in a directory of their own.
-depends = ["fmt:check", "lint", "coverage", "server", "deny", "doc", "build:release", "markdown-format"]
+depends = ["fmt:check", "lint", "coverage", "server", "gateway-image", "deny", "doc", "build:release", "markdown-format"]

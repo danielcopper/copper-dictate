@@ -13,6 +13,9 @@ clippy-report.json
 .env
 .env.*
 
+# The gateway container's gateway.toml and key files
+/deploy/gateway/config/
+
 # Editors
 .vscode/
 .idea/
