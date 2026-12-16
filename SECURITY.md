@@ -139,6 +139,7 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   nothing is written to disk, and a recording without speech is not sent. The final text goes back to that client alone.
   Every key comes from its file in `gateway.toml`'s `api_key_file`, never from the environment, and the final server's
   key goes only into the final request's `Authorization` header. The log on stderr holds the address it listens on, the
-  addresses of refused or broken connections and of a client whose commit held no audio, and why a final text failed,
-  also when its client had left, with up to 1000 characters of the final server's error answer; no audio and no final
-  text. A client whose final text failed gets an `error` event without the reason.
+  addresses of refused or broken connections, of a client whose commit held no audio and of one whose audio since its
+  last commit ran past `max_seconds`, and why a final text failed, also when its client had left, with up to 1000
+  characters of the final server's error answer; no audio and no final text. A client whose final text failed gets an
+  `error` event without the reason.

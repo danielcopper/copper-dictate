@@ -457,6 +457,11 @@ fn audio_past_the_recording_limit_gets_one_error_event_and_its_item_is_discarded
     let error = next_event(&mut socket);
     assert_eq!(error["type"], "error", "{error}");
     assert_eq!(error["error"]["code"], "recording_too_long", "{error}");
+    let logged = gateway.log_line(|line| line.contains("refused an event from"));
+    assert!(
+        logged.ends_with("audio since the last commit past max_seconds = 1"),
+        "{logged}"
+    );
     socket
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(500)))

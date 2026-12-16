@@ -74,7 +74,7 @@ pub(crate) enum Action {
     /// An answer the gateway's log also notes.
     Refuse {
         event: ServerEvent,
-        reason: &'static str,
+        reason: String,
     },
     Transcribe {
         item_id: String,
@@ -215,14 +215,17 @@ impl Realtime {
             self.discarded = true;
             self.samples = Vec::new();
             self.reset_audio();
-            return Action::Answer(self.error(
-                "invalid_request_error",
-                "recording_too_long",
-                format!(
-                    "the audio since the last commit is longer than the gateway's limit of {} seconds; it is discarded, and so is the audio before the next commit",
-                    self.max_recording.as_secs()
+            let seconds = self.max_recording.as_secs();
+            return Action::Refuse {
+                event: self.error(
+                    "invalid_request_error",
+                    "recording_too_long",
+                    format!(
+                        "the audio since the last commit is longer than the gateway's limit of {seconds} seconds; it is discarded, and so is the audio before the next commit"
+                    ),
                 ),
-            ));
+                reason: format!("audio since the last commit past max_seconds = {seconds}"),
+            };
         }
         self.resampler.push(pcm, &mut self.samples);
         Action::None
@@ -241,7 +244,7 @@ impl Realtime {
                     "input_audio_buffer_commit_empty",
                     "the commit holds no audio: none came since the last commit".to_owned(),
                 ),
-                reason: "a commit without audio since the last one",
+                reason: "a commit without audio since the last one".to_owned(),
             };
         }
         self.items += 1;
@@ -405,8 +408,20 @@ mod tests {
         let mut realtime = Realtime::new(Duration::from_secs(1));
 
         assert_eq!(realtime.receive(&append(&pcm(14_400))), Action::None);
-        let action = realtime.receive(&append(&pcm(14_400)));
-        assert_eq!(error_code(action), "recording_too_long");
+        match realtime.receive(&append(&pcm(14_400))) {
+            Action::Refuse {
+                event:
+                    ServerEvent::Error {
+                        error: ErrorBody { code, .. },
+                        ..
+                    },
+                reason,
+            } => {
+                assert_eq!(code, "recording_too_long");
+                assert_eq!(reason, "audio since the last commit past max_seconds = 1");
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(realtime.receive(&append(&pcm(2400))), Action::None);
         let not_base64 = json!({"type": "input_audio_buffer.append", "audio": "not base64!"});
         assert_eq!(realtime.receive(&not_base64.to_string()), Action::None);

@@ -489,12 +489,12 @@ answers with one `conversation.item.input_audio_transcription.completed` that ho
 server has answered. A recording without speech gets an empty text and sends nothing to the final server. When the final
 server fails, the client gets an `error` event and the gateway's log, on stderr, says why. A commit without audio since
 the last one gets an `error` event (`input_audio_buffer_commit_empty`) and a line in the log, not an empty text. Audio
-since the last commit longer than `max_seconds` gets one `error` event: the gateway discards it and the rest of that
-audio up to the next commit, which then gets no answer. The gateway does no turn detection of its own, so a
-`session.update` whose `turn_detection` is not `null` gets an `error` event. Another audio format, another event or a
-binary frame also gets an `error` event. The gateway sends no live text yet, and the model and language a client names
-are not used: the final server gets the configured model and no language, so it detects the language unless it has a
-default of its own.
+since the last commit longer than `max_seconds` gets one `error` event and a line in the log: the gateway discards it
+and the rest of that audio up to the next commit, which then gets no answer. The gateway does no turn detection of its
+own, so a `session.update` whose `turn_detection` is not `null` gets an `error` event. Another audio format, another
+event or a binary frame also gets an `error` event. The gateway sends no live text yet, and the model and language a
+client names are not used: the final server gets the configured model and no language, so it detects the language unless
+it has a default of its own.
 
 ## Development
 
