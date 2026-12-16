@@ -361,7 +361,8 @@ mod tests {
 
     #[test]
     fn the_correction_refusals_hold_none_of_the_words_dictate_classifies_errors_by() {
-        // Dictate's DictateApiException.fromHttp reads these in the code, type and message of an error.
+        // Dictate reads these in an error's code, type and message: DictateApiException.fromHttp to classify it,
+        // OpenAiCompatibleClient.isReasoningEffortRejected (the message only) to send it again.
         let classified = [
             "model",
             "api key",
