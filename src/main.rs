@@ -181,7 +181,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
         terms,
         max_recording,
     } = gateway::config::load(&path)?;
-    gateway::exit_on_sigterm()?;
+    gateway::exit_on_sigterm().map_err(|error| format!("cannot handle SIGTERM: {error}"))?;
     let listener =
         TcpListener::bind(listen).map_err(|error| format!("cannot listen at {listen}: {error}"))?;
     let gateway = Gateway::new(
