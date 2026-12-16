@@ -31,7 +31,7 @@ wildcards = "deny"
 highlight = "all"
 deny = []
 skip = [
-    { crate = "syn@2.0.119", reason = "proc-macros still on syn 2 beside the syn 3 of the rest: enumflags2_derive through reis, and the jni, ndk, num and windows ones of cpal and rustls-platform-verifier on Android and Windows" },
+    { crate = "syn@2.0.119", reason = "enumflags2_derive, through reis, is still on syn 2 beside the syn 3 of the rest" },
     { crate = "getrandom@0.4.3", reason = "tungstenite's rand 0.10 is on getrandom 0.4 beside the getrandom 0.2 that ring uses" },
 ]
 skip-tree = []
