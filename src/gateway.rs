@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use std::{process, thread};
 
+use serde::Serialize;
 use signal_hook::consts::SIGTERM;
 use signal_hook::iterator::Signals;
 use tungstenite::http::StatusCode;
@@ -22,7 +23,7 @@ use crate::log;
 use crate::session::{FinalServer, LiveServer, NotTranscribed, Recording, SpeechDetector};
 
 use self::dictate::{CHAT_COMPLETIONS_PATH, DictateEndpoint};
-use self::http::{Answer, BodyLength, ErrorType, Head, HeadError, MAX_BODY, MAX_HEAD};
+use self::http::{Answer, BodyLength, Head, HeadError, MAX_BODY, MAX_HEAD};
 use self::live::{Live, LiveItem, Outgoing};
 use self::realtime::{Action, Realtime, ServerEvent};
 
@@ -135,7 +136,7 @@ impl Gateway {
                         reason: format!(
                             "its head is longer than {MAX_HEAD} bytes or has too many headers"
                         ),
-                        answer: Answer::error(
+                        answer: failure(
                             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                             ErrorType::InvalidRequest,
                             "request_head_too_large",
@@ -150,7 +151,7 @@ impl Gateway {
                     &mut stream,
                     peer,
                     &Refusal {
-                        answer: Answer::error(
+                        answer: failure(
                             StatusCode::BAD_REQUEST,
                             ErrorType::InvalidRequest,
                             "invalid_request",
@@ -186,7 +187,7 @@ impl Gateway {
                 format!("the gateway serves no {} {}", head.method, head.path)
             };
             return Some(Refusal {
-                answer: Answer::error(
+                answer: failure(
                     StatusCode::NOT_FOUND,
                     ErrorType::InvalidRequest,
                     "unknown_url",
@@ -203,7 +204,7 @@ impl Gateway {
             .is_some_and(|value| self.key.authorizes(value));
         (!authorized).then(|| Refusal {
             reason: "it carries no valid gateway key".to_owned(),
-            answer: Answer::error(
+            answer: failure(
                 StatusCode::UNAUTHORIZED,
                 ErrorType::InvalidRequest,
                 "invalid_api_key",
@@ -221,7 +222,7 @@ impl Gateway {
                     peer,
                     &Refusal {
                         reason: format!("its body of {length} bytes is longer than {MAX_BODY}"),
-                        answer: Answer::error(
+                        answer: failure(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             ErrorType::InvalidRequest,
                             "request_too_large",
@@ -237,7 +238,7 @@ impl Gateway {
                     peer,
                     &Refusal {
                         reason: "its body has a transfer coding".to_owned(),
-                        answer: Answer::error(
+                        answer: failure(
                             StatusCode::LENGTH_REQUIRED,
                             ErrorType::InvalidRequest,
                             "length_required",
@@ -426,9 +427,51 @@ fn handshake(stream: DeadlineStream, peer: &str) -> Option<WebSocket<DeadlineStr
     Some(socket)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum ErrorType {
+    #[serde(rename = "invalid_request_error")]
+    InvalidRequest,
+    #[serde(rename = "server_error")]
+    Server,
+}
+
+/// OpenAI's error object, in an HTTP answer and in a WebSocket's `error` event alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ErrorBody {
+    #[serde(rename = "type")]
+    pub(crate) kind: ErrorType,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+/// OpenAI's answer to a failed HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Failure {
+    error: ErrorBody,
+}
+
+fn failure<B: From<Failure>>(
+    status: StatusCode,
+    kind: ErrorType,
+    code: &'static str,
+    message: String,
+) -> Answer<B> {
+    Answer {
+        status,
+        body: Failure {
+            error: ErrorBody {
+                kind,
+                code,
+                message,
+            },
+        }
+        .into(),
+    }
+}
+
 struct Refusal {
     reason: String,
-    answer: Answer,
+    answer: Answer<Failure>,
 }
 
 fn refuse(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
@@ -439,7 +482,7 @@ fn refuse(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
     answer(stream, peer, &refusal.answer);
 }
 
-fn answer(stream: &mut DeadlineStream, peer: &str, answer: &Answer) {
+fn answer(stream: &mut DeadlineStream, peer: &str, answer: &Answer<impl Serialize>) {
     if let Err(error) = http::write_answer(stream, answer) {
         log::eprint(format_args!("cannot answer {peer}: {error}"));
     }

@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::audio::resample::Resampler;
 use crate::session::Recording;
 
-use super::http::{ErrorBody, ErrorType};
+use super::{ErrorBody, ErrorType};
 
 /// The one audio format OpenAI's realtime API takes as PCM: 16-bit little-endian mono at 24 kHz.
 const PCM_RATE: u32 = 24_000;

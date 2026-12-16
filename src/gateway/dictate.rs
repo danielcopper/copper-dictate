@@ -8,7 +8,8 @@ use tungstenite::http::StatusCode;
 use crate::log;
 use crate::session::{Correction, Replacement, replaced_and_filtered};
 
-use super::http::{Answer, ErrorType};
+use super::http::Answer;
+use super::{ErrorType, Failure, failure};
 
 /// The path of OpenAI's Chat Completions API, which Dictate's rewording posts to.
 pub(super) const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -49,6 +50,19 @@ pub(super) struct ChatCompletion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub(super) enum Reply {
+    Completion(ChatCompletion),
+    Failure(Failure),
+}
+
+impl From<Failure> for Reply {
+    fn from(failure: Failure) -> Self {
+        Self::Failure(failure)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Choice {
     index: u32,
     message: AssistantMessage,
@@ -70,12 +84,12 @@ impl DictateEndpoint {
         }
     }
 
-    pub(super) fn answer(&self, body: &[u8], peer: &str) -> Answer {
+    pub(super) fn answer(&self, body: &[u8], peer: &str) -> Answer<Reply> {
         let Some(correction) = &self.correction else {
             log::eprint(format_args!(
                 "refused a correction request from {peer}: the correction is not configured, as gateway.toml has no [correction] section that is turned on"
             ));
-            return Answer::error(
+            return failure(
                 StatusCode::NOT_IMPLEMENTED,
                 ErrorType::Server,
                 "correction_not_configured",
@@ -90,7 +104,7 @@ impl DictateEndpoint {
                     error.line(),
                     error.column()
                 ));
-                return Answer::error(
+                return failure(
                     StatusCode::BAD_REQUEST,
                     ErrorType::InvalidRequest,
                     "invalid_request",
@@ -102,7 +116,7 @@ impl DictateEndpoint {
             log::eprint(format_args!(
                 "refused a correction request from {peer}: its last user message holds no text between <text> and </text>"
             ));
-            return Answer::error(
+            return failure(
                 StatusCode::BAD_REQUEST,
                 ErrorType::InvalidRequest,
                 "no_text_frame",
@@ -111,13 +125,16 @@ impl DictateEndpoint {
             );
         };
         match correction.correction.correct(text) {
-            Ok(corrected) => Answer::ok(self.completion(
-                &correction.model,
-                replaced_and_filtered(&corrected, &self.replacements),
-            )),
+            Ok(corrected) => Answer {
+                status: StatusCode::OK,
+                body: Reply::Completion(self.completion(
+                    &correction.model,
+                    replaced_and_filtered(&corrected, &self.replacements),
+                )),
+            },
             Err(reason) => {
                 log::eprint(format_args!("no corrected text for {peer}: {reason}"));
-                Answer::error(
+                failure(
                     StatusCode::BAD_GATEWAY,
                     ErrorType::Server,
                     "correction_failed",
@@ -166,7 +183,7 @@ mod tests {
     use serde_json::{Value, json};
     use tungstenite::http::StatusCode;
 
-    use super::{Answer, DictateEndpoint, ModelCorrection};
+    use super::{Answer, DictateEndpoint, ModelCorrection, Reply};
     use crate::session::{Correction, Replacement};
 
     /// Dictate's `REWORDING_TEXT_FRAME`, which itself names the tags.
@@ -204,7 +221,7 @@ mod tests {
         )
     }
 
-    fn json_of(answer: &Answer) -> Value {
+    fn json_of(answer: &Answer<Reply>) -> Value {
         serde_json::to_value(&answer.body).unwrap()
     }
 

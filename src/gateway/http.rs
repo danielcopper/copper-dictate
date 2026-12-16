@@ -3,8 +3,6 @@ use std::io::{self, Read, Write};
 use serde::Serialize;
 use tungstenite::http::StatusCode;
 
-use super::dictate::ChatCompletion;
-
 pub(super) const MAX_HEAD: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 /// A rewording request of a long dictation is a few tens of kilobytes.
@@ -112,64 +110,16 @@ pub(super) fn read_body(stream: &mut impl Read, head: &Head, length: usize) -> i
     Ok(body)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum ErrorType {
-    #[serde(rename = "invalid_request_error")]
-    InvalidRequest,
-    #[serde(rename = "server_error")]
-    Server,
-}
-
-/// OpenAI's error object, in an HTTP answer and in a WebSocket's `error` event alike.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct ErrorBody {
-    #[serde(rename = "type")]
-    pub(crate) kind: ErrorType,
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub(super) enum Body {
-    Completion(ChatCompletion),
-    Error { error: ErrorBody },
-}
-
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Answer {
+pub(super) struct Answer<B> {
     pub(super) status: StatusCode,
-    pub(super) body: Body,
+    pub(super) body: B,
 }
 
-impl Answer {
-    pub(super) fn ok(completion: ChatCompletion) -> Self {
-        Self {
-            status: StatusCode::OK,
-            body: Body::Completion(completion),
-        }
-    }
-
-    pub(super) fn error(
-        status: StatusCode,
-        kind: ErrorType,
-        code: &'static str,
-        message: String,
-    ) -> Self {
-        Self {
-            status,
-            body: Body::Error {
-                error: ErrorBody {
-                    kind,
-                    code,
-                    message,
-                },
-            },
-        }
-    }
-}
-
-pub(super) fn write_answer(stream: &mut impl Write, answer: &Answer) -> io::Result<()> {
+pub(super) fn write_answer(
+    stream: &mut impl Write,
+    answer: &Answer<impl Serialize>,
+) -> io::Result<()> {
     let body = serde_json::to_string(&answer.body).map_err(io::Error::other)?;
     write!(
         stream,
