@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0](https://github.com/danielcopper/copper-dictate/compare/v0.2.0...v0.3.0) (2026-12-16)
+
+
+### Features
+
+* **gateway:** correct the text through a Dictate endpoint ([#84](https://github.com/danielcopper/copper-dictate/issues/84)) ([997dea4](https://github.com/danielcopper/copper-dictate/commit/997dea40521ac2965b8175d6d2bf2c82acae0407)), closes [#77](https://github.com/danielcopper/copper-dictate/issues/77)
+* **gateway:** serve the final text over the realtime transcription protocol ([#81](https://github.com/danielcopper/copper-dictate/issues/81)) ([d936050](https://github.com/danielcopper/copper-dictate/commit/d936050050a70a2eca432df294f83d38a26dab06)), closes [#75](https://github.com/danielcopper/copper-dictate/issues/75)
+* **gateway:** stream the agreed live text as deltas ([#83](https://github.com/danielcopper/copper-dictate/issues/83)) ([6afc6c2](https://github.com/danielcopper/copper-dictate/commit/6afc6c25eea073deb64ad5a7ca034bd81434879c)), closes [#76](https://github.com/danielcopper/copper-dictate/issues/76)
+
 ## [0.2.0](https://github.com/danielcopper/copper-dictate/compare/v0.1.0...v0.2.0) (2026-12-15)
 
 
