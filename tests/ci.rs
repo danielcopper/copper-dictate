@@ -42,3 +42,42 @@ fn ci_lints_and_builds_with_and_without_the_desktop_feature() {
         "the tests without the desktop feature: {runs:#?}"
     );
 }
+
+#[test]
+fn the_gate_lints_builds_and_tests_without_the_desktop_feature() {
+    let mise: toml::Table = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/mise.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let tasks = &mise["tasks"];
+    let gate = tasks["gate"]["depends"].as_array().unwrap();
+    let server: Vec<&str> = tasks["server"]["run"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run.as_str().unwrap())
+        .collect();
+
+    assert!(
+        gate.iter().any(|task| task.as_str() == Some("server")),
+        "{gate:?}"
+    );
+    assert!(
+        server
+            .iter()
+            .any(|run| run.starts_with("cargo clippy --all-targets")
+                && run.contains("--no-default-features")
+                && run.contains("-D warnings")),
+        "{server:#?}"
+    );
+    assert!(
+        server.contains(&"bash scripts/check-server-build.sh"),
+        "{server:#?}"
+    );
+    assert!(
+        server.iter().any(
+            |run| run.starts_with("cargo nextest run") && run.contains("--no-default-features")
+        ),
+        "{server:#?}"
+    );
+}
