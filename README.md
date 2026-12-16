@@ -553,7 +553,12 @@ client still sending a large body may see it reset instead.
 
 The toolchain comes from [mise](https://mise.jdx.dev/): `rust-toolchain.toml` pins Rust, `mise.toml` the cargo tools and
 deno. Building also needs the ALSA development files and `pkg-config` (Debian and Ubuntu: `libasound2-dev pkg-config`),
-and the tests fontconfig and a font (`fontconfig fonts-dejavu-core`).
+and the tests fontconfig and a font (`fontconfig fonts-dejavu-core`). What only the desktop client uses (the daemon, the
+platform parts, the microphone, the kept recording, the dictation session and its configuration) sits behind the
+`desktop` Cargo feature, which is on by default. A build for a server leaves it out with
+`cargo build --release --no-default-features`: that binary has only the `gateway` subcommand, needs neither the ALSA
+development files nor `pkg-config`, and holds no ALSA, Wayland or D-Bus code; `mise run server` lints, builds and tests
+it that way, and `scripts/check-server-build.sh` checks the libraries it needs.
 
 ```sh
 mise run setup   # install the toolchain, the cargo tools and deno, enable the repository's git hooks
@@ -577,8 +582,9 @@ and feeds in `src/daemon/overlay.rs`. The configuration (`config.rs`), the XDG d
 `src/gateway/realtime.rs`, the audio of an item as the live server follows it and its deltas in `src/gateway/live.rs`,
 the Dictate endpoint in `src/gateway/dictate.rs`, the reading of a request's head and body and the writing of an HTTP
 answer in `src/gateway/http.rs` and its configuration in `src/gateway/config.rs`; `tests/gateway.rs` runs it as a
-process against a fake final server, a fake live server and a fake correction server. Beside the crate,
-`deploy/live-server/` holds the live server's reference deployment, which `tests/live_server.rs` tests.
+process against a fake final server, a fake live server and a fake correction server, and `tests/ci.rs` checks that CI
+lints and builds with and without the `desktop` feature. Beside the crate, `deploy/live-server/` holds the live server's
+reference deployment, which `tests/live_server.rs` tests.
 
 ## License
 
