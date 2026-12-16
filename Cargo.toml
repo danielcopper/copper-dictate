@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18"
+data-encoding = "2"
 earshot = "2"
 futures-core = "0.3"
 reis = "0.7"
@@ -23,6 +24,7 @@ smithay-client-toolkit = { version = "0.21", default-features = false }
 swash = "0.2"
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # The platform verifier, not webpki-roots: that crate's CDLA-Permissive-2.0 licence is not in deny.toml.
 ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
 wayland-client = "0.31"

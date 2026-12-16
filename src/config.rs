@@ -114,6 +114,18 @@ impl ApiKey {
     pub(crate) fn bearer(&self) -> String {
         format!("Bearer {}", self.0)
     }
+
+    /// Whether an `Authorization` header carries this key, compared in a time that does not tell
+    /// how much of it matched.
+    pub(crate) fn authorizes(&self, authorization: &[u8]) -> bool {
+        let expected = self.bearer();
+        expected.len() == authorization.len()
+            && expected
+                .bytes()
+                .zip(authorization)
+                .fold(0, |difference, (a, b)| difference | (a ^ b))
+                == 0
+    }
 }
 
 impl fmt::Debug for ApiKey {
@@ -192,7 +204,7 @@ impl Default for NotificationsSection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FinalSection {
+pub(crate) struct FinalSection {
     endpoint: String,
     model: String,
     api_key_file: Option<PathBuf>,
@@ -311,13 +323,7 @@ pub(crate) fn path(env: Env<'_>) -> Result<PathBuf, ConfigError> {
 }
 
 pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
-    let text = fs::read_to_string(path).map_err(|source| match source.kind() {
-        io::ErrorKind::NotFound => ConfigError::Missing(path.to_owned()),
-        _ => ConfigError::Read {
-            path: path.to_owned(),
-            source,
-        },
-    })?;
+    let text = read(path)?;
     let invalid = |message: String| ConfigError::Invalid {
         path: path.to_owned(),
         message,
@@ -385,7 +391,17 @@ pub(crate) fn load(path: &Path, env: Env<'_>) -> Result<Config, ConfigError> {
     })
 }
 
-fn final_server(
+pub(crate) fn read(path: &Path) -> Result<String, ConfigError> {
+    fs::read_to_string(path).map_err(|source| match source.kind() {
+        io::ErrorKind::NotFound => ConfigError::Missing(path.to_owned()),
+        _ => ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        },
+    })
+}
+
+pub(crate) fn final_server(
     section: FinalSection,
     path: &Path,
     env: Env<'_>,
@@ -509,17 +525,7 @@ fn api_key(
     env: Env<'_>,
 ) -> Result<Option<ApiKey>, ConfigError> {
     match key_file {
-        Some(key_file) => {
-            let key_file = path.parent().unwrap_or(Path::new("")).join(key_file);
-            let key = fs::read(&key_file)
-                .map_err(KeyError::Read)
-                .and_then(|raw| ApiKey::parse(&raw));
-            Ok(Some(key.map_err(|problem| ConfigError::KeyFile {
-                path: key_file,
-                config: path.to_owned(),
-                problem,
-            })?))
-        }
+        Some(key_file) => from_key_file(&key_file, path).map(Some),
         None => match env(variable) {
             Some(value) if !value.is_empty() => Ok(Some(
                 ApiKey::parse(value.as_encoded_bytes()).map_err(variable_error)?,
@@ -529,7 +535,19 @@ fn api_key(
     }
 }
 
-fn terms(terms: &[String]) -> Result<Vec<String>, String> {
+pub(crate) fn from_key_file(key_file: &Path, path: &Path) -> Result<ApiKey, ConfigError> {
+    let key_file = path.parent().unwrap_or(Path::new("")).join(key_file);
+    fs::read(&key_file)
+        .map_err(KeyError::Read)
+        .and_then(|raw| ApiKey::parse(&raw))
+        .map_err(|problem| ConfigError::KeyFile {
+            path: key_file,
+            config: path.to_owned(),
+            problem,
+        })
+}
+
+pub(crate) fn terms(terms: &[String]) -> Result<Vec<String>, String> {
     terms
         .iter()
         .map(|term| {

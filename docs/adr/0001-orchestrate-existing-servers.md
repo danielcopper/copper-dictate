@@ -1,13 +1,14 @@
 ---
 status: accepted
 decided: 2026-11-26
-updated: 2026-12-06
+updated: 2026-12-16
 ---
 
 # Orchestrate existing servers instead of shipping one
 
-Decided in the PRD, [#4](https://github.com/danielcopper/copper-dictate/issues/4) (D2), and extended in
-[#44](https://github.com/danielcopper/copper-dictate/issues/44) (D1, D2, D19 and D20).
+Decided in the PRD, [#4](https://github.com/danielcopper/copper-dictate/issues/4) (D2), extended in
+[#44](https://github.com/danielcopper/copper-dictate/issues/44) (D1, D2, D19 and D20), and updated for the gateway in
+[#73](https://github.com/danielcopper/copper-dictate/issues/73) (D13).
 
 ## Context
 
@@ -25,6 +26,11 @@ WebSocket server that streams text or a transcription endpoint the client sends 
 the optional correction of the text from an OpenAI-compatible `/v1/chat/completions` endpoint (#44, D2). Either the
 final server or the live server alone works: without a final server, the live text at stop takes the final text's place
 (#44, D1 and D19). Which models they serve is configuration, not code.
+
+copper-dictate serves no model of its own. Besides the desktop client, `copper-dictate gateway` offers the same
+orchestration of the existing servers to other clients, such as Dictate on Android, over a protocol they already speak,
+OpenAI's realtime transcription WebSocket; it is a server only in that it serves that orchestration, and its text comes
+from the same final server (#73, D13).
 
 ## Considered options
 
@@ -50,5 +56,8 @@ final server or the live server alone works: without a final server, the live te
 - The live server is a second server to run, so the live preview is optional: with only a final server, the client still
   dictates, and with only a live server too (#44, D1). The correction is a further optional server; without it, the text
   goes in as transcribed.
+- The gateway is a server copper-dictate runs, beside the servers it orchestrates: it speaks the protocol of the clients
+  it serves as well as theirs, follows that protocol's changes, and needs a key of its own, since it spends the servers'
+  work on behalf of whoever reaches it (#73, D13).
 - Someone without servers of their own is to start them from the reference compose files the repository will ship (#4,
   D11); operating the servers is not part of the client.

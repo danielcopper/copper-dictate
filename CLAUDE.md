@@ -43,7 +43,14 @@ server's API key comes from its `api_key_file` or its variable (`COPPER_DICTATE_
 `COPPER_DICTATE_LIVE_API_KEY`, `COPPER_DICTATE_CORRECTION_API_KEY`), never from that file. The session logic in
 `src/session.rs` is platform-independent, with the audio source, the speech detection, the final server, the live
 server, the correction, the insertion, the copy to the clipboard, the kept recording, the notifications and the overlay
-behind traits. Planned: the live text from a realtime WebSocket server.
+behind traits. On a server, `copper-dictate gateway` offers the client's orchestration of the existing servers to other
+clients, such as Dictate on Android: it reads `gateway.toml` in copper-dictate's configuration directory (or the file
+`--config` names), with every key from a file, listens at `listen` and serves OpenAI's realtime transcription WebSocket
+at `/v1/realtime` in plain `ws://` to requests carrying its own bearer key; at a client's `input_audio_buffer.commit` it
+trims the audio streamed since, at 24 kHz, to its speech, sends it at 16 kHz with the vocabulary prompt to the final
+server and answers one `conversation.item.input_audio_transcription.completed` with the final text, an empty one without
+speech, or an `error` event whose reason goes to its log. Planned: the live text from a realtime WebSocket server, and
+the gateway's live text, Dictate endpoint and container image.
 
 ## Where decisions live
 
@@ -77,15 +84,16 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   the daemon, with `daemon/protocol.rs` (the socket path and the one-JSON-message-per-line framing, for the socket and
   the overlay's standard input), `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and
   `daemon/overlay.rs` (the overlay process the daemon starts and feeds); `config.rs`, `xdg.rs` and `log.rs` (every log
-  line, which adds the `copper-dictate:` prefix) at the top; `src/platform/` the platform parts (today the insertion on
-  KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs` and
-  `remote_desktop.rs` beside it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which
-  `platform/kde_overlay.rs` puts together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in
-  `platform/kde_overlay/`; and the setup of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together
-  from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in `autostart.rs`). A directory's module
-  is the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary
-  or a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live server's reference
-  deployment (Dockerfile, compose file and its start step).
+  line, which adds the `copper-dictate:` prefix) at the top; `src/gateway.rs` the gateway, with the realtime protocol's
+  events in `gateway/realtime.rs` and its configuration in `gateway/config.rs`; `src/platform/` the platform parts
+  (today the insertion on KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`,
+  `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in `notifications.rs`; the overlay on KDE
+  Plasma, which `platform/kde_overlay.rs` puts together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and
+  `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs`
+  puts together from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in `autostart.rs`). A
+  directory's module is the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes
+  once a second binary or a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live
+  server's reference deployment (Dockerfile, compose file and its start step).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
