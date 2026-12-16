@@ -96,6 +96,27 @@ jobs:
           name: clippy-report
           path: clippy-report.json
 
+  # The build for a server, without the desktop feature and without the ALSA
+  # development files the other jobs install.
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
+      - *mise
+
+      - name: Clippy without the desktop feature
+        run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
+
+      - name: Build without the desktop feature and check that it needs no desktop library
+        run: bash scripts/check-server-build.sh
+
+      - name: Run the tests without the desktop feature
+        run: cargo nextest run --no-default-features --locked
+
   deny:
     runs-on: ubuntu-latest
     timeout-minutes: 10
