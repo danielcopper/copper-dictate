@@ -1022,6 +1022,17 @@ fn the_docs_describe_the_gateway() {
         doc("GLOSSARY.md").contains("**Dictate endpoint**:"),
         "GLOSSARY.md"
     );
+    assert!(
+        doc("GLOSSARY.md").contains("**Transcriptions endpoint**:"),
+        "GLOSSARY.md"
+    );
+    for path in ["README.md", "SECURITY.md", "CLAUDE.md"] {
+        let words = doc(path).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("the gateway's transcriptions endpoint"),
+            "{path}"
+        );
+    }
 }
 
 #[test]

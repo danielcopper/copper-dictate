@@ -130,43 +130,46 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   reverse proxy in front of it ends TLS. It accepts a WebSocket at `/v1/realtime` only from a request whose
   `Authorization` header carries the key in the file `api_key_file` in `[gateway]` names, compared in a time that does
   not depend on how much of it matches; any other WebSocket request gets `401` or `404`, any other request but one to
-  the Dictate endpoint or the transcription endpoint (below) gets an error answer, and the log names its address. It
-  serves at most 64 connections at a time and closes one over that before reading it, and one whose handshake or request
-  has not ended within 10 seconds. The audio a client streams stays in memory until its commit, up to `max_seconds` in
-  `[recording]` (15 minutes by default) per commit; audio past that is dropped with the rest before the next commit and
-  gets an `error` event. At the commit, the audio is trimmed to its speech and sent, as 16 kHz mono WAV with the
-  vocabulary prompt from `terms` in `[text]`, to the final endpoint in `gateway.toml` only, with the same rules as the
-  client's final request (no proxy variables, no redirects), and dropped once its text is back or the request failed;
-  nothing is written to disk, and a recording without speech is not sent. The final text goes back to that client alone.
-  A recording a client posts to the transcription endpoint, `/v1/audio/transcriptions`, with the same key, checked
-  before the body is read, in a body of at most `max_seconds` of 16-bit stereo at 48 kHz and 1 MiB more, stays in memory
-  while its request runs, is refused when it is longer than `max_seconds`, and goes the same way: trimmed to its speech,
-  as 16 kHz mono WAV with the vocabulary prompt and the `language` its form names, if any, to the final endpoint only,
-  and dropped once its text is back or the request failed; nothing of it is written to disk, a recording without speech
-  is not sent, and the form's `prompt`, `model` and other fields are dropped. Its text goes back to that client alone.
-  With a `[live]` section that is not `enabled = false`, while a client streams, windows of the speech of its audio
-  since its last commit, its pauses shortened, up to `window_ms` of 16 kHz mono WAV each, go at most once every
-  `interval_ms`, one at a time, to the live endpoint in `gateway.toml` only, with its `model` and no term list, under
-  the same rules, while new speech comes and until the live server has answered for the last of it, never after the
-  commit; the agreed words go back to that client alone as `delta` events. Without the section, or with it turned off,
-  no connection to a live server is opened. With a `[correction]` section that is not `enabled = false`, the Dictate
-  endpoint takes a `POST` to `/v1/chat/completions` with the same key, checked before the body is read, and a body of at
-  most 1 MiB, and sends the text between `<text>` and `</text>` at the end of its last user message, with `temperature`
-  0, copper-dictate's instructions and the whole term list from `[text]`, to the correction endpoint in `gateway.toml`
-  only, under the same rules, and drops the rest of the request; the text between `<text>` and `</text>` in the
-  correction's answer, after the replacement list and the filter for a repeated last sentence, goes back to that client
-  alone, and nothing of it is written to disk. Without the section, or with it turned off, no text goes to a language
-  model. Every key comes from its file in `gateway.toml`'s `api_key_file`, never from the environment, and each server's
-  key goes only into its own requests' `Authorization` header. The log on stderr holds the address it listens on, the
-  addresses of refused or broken connections and requests, with the method and path of a request it does not serve, of a
-  client whose commit held no audio and of one whose audio since its last commit ran past `max_seconds`, of a client
-  whose upload was refused and why, why a final text failed, also when its client had left, with up to 1000 characters
-  of the final server's error answer, and, once per item at its end, the address of a client whose item the live server
-  failed on, the item's id and why, with up to 1000 characters of its error answer, and the address of a client whose
-  correction failed and why, with up to 1000 characters of the correction server's error answer; no audio, no live text,
-  no final text and no text sent for correction. A client whose final text failed gets an `error` event or an error
-  answer without the reason, and one whose correction failed an error answer without it. The reference deployment in
-  `deploy/gateway/` runs it in a container as user 1000, not as root, with `gateway.toml` and its key files mounted
-  read-only from the directory `config/` beside its compose file, which Git ignores; the image holds no configuration
-  and no key, and the container publishes the gateway's port on `127.0.0.1` only unless `GATEWAY_ADDRESS` names another
-  address.
+  the Dictate endpoint or the gateway's transcriptions endpoint (below) gets an error answer, and the log names its
+  address. It serves at most 64 connections at a time and closes one over that before reading it, one whose handshake
+  has not ended within 10 seconds, and one whose request has not come whole within 10 seconds and as long again as its
+  declared body takes at 1 Mbit/s, after a `408` answer. After refusing a request before its body is read, it reads at
+  most 64 KiB or 2 seconds more of the body and drops it. The audio a client streams stays in memory until its commit,
+  up to `max_seconds` in `[recording]` (15 minutes by default) per commit; audio past that is dropped with the rest
+  before the next commit and gets an `error` event. At the commit, the audio is trimmed to its speech and sent, as 16
+  kHz mono WAV with the vocabulary prompt from `terms` in `[text]` and the language the client's `session.update` names,
+  if any, to the final endpoint in `gateway.toml` only, with the same rules as the client's final request (no proxy
+  variables, no redirects), and dropped once its text is back or the request failed; nothing is written to disk, and a
+  recording without speech is not sent. The final text goes back to that client alone. A recording a client posts to the
+  transcriptions endpoint, `/v1/audio/transcriptions`, with the same key, checked before the body is read, in a body of
+  at most `max_seconds` of 16-bit stereo at 48 kHz and 1 MiB more, stays in memory while its request runs, is refused
+  when it is longer than `max_seconds`, and goes the same way: trimmed to its speech, as 16 kHz mono WAV with the
+  vocabulary prompt and the `language` its form names, or else the first of its `languages[]`, if any, to the final
+  endpoint only, and dropped once its text is back or the request failed; nothing of it is written to disk, a recording
+  without speech is not sent, and the form's `prompt`, `model` and other fields are dropped. Its text goes back to that
+  client alone. With a `[live]` section that is not `enabled = false`, while a client streams, windows of the speech of
+  its audio since its last commit, its pauses shortened, up to `window_ms` of 16 kHz mono WAV each, go at most once
+  every `interval_ms`, one at a time, to the live endpoint in `gateway.toml` only, with its `model` and no term list,
+  under the same rules, while new speech comes and until the live server has answered for the last of it, never after
+  the commit; the agreed words go back to that client alone as `delta` events. Without the section, or with it turned
+  off, no connection to a live server is opened. With a `[correction]` section that is not `enabled = false`, the
+  Dictate endpoint takes a `POST` to `/v1/chat/completions` with the same key, checked before the body is read, and a
+  body of at most 1 MiB, and sends the text between `<text>` and `</text>` at the end of its last user message, with
+  `temperature` 0, copper-dictate's instructions and the whole term list from `[text]`, to the correction endpoint in
+  `gateway.toml` only, under the same rules, and drops the rest of the request; the text between `<text>` and `</text>`
+  in the correction's answer, after the replacement list and the filter for a repeated last sentence, goes back to that
+  client alone, and nothing of it is written to disk. Without the section, or with it turned off, no text goes to a
+  language model. Every key comes from its file in `gateway.toml`'s `api_key_file`, never from the environment, and each
+  server's key goes only into its own requests' `Authorization` header. The log on stderr holds the address it listens
+  on, the addresses of refused or broken connections and requests, with the method and path of a request it does not
+  serve, of a client whose commit held no audio and of one whose audio since its last commit ran past `max_seconds`, of
+  a client whose upload was refused and why, why a final text failed, also when its client had left, with up to 1000
+  characters of the final server's error answer, and, once per item at its end, the address of a client whose item the
+  live server failed on, the item's id and why, with up to 1000 characters of its error answer, and the address of a
+  client whose correction failed and why, with up to 1000 characters of the correction server's error answer; no audio,
+  no live text, no final text and no text sent for correction. A client whose final text failed gets an `error` event or
+  an error answer without the reason, and one whose correction failed an error answer without it. The reference
+  deployment in `deploy/gateway/` runs it in a container as user 1000, not as root, with `gateway.toml` and its key
+  files mounted read-only from the directory `config/` beside its compose file, which Git ignores; the image holds no
+  configuration and no key, and the container publishes the gateway's port on `127.0.0.1` only unless `GATEWAY_ADDRESS`
+  names another address.
