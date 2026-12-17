@@ -1679,6 +1679,60 @@ fn a_request_for_another_path_or_without_the_key_is_refused_before_its_body_is_b
 }
 
 #[test]
+fn a_refused_client_still_sending_is_cut_off_about_2_seconds_after_its_answer() {
+    let closed = closed_after_refusal("drain-time", 0);
+
+    assert!(
+        (Duration::from_millis(1500)..Duration::from_millis(3500)).contains(&closed),
+        "closed {closed:?} after the answer"
+    );
+}
+
+#[test]
+fn a_refused_client_sending_over_64_kib_at_once_is_cut_off_before_2_seconds() {
+    let closed = closed_after_refusal("drain-bytes", 256 * 1024);
+
+    assert!(
+        closed < Duration::from_millis(1500),
+        "closed {closed:?} after the answer"
+    );
+}
+
+/// Sends a request with a wrong key, reads its `401`, then sends `burst` bytes of its body at once
+/// and 100 bytes every 100 ms; how long after the answer a write failed.
+fn closed_after_refusal(name: &str, burst: usize) -> Duration {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, name);
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream
+        .write_all(
+            b"POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\
+              Content-Length: 100000000\r\n\r\n",
+        )
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answered = Instant::now();
+    assert!(
+        answer.starts_with(b"HTTP/1.1 401 "),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+
+    let mut sent = stream.write_all(&vec![0; burst]);
+    while sent.is_ok() {
+        assert!(
+            answered.elapsed() < Duration::from_secs(10),
+            "the gateway still reads the refused body"
+        );
+        thread::sleep(Duration::from_millis(100));
+        sent = stream.write_all(&[0; 100]);
+    }
+    answered.elapsed()
+}
+
+#[test]
 fn a_body_with_a_transfer_coding_is_refused() {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, "dictate-411");
