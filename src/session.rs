@@ -3035,6 +3035,10 @@ mod tests {
             (self.0)(recording);
             EndedLive::default()
         }
+
+        fn interval(&self) -> Duration {
+            NO_LIMIT
+        }
     }
 
     fn followed(
@@ -3526,6 +3530,10 @@ mod tests {
                 let _ = release.lock().unwrap().recv();
             }
             self.ended.clone()
+        }
+
+        fn interval(&self) -> Duration {
+            Duration::from_millis(1)
         }
     }
 

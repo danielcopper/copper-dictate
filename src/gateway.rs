@@ -19,12 +19,14 @@ use tungstenite::http::StatusCode;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use crate::config::ApiKey;
-use crate::dictation::{FinalServer, LiveServer, NotTranscribed, Recording, SpeechDetector};
+use crate::dictation::{
+    FinalServer, HeldWords, LiveServer, NotTranscribed, Recording, SpeechDetector,
+};
 use crate::log;
 
 use self::dictate::{CHAT_COMPLETIONS_PATH, DictateEndpoint};
 use self::http::{Answer, BodyLength, Head, HeadError, MAX_BODY, MAX_HEAD};
-use self::live::{HeldWords, Live, LiveItem, Outgoing};
+use self::live::{Live, LiveItem, Outgoing};
 use self::realtime::{Action, Realtime, ServerEvent};
 
 /// The path OpenAI's realtime API serves its WebSocket at.
@@ -53,16 +55,10 @@ pub(crate) fn exit_on_sigterm() -> io::Result<()> {
     Ok(())
 }
 
-/// The live server the gateway follows each item's audio with, and the interval its windows go at.
-pub(crate) struct GatewayLiveServer {
-    pub(crate) server: Box<dyn LiveServer>,
-    pub(crate) interval: Duration,
-}
-
 pub(crate) struct Gateway {
     key: ApiKey,
     final_server: Box<dyn FinalServer>,
-    live_server: Option<GatewayLiveServer>,
+    live_server: Option<Box<dyn LiveServer>>,
     speech_detector: Box<dyn SpeechDetector>,
     max_recording: Duration,
     dictate: DictateEndpoint,
@@ -72,7 +68,7 @@ impl Gateway {
     pub(crate) fn new(
         key: ApiKey,
         final_server: Box<dyn FinalServer>,
-        live_server: Option<GatewayLiveServer>,
+        live_server: Option<Box<dyn LiveServer>>,
         speech_detector: Box<dyn SpeechDetector>,
         max_recording: Duration,
         dictate: DictateEndpoint,
@@ -288,7 +284,7 @@ impl Gateway {
                 let (items, queued_items) = mpsc::channel::<Arc<LiveItem>>();
                 let follower = thread::Builder::new().spawn_scoped(scope, move || {
                     for item in queued_items {
-                        if let Some(reason) = live_server.server.follow(&*item).failed {
+                        if let Some(reason) = live_server.follow(&*item).failed {
                             log::eprint(format_args!(
                                 "the live server failed on {} from {peer}: {reason}",
                                 item.item_id()
@@ -299,7 +295,7 @@ impl Gateway {
                 match follower {
                     Ok(_) => Some((
                         Live::new(items, outgoing.clone()),
-                        HeldWords::new(live_server.interval),
+                        HeldWords::new(live_server.interval()),
                     )),
                     Err(error) => {
                         log::eprint(format_args!("no live text for {peer}: {error}"));
@@ -514,7 +510,7 @@ fn talk(
     socket: &mut WebSocket<DeadlineStream>,
     peer: &str,
     mut realtime: Realtime,
-    live: &mut Option<(Live, HeldWords)>,
+    live: &mut Option<(Live, HeldWords<String>)>,
     jobs: &Sender<(String, Recording)>,
     incoming: &Receiver<Outgoing>,
     pending: &mut usize,
@@ -594,7 +590,7 @@ fn talk(
     }
 }
 
-fn read_timeout(held: Option<&HeldWords>, now: Instant) -> Duration {
+fn read_timeout(held: Option<&HeldWords<String>>, now: Instant) -> Duration {
     held.and_then(HeldWords::next_due).map_or(POLL, |due| {
         due.saturating_duration_since(now)
             .clamp(SHORTEST_POLL, POLL)
@@ -628,10 +624,10 @@ mod tests {
     use data_encoding::BASE64;
     use serde_json::json;
 
-    use super::live::{HeldWords, Live, LiveItem, Outgoing};
+    use super::live::{Live, LiveItem, Outgoing};
     use super::realtime::{Action, Realtime, ServerEvent};
     use super::{POLL, SHORTEST_POLL, read_timeout, received};
-    use crate::dictation::{LiveRecording, LiveText};
+    use crate::dictation::{HeldWords, LiveRecording, LiveText};
 
     fn append(samples: usize) -> String {
         json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&vec![0; 2 * samples])})
@@ -652,7 +648,7 @@ mod tests {
         assert_eq!(read_timeout(None, start), POLL);
         assert_eq!(read_timeout(Some(&held), start), POLL);
 
-        held.hold("item_1", "eins zwei", start);
+        held.hold(&"item_1".to_owned(), "eins zwei", start);
 
         assert_eq!(read_timeout(Some(&held), start), SHORTEST_POLL);
         held.due(start);

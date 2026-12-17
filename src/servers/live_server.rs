@@ -137,6 +137,10 @@ impl LiveServer for WindowedLiveServer {
             failed: following.failed,
         }
     }
+
+    fn interval(&self) -> Duration {
+        self.config.interval
+    }
 }
 
 impl WindowedLiveServer {
