@@ -16,7 +16,8 @@ pub(super) const TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
 /// The bytes per second of recording a body may hold: 16-bit PCM in two channels at 48 kHz.
 const MOST_BYTES_PER_SECOND: u64 = 48_000 * 2 * 2;
 
-/// A recording a client uploads, at [`Recording::SAMPLE_RATE`], with what its answer asks for.
+/// A recording a client uploads, at [`Recording::SAMPLE_RATE`], with the language and the response
+/// format its form names.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Upload {
     pub(super) recording: Recording,
@@ -98,6 +99,17 @@ pub(super) fn upload(
             ),
         ),
     })?;
+    if pcm.frames() == 0 {
+        return Err(Refusal {
+            reason: "its recording holds no audio".to_owned(),
+            answer: failure(
+                StatusCode::BAD_REQUEST,
+                ErrorType::InvalidRequest,
+                "audio_too_short",
+                "the recording holds no audio".to_owned(),
+            ),
+        });
+    }
     let seconds = max_recording.as_secs();
     let frames = u64::try_from(pcm.frames()).unwrap_or(u64::MAX);
     if frames > seconds.saturating_mul(u64::from(pcm.sample_rate)) {
@@ -299,6 +311,26 @@ mod tests {
                     "type": "invalid_request_error",
                     "code": "recording_too_long",
                     "message": "the recording is longer than the gateway's limit of 1 seconds"
+                }})
+            );
+        }
+    }
+
+    #[test]
+    fn a_recording_without_a_whole_frame_is_refused() {
+        let mut odd_byte = wav(16_000, 2, 0, 0);
+        odd_byte.push(0);
+        odd_byte[40..44].copy_from_slice(&1u32.to_le_bytes());
+        for file in [wav(16_000, 1, 0, 0), odd_byte] {
+            let (status, error) = refused(Some(&content_type()), &[("file", &file)], LIMIT);
+
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                error,
+                json!({"error": {
+                    "type": "invalid_request_error",
+                    "code": "audio_too_short",
+                    "message": "the recording holds no audio"
                 }})
             );
         }

@@ -169,31 +169,26 @@ impl Gateway {
                 return;
             }
         };
-        if let Some(refusal) = self.refusal(&head) {
-            refuse(&mut stream, peer, &refusal);
-        } else if head.upgrade {
-            stream.read_ahead = head.read;
-            self.realtime(stream, peer);
-        } else {
-            self.request(&mut stream, peer, &head);
+        match self.route(&head) {
+            Ok(Route::Realtime) => {
+                stream.read_ahead = head.read;
+                self.realtime(stream, peer);
+            }
+            Ok(Route::Post(endpoint)) => self.request(&mut stream, peer, &head, endpoint),
+            Err(refusal) => refuse(&mut stream, peer, &refusal),
         }
     }
 
-    /// Why the gateway serves no request with `head`, checked before its body is read.
-    fn refusal(&self, head: &Head) -> Option<Refusal> {
-        let served = if head.upgrade {
-            head.path == REALTIME_PATH
-        } else {
-            head.method == "POST"
-                && (head.path == CHAT_COMPLETIONS_PATH || head.path == TRANSCRIPTIONS_PATH)
-        };
-        if !served {
+    /// Where the gateway serves a request with `head`, or why it serves none, checked before its body
+    /// is read.
+    fn route(&self, head: &Head) -> Result<Route, Refusal> {
+        let Some(route) = Route::of(head) else {
             let reason = if head.upgrade {
                 format!("the gateway serves no WebSocket at {}", head.path)
             } else {
                 format!("the gateway serves no {} {}", head.method, head.path)
             };
-            return Some(Refusal {
+            return Err(Refusal {
                 answer: failure(
                     StatusCode::NOT_FOUND,
                     ErrorType::InvalidRequest,
@@ -204,28 +199,29 @@ impl Gateway {
                 ),
                 reason,
             });
-        }
+        };
         let authorized = head
             .authorization
             .as_deref()
             .is_some_and(|value| self.key.authorizes(value));
-        (!authorized).then(|| Refusal {
-            reason: "it carries no valid gateway key".to_owned(),
-            answer: failure(
-                StatusCode::UNAUTHORIZED,
-                ErrorType::InvalidRequest,
-                "invalid_api_key",
-                "the request carries no valid gateway key".to_owned(),
-            ),
-        })
+        if !authorized {
+            return Err(Refusal {
+                reason: "it carries no valid gateway key".to_owned(),
+                answer: failure(
+                    StatusCode::UNAUTHORIZED,
+                    ErrorType::InvalidRequest,
+                    "invalid_api_key",
+                    "the request carries no valid gateway key".to_owned(),
+                ),
+            });
+        }
+        Ok(route)
     }
 
-    fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head) {
-        let transcription = head.path == TRANSCRIPTIONS_PATH;
-        let max_body = if transcription {
-            transcriptions::max_body(self.max_recording)
-        } else {
-            MAX_BODY
+    fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head, endpoint: Endpoint) {
+        let max_body = match endpoint {
+            Endpoint::Dictate => MAX_BODY,
+            Endpoint::Transcriptions => transcriptions::max_body(self.max_recording),
         };
         let length = match head.body {
             BodyLength::Bytes(length) if length <= max_body => length,
@@ -264,8 +260,10 @@ impl Gateway {
             }
         };
         match http::read_body(stream, head, length) {
-            Ok(body) if transcription => self.transcription(stream, peer, head, body),
-            Ok(body) => answer(stream, peer, &self.dictate.answer(&body, peer)),
+            Ok(body) => match endpoint {
+                Endpoint::Dictate => answer(stream, peer, &self.dictate.answer(&body, peer)),
+                Endpoint::Transcriptions => self.transcription(stream, peer, head, body),
+            },
             Err(error) => unfinished(peer, &error),
         }
     }
@@ -285,38 +283,35 @@ impl Gateway {
                 return;
             }
         };
-        let written = match self.final_text(recording, language.as_deref()) {
+        match self.final_text(recording, language.as_deref()) {
             Ok(text) => match response_format {
-                ResponseFormat::Json => http::write_answer(
+                ResponseFormat::Json => answer(
                     stream,
+                    peer,
                     &Answer {
                         status: StatusCode::OK,
                         body: Transcription { text },
                     },
                 ),
-                ResponseFormat::Text => http::write_text_answer(
+                ResponseFormat::Text => answer_text(
                     stream,
+                    peer,
                     &Answer {
                         status: StatusCode::OK,
                         body: text,
                     },
                 ),
             },
-            Err(not_transcribed) => {
-                log::eprint(format_args!("no final text for {peer}: {not_transcribed}"));
-                http::write_answer(
-                    stream,
-                    &failure::<Failure>(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        ErrorType::Server,
-                        "final_text_failed",
-                        "the final text failed; the gateway's log says why".to_owned(),
-                    ),
-                )
-            }
-        };
-        if let Err(error) = written {
-            log::eprint(format_args!("cannot answer {peer}: {error}"));
+            Err(not_transcribed) => answer(
+                stream,
+                peer,
+                &Answer {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    body: Failure {
+                        error: final_text_failed(peer, &not_transcribed),
+                    },
+                },
+            ),
         }
     }
 
@@ -540,6 +535,28 @@ fn failure<B: From<Failure>>(
     }
 }
 
+enum Route {
+    Realtime,
+    Post(Endpoint),
+}
+
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Dictate,
+    Transcriptions,
+}
+
+impl Route {
+    fn of(head: &Head) -> Option<Self> {
+        match (head.upgrade, head.method.as_str(), head.path.as_str()) {
+            (true, _, REALTIME_PATH) => Some(Self::Realtime),
+            (false, "POST", CHAT_COMPLETIONS_PATH) => Some(Self::Post(Endpoint::Dictate)),
+            (false, "POST", TRANSCRIPTIONS_PATH) => Some(Self::Post(Endpoint::Transcriptions)),
+            _ => None,
+        }
+    }
+}
+
 struct Refusal {
     reason: String,
     answer: Answer<Failure>,
@@ -554,8 +571,26 @@ fn refuse(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
 }
 
 fn answer(stream: &mut DeadlineStream, peer: &str, answer: &Answer<impl Serialize>) {
-    if let Err(error) = http::write_answer(stream, answer) {
+    answered(peer, http::write_answer(stream, answer));
+}
+
+fn answer_text(stream: &mut DeadlineStream, peer: &str, answer: &Answer<String>) {
+    answered(peer, http::write_text_answer(stream, answer));
+}
+
+fn answered(peer: &str, written: io::Result<()>) {
+    if let Err(error) = written {
         log::eprint(format_args!("cannot answer {peer}: {error}"));
+    }
+}
+
+/// Logs why `peer` got no final text, and gives the error its client gets without the reason.
+fn final_text_failed(peer: &str, not_transcribed: &NotTranscribed) -> ErrorBody {
+    log::eprint(format_args!("no final text for {peer}: {not_transcribed}"));
+    ErrorBody {
+        kind: ErrorType::Server,
+        code: "final_text_failed",
+        message: "the final text failed; the gateway's log says why".to_owned(),
     }
 }
 
@@ -597,14 +632,7 @@ fn talk(
                     }
                     match result {
                         Ok(text) => realtime.completed(item_id, text),
-                        Err(failure) => {
-                            log::eprint(format_args!("no final text for {peer}: {failure}"));
-                            realtime.error(
-                                ErrorType::Server,
-                                "final_text_failed",
-                                "the final text failed; the gateway's log says why".to_owned(),
-                            )
-                        }
+                        Err(failure) => realtime.failed(final_text_failed(peer, &failure)),
                     }
                 }
             };

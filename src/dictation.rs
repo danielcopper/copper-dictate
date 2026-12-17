@@ -52,7 +52,7 @@ pub(crate) trait SpeechDetector: Send + Sync {
 pub(crate) const SPEECH_MARGIN: usize = Recording::SAMPLE_RATE as usize * 300 / 1000;
 
 pub(crate) trait FinalServer: Send + Sync {
-    /// `language` is the code of the language a client names, `None` for automatic detection.
+    /// `language` is the code of the language a client names; `None` sends none.
     fn transcribe(
         &self,
         recording: &Recording,

@@ -81,7 +81,6 @@ impl Pcm<'_> {
     }
 }
 
-/// Reads a WAV file of 16-bit PCM in one or two channels at any sample rate.
 pub(crate) fn pcm(wav: &[u8]) -> Result<Pcm<'_>, NotPcm> {
     let mut chunks = wav
         .strip_prefix(b"RIFF")

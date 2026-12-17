@@ -1962,6 +1962,26 @@ fn an_upload_that_is_no_wav_gets_an_error_and_sends_nothing_to_the_final_server(
 }
 
 #[test]
+fn an_upload_without_audio_gets_an_error_and_the_log_notes_it() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-empty");
+
+    let (status, error) = gateway.transcribe_json(
+        Some(KEY),
+        &upload_form(&wav_of(16_000, 1, &[]), "json", None),
+    );
+
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["error"]["code"], "audio_too_short", "{error}");
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a request from"))
+            .ends_with("its recording holds no audio")
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
 fn an_upload_past_the_recording_limit_gets_an_error_and_sends_nothing_to_the_final_server() {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start_with(
@@ -1985,7 +2005,8 @@ fn an_upload_past_the_recording_limit_gets_an_error_and_sends_nothing_to_the_fin
 }
 
 #[test]
-fn a_transcription_body_longer_than_max_seconds_of_48_khz_stereo_is_refused_unread() {
+fn a_transcription_body_longer_than_max_seconds_of_48_khz_stereo_and_a_mebibyte_more_is_refused_unread()
+ {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start_with(
         &final_server,

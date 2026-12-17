@@ -8,6 +8,9 @@ const MAX_HEADERS: usize = 64;
 /// A rewording request of a long dictation is a few tens of kilobytes.
 pub(super) const MAX_BODY: usize = 1024 * 1024;
 const READ_SIZE: usize = 4096;
+/// A body's buffer grows from this as its bytes come, so a declared length alone reserves no
+/// memory.
+const FIRST_BODY_CAPACITY: usize = 64 * 1024;
 
 pub(super) struct Head {
     pub(super) method: String,
@@ -104,11 +107,15 @@ fn parsed(request: &httparse::Request<'_, '_>, body_start: usize) -> Result<Head
 
 /// The body of `length` bytes after `head`; the bytes a client sent beyond it are dropped.
 pub(super) fn read_body(stream: &mut impl Read, head: &Head, length: usize) -> io::Result<Vec<u8>> {
-    let mut body = head.read[head.body_start..].to_vec();
-    body.truncate(length);
-    let start = body.len();
-    body.resize(length, 0);
-    stream.read_exact(&mut body[start..])?;
+    let read = &head.read[head.body_start..];
+    let read = &read[..read.len().min(length)];
+    let mut body = Vec::with_capacity(length.min(FIRST_BODY_CAPACITY).max(read.len()));
+    body.extend_from_slice(read);
+    let rest = u64::try_from(length - body.len()).unwrap_or(u64::MAX);
+    stream.take(rest).read_to_end(&mut body)?;
+    if body.len() < length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(body)
 }
 
@@ -125,7 +132,7 @@ pub(super) struct FormField<'a> {
 }
 
 /// The fields of a `multipart/form-data` body with `content_type`; the error says why the body is
-/// none.
+/// no form.
 pub(super) fn form_fields<'a>(
     content_type: &[u8],
     body: &'a [u8],
@@ -405,6 +412,18 @@ mod tests {
             read_body(&mut Cursor::new(&b""[..]), &short, 2).unwrap(),
             b"he"
         );
+    }
+
+    #[test]
+    fn a_body_is_read_as_it_comes_not_kept_ready_for_its_declared_length() {
+        let head = read_head(&mut Cursor::new(
+            &b"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nhel"[..],
+        ))
+        .unwrap();
+
+        let error = read_body(&mut Cursor::new(&b"lo"[..]), &head, usize::MAX).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

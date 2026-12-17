@@ -168,13 +168,17 @@ impl Realtime {
         code: &'static str,
         message: String,
     ) -> ServerEvent {
+        self.failed(ErrorBody {
+            kind,
+            code,
+            message,
+        })
+    }
+
+    pub(crate) fn failed(&mut self, error: ErrorBody) -> ServerEvent {
         ServerEvent::Error {
             event_id: self.event_id(),
-            error: ErrorBody {
-                kind,
-                code,
-                message,
-            },
+            error,
         }
     }
 
