@@ -33,7 +33,8 @@ use self::transcriptions::{ResponseFormat, TRANSCRIPTIONS_PATH, Transcription, U
 
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
-/// How long a request may take to come, its body included, and a WebSocket's handshake to end.
+/// How long a request's head, and its body beside the time `MICROS_PER_BODY_BYTE` gives it, may
+/// take to come, and a WebSocket's handshake to end.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A body may take this long per byte on top: it may come at 1 Mbit/s.
 const MICROS_PER_BODY_BYTE: u64 = 8;

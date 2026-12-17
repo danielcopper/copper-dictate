@@ -8,8 +8,8 @@ const MAX_HEADERS: usize = 64;
 /// A rewording request of a long dictation is a few tens of kilobytes.
 pub(super) const MAX_BODY: usize = 1024 * 1024;
 const READ_SIZE: usize = 4096;
-/// A body's buffer grows from this as its bytes come, so a declared length alone reserves no
-/// memory.
+/// A body's buffer grows from at most this as its bytes come, so a declared length alone reserves
+/// no more.
 const FIRST_BODY_CAPACITY: usize = 64 * 1024;
 
 pub(super) struct Head {

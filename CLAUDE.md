@@ -70,11 +70,12 @@ the text between `<text>` and `</text>` at the end of the request's last user me
 it with the whole term list and its growing time limit, then the replacement list from `[text]` and the filter for a
 repeated last sentence, and answers a `chat.completion` with the result; a request without that frame, a failed or late
 correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line. A request has 10 seconds
-to come whole and as long again as its declared body takes at 1 Mbit/s, or gets `408`; one the gateway refuses before
-its body is read is answered, half-closed and read for at most 64 KiB or 2 seconds more. `deploy/gateway/` builds the
-gateway into a container image without the desktop parts and runs it as user 1000 beside the live server's reference
-deployment, on its Compose network, with `gateway.toml` and its key files mounted read-only at `/config`. Planned: the
-live text from a realtime WebSocket server.
+to come whole and as long again as its declared body takes at 1 Mbit/s; one whose head has not come by then is closed
+with a log line, and one whose body has not gets `408` first; one the gateway refuses before its body is read is
+answered, half-closed and read for at most 64 KiB or 2 seconds more. `deploy/gateway/` builds the gateway into a
+container image without the desktop parts and runs it as user 1000 beside the live server's reference deployment, on its
+Compose network, with `gateway.toml` and its key files mounted read-only at `/config`. Planned: the live text from a
+realtime WebSocket server.
 
 ## Where decisions live
 

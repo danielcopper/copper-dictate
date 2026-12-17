@@ -573,12 +573,13 @@ and the log says the correction is not configured. Dictate does not send a reque
 would after a `5xx`, so its notice comes at once and a failed correction is paid for only once. The gateway checks a
 request's path and key before it reads its body: one to the Dictate endpoint or the gateway's transcriptions endpoint
 without the gateway's key gets `401`, and any other request that is not a WebSocket upgrade `404`. One to the Dictate
-endpoint whose body is over 1 MiB gets `413`. Any request with a transfer coding instead of a `Content-Length` gets
-`411`, one with a head over 16 KiB `431` and one that is not HTTP `400`. A request has 10 seconds to come whole, and as
-long again as its declared body takes at 1 Mbit/s, so an uploaded recording of 10 MB has 90 seconds; one that has not
-come whole by then gets `408` (`request_timeout`) and a line in the log. After a refusal before the body is read, the
-gateway stops writing and reads at most 64 KiB or 2 seconds more of the body before it closes the connection, so that a
-client still sending gets the answer instead of a reset.
+endpoint whose body is over 1 MiB gets `413`. One to either endpoint with the gateway's key and a transfer coding
+instead of a `Content-Length` gets `411`; any request with a head over 16 KiB gets `431`, and one that is not HTTP
+`400`. A request has 10 seconds to come whole, and as long again as its declared body takes at 1 Mbit/s, so an uploaded
+recording of 10 MB has 90 seconds; one whose head has not come by then is closed with a line in the log, and one whose
+body has not gets `408` (`request_timeout`) first. After a refusal before the body is read, the gateway stops writing
+and reads at most 64 KiB or 2 seconds more of the body before it closes the connection, so that a client still sending
+gets the answer instead of a reset.
 
 ### In a container
 

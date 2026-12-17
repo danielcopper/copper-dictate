@@ -1164,7 +1164,7 @@ fn a_body_has_one_deadline_with_its_head_however_slowly_its_bytes_come_and_gets_
     assert!(answer.contains(r#""code":"request_timeout""#), "{answer}");
 }
 
-/// Sends `start`, then a byte every 250 ms and `after_5_s` once five seconds passed, and checks that
+/// Sends `start`, then a byte about every 500 ms and `after_5_s` once five seconds passed, and checks that
 /// the gateway answers or closes ten seconds after the start; the answer.
 fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) -> String {
     let final_server = FakeServer::start(ok_answer(false));
