@@ -179,8 +179,12 @@ fn words_in(request: &[u8], window: usize) -> Value {
 }
 
 fn live_section(live_server: &FakeLiveServer) -> String {
+    live_section_every(live_server, 100)
+}
+
+fn live_section_every(live_server: &FakeLiveServer, interval_ms: u64) -> String {
     format!(
-        "[live]\nkind = \"transcription\"\nendpoint = {:?}\nmodel = \"parakeet\"\ninterval_ms = 100\n",
+        "[live]\nkind = \"transcription\"\nendpoint = {:?}\nmodel = \"parakeet\"\ninterval_ms = {interval_ms}\n",
         live_server.url
     )
 }
@@ -395,10 +399,35 @@ fn dictate(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) {
     send(socket, &json!({"type": "input_audio_buffer.commit"}));
 }
 
+/// When a live client commits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    /// Once no event came for two seconds after the last audio.
+    AfterQuiet,
+    /// As soon as the first delta came, without sending the rest of the audio.
+    AtFirstDelta,
+}
+
 /// Speaks as Dictate does, but sends the audio twice as fast as it plays, reading the events that
 /// come meanwhile, and commits once no event came for two seconds after it; every event until the
 /// first `completed` or `error`, and how many came before the last audio was sent.
 fn dictate_live(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) -> (Vec<Value>, usize) {
+    let (events, while_sending) = dictate_live_timed(socket, samples_24_khz, Commit::AfterQuiet);
+    (
+        events.into_iter().map(|(_, event)| event).collect(),
+        while_sending,
+    )
+}
+
+/// As [`dictate_live`], committing as `commit` says, with when each event came.
+fn dictate_live_timed(
+    socket: &mut WebSocket<TcpStream>,
+    samples_24_khz: &[i16],
+    commit: Commit,
+) -> (Vec<(Instant, Value)>, usize) {
+    let is_delta = |(_, event): &(Instant, Value)| {
+        event["type"] == "conversation.item.input_audio_transcription.delta"
+    };
     let mut events = Vec::new();
     send(
         socket,
@@ -408,6 +437,9 @@ fn dictate_live(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) -> (V
         }),
     );
     for piece in samples_24_khz.chunks(2400) {
+        if commit == Commit::AtFirstDelta && events.iter().any(is_delta) {
+            break;
+        }
         let bytes: Vec<u8> = piece
             .iter()
             .flat_map(|sample| sample.to_le_bytes())
@@ -419,18 +451,26 @@ fn dictate_live(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) -> (V
         events.extend(events_within(socket, Duration::from_millis(50)));
     }
     let while_sending = events.len();
-    loop {
-        let came = events_within(socket, Duration::from_secs(2));
-        if came.is_empty() {
+    let deadline = Instant::now() + WAIT;
+    while !(commit == Commit::AtFirstDelta && events.iter().any(is_delta)) {
+        let came = events_within(
+            socket,
+            match commit {
+                Commit::AfterQuiet => Duration::from_secs(2),
+                Commit::AtFirstDelta => Duration::from_millis(50),
+            },
+        );
+        if came.is_empty() && commit == Commit::AfterQuiet {
             break;
         }
+        assert!(Instant::now() < deadline, "no delta came: {events:?}");
         events.extend(came);
     }
     send(socket, &json!({"type": "input_audio_buffer.commit"}));
     socket.get_ref().set_read_timeout(Some(WAIT)).unwrap();
     loop {
-        let event = next_event(socket);
-        let last = event["type"] != "conversation.item.input_audio_transcription.delta";
+        let event = (Instant::now(), next_event(socket));
+        let last = !is_delta(&event);
         events.push(event);
         if last {
             return (events, while_sending);
@@ -438,7 +478,7 @@ fn dictate_live(socket: &mut WebSocket<TcpStream>, samples_24_khz: &[i16]) -> (V
     }
 }
 
-fn events_within(socket: &mut WebSocket<TcpStream>, time: Duration) -> Vec<Value> {
+fn events_within(socket: &mut WebSocket<TcpStream>, time: Duration) -> Vec<(Instant, Value)> {
     let deadline = Instant::now() + time;
     let mut events = Vec::new();
     loop {
@@ -448,7 +488,9 @@ fn events_within(socket: &mut WebSocket<TcpStream>, time: Duration) -> Vec<Value
         }
         socket.get_ref().set_read_timeout(Some(left)).unwrap();
         match socket.read() {
-            Ok(Message::Text(text)) => events.push(serde_json::from_str(&text).unwrap()),
+            Ok(Message::Text(text)) => {
+                events.push((Instant::now(), serde_json::from_str(&text).unwrap()));
+            }
             Ok(_) => {}
             Err(tungstenite::Error::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
@@ -508,6 +550,84 @@ fn while_a_client_sends_speech_its_deltas_add_up_to_the_agreed_text_with_no_word
         assert_eq!(delta["content_index"], 0, "{delta}");
         assert!(delta["event_id"].is_string(), "{delta}");
     }
+}
+
+#[test]
+fn each_agreed_word_reaches_the_client_in_a_delta_of_its_own_spread_over_the_interval() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let live_server = FakeLiveServer::hearing();
+    let gateway = Gateway::start_with(
+        &final_server,
+        "word-deltas",
+        &[],
+        &live_section_every(&live_server, 1000),
+    );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    let (mut events, _) =
+        dictate_live_timed(&mut socket, &speech_between_silence(), Commit::AfterQuiet);
+
+    events.pop();
+    let deltas: Vec<Value> = events.iter().map(|(_, event)| event.clone()).collect();
+    let text = joined(&deltas);
+    assert!(text.split(' ').count() >= 3, "{text:?}");
+    assert_eq!(
+        Some(text.as_str()),
+        SCRIPT
+            .get(..text.split(' ').count())
+            .map(|script| script.join(" "))
+            .as_deref(),
+    );
+    for delta in &deltas {
+        let word = delta["delta"].as_str().unwrap().trim_start();
+        assert!(
+            !word.is_empty() && !word.contains(char::is_whitespace),
+            "{deltas:?}"
+        );
+    }
+    let gaps: Vec<Duration> = events
+        .windows(2)
+        .map(|pair| pair[1].0.duration_since(pair[0].0))
+        .collect();
+    let bunched = gaps
+        .iter()
+        .filter(|gap| **gap < Duration::from_millis(20))
+        .count();
+    assert!(
+        bunched * 4 <= gaps.len(),
+        "the words came in bunches: {gaps:?}"
+    );
+}
+
+#[test]
+fn at_a_commit_the_held_words_go_out_before_the_final_text_and_join_into_the_agreed_text() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let live_server = FakeLiveServer::hearing();
+    let gateway = Gateway::start_with(
+        &final_server,
+        "held-words",
+        &[],
+        &live_section_every(&live_server, 2000),
+    );
+    let mut socket = gateway.connect(Some(KEY)).unwrap();
+
+    let (mut events, _) =
+        dictate_live_timed(&mut socket, &speech_between_silence(), Commit::AtFirstDelta);
+
+    let (_, completed) = events.pop().unwrap();
+    assert_eq!(
+        completed["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    let deltas: Vec<Value> = events.into_iter().map(|(_, event)| event).collect();
+    let text = joined(&deltas);
+    let words = text.split(' ').count();
+    assert!(words >= 2, "only the first word came: {deltas:?}");
+    assert_eq!(
+        Some(text),
+        SCRIPT.get(..words).map(|script| script.join(" ")),
+        "{deltas:?}"
+    );
 }
 
 #[test]

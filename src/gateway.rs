@@ -35,9 +35,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// WebSocket after it, three with a live server. A peer without the key can still hold every
 /// slot, one request deadline at a time.
 const MAX_CONNECTIONS: usize = 64;
-/// How long a read waits for the client before the connection looks for a delta or a finished
-/// final text.
+/// How long a read waits for the client at most before the connection looks for a delta or a
+/// finished final text; it waits less when a held word is due sooner.
 const POLL: Duration = Duration::from_millis(50);
+/// A read timeout cannot be zero.
+const SHORTEST_POLL: Duration = Duration::from_millis(1);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 pub(crate) fn exit_on_sigterm() -> io::Result<()> {
@@ -51,10 +53,16 @@ pub(crate) fn exit_on_sigterm() -> io::Result<()> {
     Ok(())
 }
 
+/// The live server the gateway follows each item's audio with, and the interval its windows go at.
+pub(crate) struct GatewayLiveServer {
+    pub(crate) server: Box<dyn LiveServer>,
+    pub(crate) interval: Duration,
+}
+
 pub(crate) struct Gateway {
     key: ApiKey,
     final_server: Box<dyn FinalServer>,
-    live_server: Option<Box<dyn LiveServer>>,
+    live_server: Option<GatewayLiveServer>,
     speech_detector: Box<dyn SpeechDetector>,
     max_recording: Duration,
     dictate: DictateEndpoint,
@@ -64,7 +72,7 @@ impl Gateway {
     pub(crate) fn new(
         key: ApiKey,
         final_server: Box<dyn FinalServer>,
-        live_server: Option<Box<dyn LiveServer>>,
+        live_server: Option<GatewayLiveServer>,
         speech_detector: Box<dyn SpeechDetector>,
         max_recording: Duration,
         dictate: DictateEndpoint,
@@ -276,11 +284,11 @@ impl Gateway {
                 log::eprint(format_args!("cannot serve {peer}: {error}"));
                 return;
             }
-            let mut live = self.live_server.as_deref().and_then(|live_server| {
+            let mut live = self.live_server.as_ref().and_then(|live_server| {
                 let (items, queued_items) = mpsc::channel::<Arc<LiveItem>>();
                 let follower = thread::Builder::new().spawn_scoped(scope, move || {
                     for item in queued_items {
-                        if let Some(reason) = live_server.follow(&*item).failed {
+                        if let Some(reason) = live_server.server.follow(&*item).failed {
                             log::eprint(format_args!(
                                 "the live server failed on {} from {peer}: {reason}",
                                 item.item_id()
@@ -289,7 +297,7 @@ impl Gateway {
                     }
                 });
                 match follower {
-                    Ok(_) => Some(Live::new(items, outgoing.clone())),
+                    Ok(_) => Some(Live::new(items, outgoing.clone(), live_server.interval)),
                     Err(error) => {
                         log::eprint(format_args!("no live text for {peer}: {error}"));
                         None
@@ -511,9 +519,19 @@ fn talk(
     loop {
         while let Ok(outgoing) = incoming.try_recv() {
             let event = match outgoing {
-                Outgoing::Delta { item_id, delta } => realtime.delta(item_id, delta),
+                Outgoing::Delta { item_id, delta } => {
+                    if let Some(live) = live {
+                        live.held.hold(&item_id, &delta, Instant::now());
+                    }
+                    continue;
+                }
                 Outgoing::Final { item_id, result } => {
                     *pending -= 1;
+                    if let Some(live) = live {
+                        for (item_id, word) in live.held.release(&item_id) {
+                            send(socket, &realtime.delta(item_id, word))?;
+                        }
+                    }
                     match result {
                         Ok(text) => realtime.completed(item_id, text),
                         Err(failure) => {
@@ -529,6 +547,19 @@ fn talk(
             };
             send(socket, &event)?;
         }
+        let mut wait = POLL;
+        if let Some(live) = live {
+            let now = Instant::now();
+            for (item_id, word) in live.held.due(now) {
+                send(socket, &realtime.delta(item_id, word))?;
+            }
+            if let Some(due) = live.held.next_due() {
+                wait = due
+                    .saturating_duration_since(now)
+                    .clamp(SHORTEST_POLL, POLL);
+            }
+        }
+        socket.get_ref().tcp.set_read_timeout(Some(wait))?;
         match socket.read() {
             Ok(Message::Text(text)) => match received(&mut realtime, live, &text) {
                 Action::Answer(event) => send(socket, &event)?,
@@ -611,7 +642,7 @@ mod tests {
     fn a_commit_ends_its_items_live_text_before_it_goes_to_the_final_server() {
         let (items, queued) = mpsc::channel::<Arc<LiveItem>>();
         let (outgoing, _incoming) = mpsc::channel();
-        let mut live = Some(Live::new(items, outgoing));
+        let mut live = Some(Live::new(items, outgoing, Duration::ZERO));
         let mut realtime = Realtime::new(Duration::from_mins(15));
         let audio =
             json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&[0; 4800])});
@@ -636,7 +667,7 @@ mod tests {
     fn after_a_discarded_item_the_next_items_deltas_and_completed_carry_a_new_id() {
         let (items, queued) = mpsc::channel::<Arc<LiveItem>>();
         let (outgoing, incoming) = mpsc::channel();
-        let mut live = Some(Live::new(items, outgoing));
+        let mut live = Some(Live::new(items, outgoing, Duration::ZERO));
         let mut realtime = Realtime::new(Duration::from_secs(1));
         received(&mut realtime, &mut live, &append(14_400));
         queued.try_recv().unwrap().show(&agreed("eins"));
