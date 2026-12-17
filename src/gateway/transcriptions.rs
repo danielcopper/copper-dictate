@@ -9,7 +9,7 @@ use crate::audio::wav;
 use crate::dictation::Recording;
 
 use super::http::{self, MAX_BODY};
-use super::{ErrorType, Refusal, failure};
+use super::{ErrorType, Refusal, failure, first_language};
 
 /// The path of OpenAI's Audio Transcriptions API, which Dictate's voice keyboard posts to.
 pub(super) const TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
@@ -45,8 +45,8 @@ pub(super) fn max_body(max_recording: Duration) -> usize {
     usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
-/// Reads a request's form: its `file`, a WAV of 16-bit PCM, `response_format` and `language`;
-/// its `prompt` and every other field are dropped.
+/// Reads a request's form: its `file`, a WAV of 16-bit PCM, `response_format` and `language`, or
+/// else the first of its `languages[]`; its `prompt` and every other field are dropped.
 pub(super) fn upload(
     content_type: Option<&[u8]>,
     body: &[u8],
@@ -126,9 +126,12 @@ pub(super) fn upload(
     let mut samples = Vec::new();
     Resampler::new(pcm.sample_rate, pcm.channels)
         .push(pcm.samples().map(Sample::to_sample::<f32>), &mut samples);
-    let language = field("language")
-        .map(|language| String::from_utf8_lossy(language).trim().to_owned())
-        .filter(|language| !language.is_empty());
+    let language = first_language(
+        ["language", "languages[]"]
+            .into_iter()
+            .flat_map(|name| fields.iter().filter(move |field| field.name == name))
+            .filter_map(|field| std::str::from_utf8(field.value).ok()),
+    );
     Ok(Upload {
         recording: Recording { samples },
         language,
@@ -232,6 +235,28 @@ mod tests {
                 response_format: ResponseFormat::Json,
             }
         );
+    }
+
+    #[test]
+    fn an_upload_naming_its_languages_passes_the_first_and_a_language_comes_before_them() {
+        let file = wav(16_000, 1, 160, 0);
+        for (fields, wanted) in [
+            (
+                vec![("languages[]", &b"en"[..]), ("languages[]", b"de")],
+                "en",
+            ),
+            (vec![("languages[]", b""), ("languages[]", b"fr")], "fr"),
+            (vec![("languages[]", b"en"), ("language", b"de")], "de"),
+        ] {
+            let mut form = vec![("file", &file[..])];
+            form.extend(fields);
+
+            assert_eq!(
+                uploaded(&form, LIMIT).language.as_deref(),
+                Some(wanted),
+                "{wanted}"
+            );
+        }
     }
 
     #[test]

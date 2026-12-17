@@ -320,13 +320,13 @@ impl Gateway {
             return;
         };
         thread::scope(|scope| {
-            let (jobs, queued) = mpsc::channel::<(String, Recording)>();
+            let (jobs, queued) = mpsc::channel::<(String, Recording, Option<String>)>();
             let (outgoing, incoming) = mpsc::channel();
             let worker = thread::Builder::new().spawn_scoped(scope, {
                 let outgoing = outgoing.clone();
                 move || {
-                    for (item_id, recording) in queued {
-                        let result = self.final_text(recording, None);
+                    for (item_id, recording, language) in queued {
+                        let result = self.final_text(recording, language.as_deref());
                         let _ = outgoing.send(Outgoing::Final { item_id, result });
                     }
                 }
@@ -584,6 +584,14 @@ fn answered(peer: &str, written: io::Result<()>) {
     }
 }
 
+fn first_language<'a>(codes: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    codes
+        .into_iter()
+        .map(str::trim)
+        .find(|code| !code.is_empty())
+        .map(str::to_owned)
+}
+
 /// Logs why `peer` got no final text, and gives the error its client gets without the reason.
 fn final_text_failed(peer: &str, not_transcribed: &NotTranscribed) -> ErrorBody {
     log::eprint(format_args!("no final text for {peer}: {not_transcribed}"));
@@ -610,7 +618,7 @@ fn talk(
     peer: &str,
     mut realtime: Realtime,
     live: &mut Option<(Live, HeldWords<String>)>,
-    jobs: &Sender<(String, Recording)>,
+    jobs: &Sender<(String, Recording, Option<String>)>,
     incoming: &Receiver<Outgoing>,
     pending: &mut usize,
 ) -> Result<(), tungstenite::Error> {
@@ -654,8 +662,12 @@ fn talk(
                         log::eprint(format_args!("refused an event from {peer}: {reason}"));
                         send(socket, &event)?;
                     }
-                    Action::Transcribe { item_id, recording } => {
-                        if jobs.send((item_id, recording)).is_ok() {
+                    Action::Transcribe {
+                        item_id,
+                        recording,
+                        language,
+                    } => {
+                        if jobs.send((item_id, recording, language)).is_ok() {
                             *pending += 1;
                         }
                     }

@@ -804,7 +804,8 @@ fn a_dictation_gets_one_completed_with_the_final_servers_text_only_after_its_ans
 }
 
 #[test]
-fn the_final_request_carries_the_speech_at_16_khz_with_the_model_and_the_vocabulary_prompt() {
+fn the_final_request_carries_the_speech_at_16_khz_with_the_model_the_vocabulary_prompt_and_the_sessions_language()
+ {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, "request");
     let mut socket = gateway.connect(Some(KEY)).unwrap();
@@ -832,6 +833,10 @@ fn the_final_request_carries_the_speech_at_16_khz_with_the_model_and_the_vocabul
             "name=\"prompt\"\r\n\r\nThis dictation may mention Claude Code and Parakeet.\r\n"
         ),
         "the vocabulary prompt"
+    );
+    assert!(
+        text.contains("name=\"language\"\r\n\r\nde\r\n"),
+        "the session's language"
     );
     let riff = request
         .windows(4)
@@ -1722,10 +1727,11 @@ const UPLOAD_BOUNDARY: &str = "5f0c2a9e-7d41-4b8e-9c3a-2e6f1d8b0a47";
 const DICTATES_PROMPT: &str = "Write with proper punctuation. Hallo Welt.";
 
 /// A transcription request's form as Dictate's client builds it: the file, then `model`,
-/// `response_format`, `language` when it names one, `prompt` and `temperature`.
-fn upload_form(file: &[u8], response_format: &str, language: Option<&str>) -> Vec<u8> {
+/// `response_format`, the language as `language` or `languages[]` when it names one, `prompt` and
+/// `temperature`.
+fn upload_form(file: &[u8], response_format: &str, language: Option<(&str, &str)>) -> Vec<u8> {
     let mut fields = vec![("model", "whisper-1"), ("response_format", response_format)];
-    fields.extend(language.map(|language| ("language", language)));
+    fields.extend(language);
     fields.extend([("prompt", DICTATES_PROMPT), ("temperature", "0.0")]);
     let mut body = format!(
         "--{UPLOAD_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictate_audio.wav\"\r\n\
@@ -1796,7 +1802,7 @@ fn the_final_request_carries_the_uploads_speech_at_16_khz_with_the_vocabulary_pr
             .collect();
     let file = wav_of(24_000, 2, &stereo_24_khz);
 
-    for language in [None, Some("de")] {
+    for language in [None, Some(("language", "de")), Some(("languages[]", "de"))] {
         let (status, answer) =
             gateway.transcribe_json(Some(KEY), &upload_form(&file, "json", language));
 
@@ -1815,7 +1821,7 @@ fn the_final_request_carries_the_uploads_speech_at_16_khz_with_the_vocabulary_pr
         );
         assert!(!text.contains(DICTATES_PROMPT), "Dictate's prompt");
         match language {
-            Some(language) => assert!(
+            Some((_, language)) => assert!(
                 text.contains(&format!("name=\"language\"\r\n\r\n{language}\r\n")),
                 "the language"
             ),
