@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/danielcopper/copper-dictate/compare/v0.3.0...v0.4.0) (2026-12-17)
+
+
+### Features
+
+* **gateway:** send the agreed words one by one ([#91](https://github.com/danielcopper/copper-dictate/issues/91)) ([9ebe050](https://github.com/danielcopper/copper-dictate/commit/9ebe050c7bf3837fd5b6831d1e6874f1183a5be5)), closes [#88](https://github.com/danielcopper/copper-dictate/issues/88)
+
+
+### Performance Improvements
+
+* send a live window at most every 300 ms by default ([#89](https://github.com/danielcopper/copper-dictate/issues/89)) ([e1bf577](https://github.com/danielcopper/copper-dictate/commit/e1bf57782a09d84c08dff43a1d0206bd4f2d87e8)), closes [#80](https://github.com/danielcopper/copper-dictate/issues/80)
+
 ## [0.3.0](https://github.com/danielcopper/copper-dictate/compare/v0.2.0...v0.3.0) (2026-12-16)
 
 
