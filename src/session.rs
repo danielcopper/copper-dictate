@@ -304,7 +304,7 @@ struct Shared {
 /// by one and lead the tentative text until then.
 struct ShownLive {
     id: u64,
-    held: HeldWords<u64>,
+    held: HeldWords<()>,
     agreed: String,
     /// The bytes of `agreed` the overlay shows as agreed.
     revealed: usize,
@@ -323,20 +323,16 @@ impl ShownLive {
     }
 
     fn take(&mut self, live_text: &LiveText, now: Instant) {
-        if let Some(delta) = live_text
-            .agreed
-            .get(self.agreed.len()..)
-            .filter(|delta| !delta.is_empty())
-        {
-            self.held.hold(&self.id, delta, now);
+        if let Some(delta) = live_text.agreed_since(self.agreed.len()) {
+            self.held.hold(&(), delta, now);
             self.agreed.push_str(delta);
         }
         self.tentative.clone_from(&live_text.tentative);
     }
 
     /// Whether any word was revealed.
-    fn reveal(&mut self, words: &[(u64, String)]) -> bool {
-        self.revealed += words.iter().map(|(_, word)| word.len()).sum::<usize>();
+    fn reveal(&mut self, words: &[((), String)]) -> bool {
+        self.revealed += words.iter().map(|((), word)| word.len()).sum::<usize>();
         !words.is_empty()
     }
 
@@ -393,6 +389,9 @@ impl Shared {
         if self.holds_live_text(id) {
             self.live_text = None;
         }
+        if self.shown_live(id).is_some() {
+            self.shown_live = None;
+        }
     }
 
     fn dictation_runs(&self, id: u64) -> bool {
@@ -441,6 +440,7 @@ pub(crate) struct Session {
     parts: Parts,
     replacements: Vec<Replacement>,
     max_recording: Duration,
+    level_interval: Duration,
     shared: Mutex<Shared>,
     changed: Condvar,
 }
@@ -451,10 +451,20 @@ impl Session {
         replacements: Vec<Replacement>,
         max_recording: Duration,
     ) -> Arc<Self> {
+        Self::leveled(parts, replacements, max_recording, LEVEL_INTERVAL)
+    }
+
+    fn leveled(
+        parts: Parts,
+        replacements: Vec<Replacement>,
+        max_recording: Duration,
+        level_interval: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             parts,
             replacements,
             max_recording,
+            level_interval,
             shared: Mutex::new(Shared {
                 state: State::Idle,
                 next_id: 0,
@@ -750,7 +760,7 @@ impl Session {
                 if let Some(dbfs) = shared.level() {
                     self.parts.overlay.show(OverlayEvent::Level { dbfs });
                 }
-                level_due = now + LEVEL_INTERVAL;
+                level_due = now + self.level_interval;
             }
             self.reveal_due(&mut shared, id, now);
             let reveal = shared.next_reveal(id);
@@ -922,10 +932,9 @@ impl Session {
         }
     }
 
-    /// Shows the agreed words still held, as the live text no longer changes.
     fn reveal_held(&self, shared: &mut Shared, id: u64) {
         if let Some(shown) = shared.shown_live(id) {
-            let held = shown.held.release(&id);
+            let held = shown.held.release(&());
             if shown.reveal(&held) {
                 self.parts.overlay.show(shown.event());
             }
@@ -1088,9 +1097,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        AudioSource, Busy, Cancelled, Copying, Failure, FinalText, KeptRecording, NoPaste, NoText,
-        NotPasted, Outcome, OverlayEvent, Parts, Refusal, RetryBy, SHOWN_LIVE_TEXT, Session,
-        Stopped, Transcript, countdown, insertable, shown_end,
+        AudioSource, Busy, Cancelled, Copying, Failure, FinalText, KeptRecording, LEVEL_INTERVAL,
+        NoPaste, NoText, NotPasted, Outcome, OverlayEvent, Parts, Refusal, RetryBy,
+        SHOWN_LIVE_TEXT, Session, Stopped, Transcript, countdown, insertable, shown_end,
     };
     use crate::dictation::{
         Correction, EndedLive, FinalServer, LiveRecording, LiveServer, LiveText, NotTranscribed,
@@ -3051,6 +3060,21 @@ mod tests {
         assert_eq!(countdown(Duration::from_secs(60)), Duration::from_secs(30));
     }
 
+    fn levels(overlay: &FakeOverlay) -> Vec<(Instant, OverlayEvent)> {
+        overlay
+            .shown
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| matches!(event, OverlayEvent::Level { .. }))
+            .cloned()
+            .collect()
+    }
+
+    fn gaps(shown: &[(Instant, OverlayEvent)]) -> Vec<Duration> {
+        shown.windows(2).map(|pair| pair[1].0 - pair[0].0).collect()
+    }
+
     #[test]
     fn the_overlay_gets_the_loudness_in_dbfs_while_the_microphone_records() {
         let (microphone, _events) = FakeMicrophone::new(vec![16_384; 1000]);
@@ -3060,32 +3084,18 @@ mod tests {
             NO_LIMIT,
         );
 
-        let levels = || -> Vec<(Instant, OverlayEvent)> {
-            overlay
-                .shown
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, event)| matches!(event, OverlayEvent::Level { .. }))
-                .cloned()
-                .collect()
-        };
-
         session.toggle();
-        wait_until(|| levels().len() >= 6);
+        wait_until(|| levels(&overlay).len() >= 6);
         session.cancel();
 
-        let levels = levels();
+        let levels = levels(&overlay);
         assert!(
             levels
                 .iter()
                 .all(|(_, level)| *level == OverlayEvent::Level { dbfs: -6.0 }),
             "{levels:?}"
         );
-        let gaps: Vec<Duration> = levels[..6]
-            .windows(2)
-            .map(|pair| pair[1].0 - pair[0].0)
-            .collect();
+        let gaps = gaps(&levels[..6]);
         assert!(
             gaps.iter().all(|gap| *gap >= Duration::from_millis(25)),
             "{gaps:?}"
@@ -3157,18 +3167,19 @@ mod tests {
         samples: Vec<i16>,
         max_recording: Duration,
     ) -> (Arc<Session>, FakeOverlay, Receiver<&'static str>) {
-        followed_at(NO_LIMIT, follow, samples, max_recording)
+        followed_at(NO_LIMIT, LEVEL_INTERVAL, follow, samples, max_recording)
     }
 
     fn followed_at(
         interval: Duration,
+        level_interval: Duration,
         follow: impl Fn(&dyn LiveRecording) + Send + Sync + 'static,
         samples: Vec<i16>,
         max_recording: Duration,
     ) -> (Arc<Session>, FakeOverlay, Receiver<&'static str>) {
         let (microphone, events) = FakeMicrophone::new(samples);
         let overlay = FakeOverlay::default();
-        let session = Session::new(
+        let session = Session::leveled(
             Parts {
                 live_server: Some(Box::new(FollowingWith { follow, interval })),
                 overlay: Box::new(overlay.clone()),
@@ -3179,6 +3190,7 @@ mod tests {
             },
             Vec::new(),
             max_recording,
+            level_interval,
         );
         (session, overlay, events)
     }
@@ -3329,6 +3341,7 @@ mod tests {
         session.toggle();
 
         let states = states(&overlay);
+        assert_eq!(states[1], shown_live_text("Wort", &"x".repeat(400)));
         assert_eq!(
             states[states.len() - 3],
             shown_live_text(
@@ -3357,9 +3370,11 @@ mod tests {
         let (sender, shown) = mpsc::channel();
         let (session, overlay, _events) = followed_at(
             interval,
+            NO_LIMIT,
             move |recording| {
-                sender.send(Instant::now()).unwrap();
+                let before = Instant::now();
                 recording.show(&live_text("eins zwei drei", "vier"));
+                sender.send((before, Instant::now())).unwrap();
                 while recording.records_until(Instant::now() + NO_LIMIT) {}
             },
             vec![1],
@@ -3367,7 +3382,7 @@ mod tests {
         );
 
         session.toggle();
-        let before = shown.recv_timeout(WAIT).unwrap();
+        let (before, after) = shown.recv_timeout(WAIT).unwrap();
         wait_until(|| shown_live_texts(&overlay, before).len() == 3);
         session.toggle();
 
@@ -3382,12 +3397,81 @@ mod tests {
             ]
         );
         let step = interval / 3;
-        for (index, (after, _)) in (0..).zip(&shown) {
+        let answering = after - before;
+        for (index, (came, _)) in (0..).zip(&shown) {
             assert!(
-                (step * index..step * (index + 1)).contains(after),
-                "word {index} came {after:?} after the answer"
+                (step * index..answering + step * index + step / 2).contains(came),
+                "word {index} came {came:?} after the answer, which took {answering:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_words_a_later_answer_adds_to_the_agreed_text_wait_for_those_still_held() {
+        let (sender, shown) = mpsc::channel();
+        let (session, overlay, _events) = followed_at(
+            Duration::from_millis(300),
+            NO_LIMIT,
+            move |recording| {
+                recording.show(&live_text("eins zwei", "drei"));
+                let second = Instant::now();
+                recording.show(&live_text("eins zwei drei vier", "fünf"));
+                recording.show(&live_text("eins zwei drei vier", "sechs"));
+                sender.send(second).unwrap();
+                while recording.records_until(Instant::now() + NO_LIMIT) {}
+            },
+            vec![1],
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        let second = shown.recv_timeout(WAIT).unwrap();
+        wait_until(|| shown_live_texts(&overlay, second).len() == 5);
+        session.toggle();
+
+        let shown = shown_live_texts(&overlay, second);
+        let events: Vec<OverlayEvent> = shown.iter().map(|(_, event)| event.clone()).collect();
+        assert_eq!(
+            events,
+            [
+                shown_live_text("eins", "zwei drei"),
+                shown_live_text("eins zwei", "drei vier fünf"),
+                shown_live_text("eins zwei", "drei vier sechs"),
+                shown_live_text("eins zwei drei", "vier sechs"),
+                shown_live_text("eins zwei drei vier", "sechs")
+            ]
+        );
+        assert!(shown[3].0 >= Duration::from_millis(100), "{shown:?}");
+        assert!(shown[4].0 >= Duration::from_millis(200), "{shown:?}");
+    }
+
+    #[test]
+    fn the_loudness_comes_no_more_often_while_the_live_text_wakes_the_watch() {
+        let (session, overlay, _events) = followed_at(
+            Duration::from_millis(100),
+            LEVEL_INTERVAL,
+            |recording| {
+                let mut agreed = "wort".to_owned();
+                for _ in 0..40 {
+                    recording.show(&live_text(&agreed, ""));
+                    agreed.push_str(" wort wort");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                while recording.records_until(Instant::now() + NO_LIMIT) {}
+            },
+            vec![16_384; 1000],
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        wait_until(|| levels(&overlay).len() >= 8);
+        session.cancel();
+
+        let gaps = gaps(&levels(&overlay)[..8]);
+        assert!(
+            gaps.iter().all(|gap| *gap >= Duration::from_millis(25)),
+            "{gaps:?}"
+        );
     }
 
     #[test]

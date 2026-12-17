@@ -143,6 +143,11 @@ impl LiveText {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// The agreed text past its first `from` bytes, when there is any.
+    pub(crate) fn agreed_since(&self, from: usize) -> Option<&str> {
+        self.agreed.get(from..).filter(|delta| !delta.is_empty())
+    }
 }
 
 /// A recording as a live server follows it, from its start until it ends.
@@ -218,7 +223,6 @@ impl<K: Clone + PartialEq> HeldWords<K> {
         self.words.front().map(|word| word.due)
     }
 
-    /// The words due by `now`, each with its key.
     pub(crate) fn due(&mut self, now: Instant) -> Vec<(K, String)> {
         let due = self.words.iter().take_while(|word| word.due <= now).count();
         self.take(due)

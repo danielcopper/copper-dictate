@@ -138,11 +138,7 @@ impl LiveRecording for LiveItem {
         if !state.open {
             return;
         }
-        let Some(delta) = live_text
-            .agreed
-            .get(state.sent..)
-            .filter(|delta| !delta.is_empty())
-        else {
+        let Some(delta) = live_text.agreed_since(state.sent) else {
             return;
         };
         let _ = self.outgoing.send(Outgoing::Delta {

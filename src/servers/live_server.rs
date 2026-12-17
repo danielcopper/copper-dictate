@@ -460,6 +460,20 @@ mod tests {
     }
 
     #[test]
+    fn the_live_server_tells_its_interval() {
+        let server = WindowedLiveServer::unlogged(
+            live_server_config(
+                "http://127.0.0.1:1/v1/audio/transcriptions",
+                None,
+                Duration::from_millis(250),
+            ),
+            Box::new(FakeSpeechDetector),
+        );
+
+        assert_eq!(server.interval(), Duration::from_millis(250));
+    }
+
+    #[test]
     fn the_live_client_sends_windows_at_the_interval_and_shows_the_part_two_windows_agree_on() {
         let fake = FakeHttpServer::start(vec![
             answer(&[("Hallo", 0.1, 0.4), ("Welt", 0.5, 0.9)]),
