@@ -43,13 +43,13 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   waits in memory until the next `toggle` sends it or a `cancel` drops it.
 - **Live preview**, only with a `[live]` section that is not `enabled = false`: while the microphone records, the daemon
   sends windows of the recording's speech, its pauses shortened, up to `window_ms` (15 seconds by default) of 16 kHz
-  mono WAV each, about once every `interval_ms` while new speech comes and until the live server has answered for the
-  last of it, to the live endpoint in your configuration, with its `model` and no term list. The live server's answers
-  stay in the daemon's memory for the dictation and, with a final server configured, are never inserted; the end of them
-  goes to the overlay (see below). Without `[final]`, the whole recording stays in memory until the microphone stops,
-  one last window over the speech the live server has not answered for goes to it then, and the live text is the text
-  inserted at the cursor, as the final text is otherwise; nothing is written to disk for a retry. Without the section,
-  or with it turned off, no connection to a live server is opened.
+  mono WAV each, at most once every `interval_ms`, one at a time, while new speech comes and until the live server has
+  answered for the last of it, to the live endpoint in your configuration, with its `model` and no term list. The live
+  server's answers stay in the daemon's memory for the dictation and, with a final server configured, are never
+  inserted; the end of them goes to the overlay (see below). Without `[final]`, the whole recording stays in memory
+  until the microphone stops, one last window over the speech the live server has not answered for goes to it then, and
+  the live text is the text inserted at the cursor, as the final text is otherwise; nothing is written to disk for a
+  retry. Without the section, or with it turned off, no connection to a live server is opened.
 - **Correction**, only with a `[correction]` section that is not `enabled = false`: the text a dictation or a retry
   inserts or copies, the final text or, without `[final]`, the live text at stop, goes before its insertion to the
   correction endpoint in your configuration as a chat completions request in JSON, with its `model`, `temperature` 0,
@@ -139,10 +139,10 @@ On a server, `copper-dictate gateway` serves other clients; the last item below 
   variables, no redirects), and dropped once its text is back or the request failed; nothing is written to disk, and a
   recording without speech is not sent. The final text goes back to that client alone. With a `[live]` section that is
   not `enabled = false`, while a client streams, windows of the speech of its audio since its last commit, its pauses
-  shortened, up to `window_ms` of 16 kHz mono WAV each, go about once every `interval_ms` to the live endpoint in
-  `gateway.toml` only, with its `model` and no term list, under the same rules, while new speech comes and until the
-  live server has answered for the last of it, never after the commit; the agreed words go back to that client alone as
-  `delta` events. Without the section, or with it turned off, no connection to a live server is opened. With a
+  shortened, up to `window_ms` of 16 kHz mono WAV each, go at most once every `interval_ms`, one at a time, to the live
+  endpoint in `gateway.toml` only, with its `model` and no term list, under the same rules, while new speech comes and
+  until the live server has answered for the last of it, never after the commit; the agreed words go back to that client
+  alone as `delta` events. Without the section, or with it turned off, no connection to a live server is opened. With a
   `[correction]` section that is not `enabled = false`, the Dictate endpoint takes a `POST` to `/v1/chat/completions`
   with the same key, checked before the body is read, and a body of at most 1 MiB, and sends the text between `<text>`
   and `</text>` at the end of its last user message, with `temperature` 0, copper-dictate's instructions and the whole
