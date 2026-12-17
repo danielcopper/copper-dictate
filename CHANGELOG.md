@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/danielcopper/copper-dictate/compare/v0.4.0...v0.5.0) (2026-12-17)
+
+
+### Features
+
+* **gateway:** answer OpenAI batch transcription requests ([#98](https://github.com/danielcopper/copper-dictate/issues/98)) ([bfa3309](https://github.com/danielcopper/copper-dictate/commit/bfa3309568b2792babf25eb3e4c47bb77da3259c)), closes [#94](https://github.com/danielcopper/copper-dictate/issues/94)
+* **overlay:** reveal the agreed words one by one ([#95](https://github.com/danielcopper/copper-dictate/issues/95)) ([796fbd3](https://github.com/danielcopper/copper-dictate/commit/796fbd37b92caf555d23f837501a911eebf01a4e)), closes [#92](https://github.com/danielcopper/copper-dictate/issues/92)
+
 ## [0.4.0](https://github.com/danielcopper/copper-dictate/compare/v0.3.0...v0.4.0) (2026-12-17)
 
 
