@@ -463,7 +463,10 @@ fn dictate_live_timed(
         if came.is_empty() && commit == Commit::AfterQuiet {
             break;
         }
-        assert!(Instant::now() < deadline, "no delta came: {events:?}");
+        assert!(
+            Instant::now() < deadline,
+            "no delta came, or the events never stopped: {events:?}"
+        );
         events.extend(came);
     }
     send(socket, &json!({"type": "input_audio_buffer.commit"}));
@@ -589,13 +592,13 @@ fn each_agreed_word_reaches_the_client_in_a_delta_of_its_own_spread_over_the_int
         .windows(2)
         .map(|pair| pair[1].0.duration_since(pair[0].0))
         .collect();
-    let bunched = gaps
+    let spread = gaps
         .iter()
-        .filter(|gap| **gap < Duration::from_millis(20))
+        .filter(|gap| **gap >= Duration::from_millis(120))
         .count();
     assert!(
-        bunched * 4 <= gaps.len(),
-        "the words came in bunches: {gaps:?}"
+        spread * 2 >= gaps.len(),
+        "the words came faster than one interval of 1000 ms spreads them: {gaps:?}"
     );
 }
 
