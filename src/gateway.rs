@@ -3,9 +3,10 @@ pub(crate) mod dictate;
 mod http;
 mod live;
 mod realtime;
+mod transcriptions;
 
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -28,11 +29,18 @@ use self::dictate::{CHAT_COMPLETIONS_PATH, DictateEndpoint};
 use self::http::{Answer, BodyLength, Head, HeadError, MAX_BODY, MAX_HEAD};
 use self::live::{Live, LiveItem, Outgoing};
 use self::realtime::{Action, Realtime, ServerEvent};
+use self::transcriptions::{ResponseFormat, TRANSCRIPTIONS_PATH, Transcription, Upload};
 
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
-/// How long a request may take to come, its body included, and a WebSocket's handshake to end.
+/// How long a request's head, and its body beside the time `MICROS_PER_BODY_BYTE` gives it, may
+/// take to come, and a WebSocket's handshake to end.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A body may take this long per byte on top: it may come at 1 Mbit/s.
+const MICROS_PER_BODY_BYTE: u64 = 8;
+/// What the gateway reads at most of a request it refused, and for how long.
+const DRAIN_BYTES: u64 = 64 * 1024;
+const DRAIN_TIME: Duration = Duration::from_secs(2);
 /// Bounds the threads and sockets the gateway holds: one thread per request or handshake, two per
 /// WebSocket after it, three with a live server. A peer without the key can still hold every
 /// slot, one request deadline at a time.
@@ -129,11 +137,11 @@ impl Gateway {
         let head = match http::read_head(&mut stream) {
             Ok(head) => head,
             Err(HeadError::Io(error)) => {
-                unfinished(peer, &error);
+                unfinished(peer, &error, REQUEST_TIMEOUT);
                 return;
             }
             Err(HeadError::TooLarge) => {
-                refuse(
+                refuse_unread(
                     &mut stream,
                     peer,
                     &Refusal {
@@ -151,7 +159,7 @@ impl Gateway {
                 return;
             }
             Err(HeadError::Malformed(reason)) => {
-                refuse(
+                refuse_unread(
                     &mut stream,
                     peer,
                     &Refusal {
@@ -167,77 +175,80 @@ impl Gateway {
                 return;
             }
         };
-        if let Some(refusal) = self.refusal(&head) {
-            refuse(&mut stream, peer, &refusal);
-        } else if head.upgrade {
-            stream.read_ahead = head.read;
-            self.realtime(stream, peer);
-        } else {
-            self.request(&mut stream, peer, &head);
+        match self.route(&head) {
+            Ok(Route::Realtime) => {
+                stream.read_ahead = head.read;
+                self.realtime(stream, peer);
+            }
+            Ok(Route::Post(endpoint)) => self.request(&mut stream, peer, &head, endpoint),
+            Err(refusal) => refuse_unread(&mut stream, peer, &refusal),
         }
     }
 
-    /// Why the gateway serves no request with `head`, checked before its body is read.
-    fn refusal(&self, head: &Head) -> Option<Refusal> {
-        let served = if head.upgrade {
-            head.path == REALTIME_PATH
-        } else {
-            head.method == "POST" && head.path == CHAT_COMPLETIONS_PATH
-        };
-        if !served {
+    /// Where the gateway serves a request with `head`, or why it serves none, checked before its body
+    /// is read.
+    fn route(&self, head: &Head) -> Result<Route, Refusal> {
+        let Some(route) = Route::of(head) else {
             let reason = if head.upgrade {
                 format!("the gateway serves no WebSocket at {}", head.path)
             } else {
                 format!("the gateway serves no {} {}", head.method, head.path)
             };
-            return Some(Refusal {
+            return Err(Refusal {
                 answer: failure(
                     StatusCode::NOT_FOUND,
                     ErrorType::InvalidRequest,
                     "unknown_url",
                     format!(
-                        "{reason}: it serves POST {CHAT_COMPLETIONS_PATH} and a WebSocket at {REALTIME_PATH}"
+                        "{reason}: it serves POST {CHAT_COMPLETIONS_PATH}, POST {TRANSCRIPTIONS_PATH} and a WebSocket at {REALTIME_PATH}"
                     ),
                 ),
                 reason,
             });
-        }
+        };
         let authorized = head
             .authorization
             .as_deref()
             .is_some_and(|value| self.key.authorizes(value));
-        (!authorized).then(|| Refusal {
-            reason: "it carries no valid gateway key".to_owned(),
-            answer: failure(
-                StatusCode::UNAUTHORIZED,
-                ErrorType::InvalidRequest,
-                "invalid_api_key",
-                "the request carries no valid gateway key".to_owned(),
-            ),
-        })
+        if !authorized {
+            return Err(Refusal {
+                reason: "it carries no valid gateway key".to_owned(),
+                answer: failure(
+                    StatusCode::UNAUTHORIZED,
+                    ErrorType::InvalidRequest,
+                    "invalid_api_key",
+                    "the request carries no valid gateway key".to_owned(),
+                ),
+            });
+        }
+        Ok(route)
     }
 
-    fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head) {
+    fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head, endpoint: Endpoint) {
+        let max_body = match endpoint {
+            Endpoint::Dictate => MAX_BODY,
+            Endpoint::Transcriptions => transcriptions::max_body(self.max_recording),
+        };
         let length = match head.body {
-            BodyLength::Bytes(length) if length <= MAX_BODY => length,
+            BodyLength::Bytes(length) if length <= max_body => length,
             BodyLength::Bytes(length) => {
-                refuse(
+                refuse_unread(
                     stream,
                     peer,
                     &Refusal {
-                        reason: format!("its body of {length} bytes is longer than {MAX_BODY}"),
+                        reason: format!("its body of {length} bytes is longer than {max_body}"),
                         answer: failure(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             ErrorType::InvalidRequest,
                             "request_too_large",
-                            format!("the gateway reads a body of at most {MAX_BODY} bytes"),
+                            format!("the gateway reads a body of at most {max_body} bytes"),
                         ),
                     },
                 );
                 return;
             }
             BodyLength::Unknown => {
-                refuse(
+                refuse_unread(
                     stream,
                     peer,
                     &Refusal {
@@ -254,9 +265,84 @@ impl Gateway {
                 return;
             }
         };
+        let slowest = Duration::from_micros(
+            u64::try_from(length)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(MICROS_PER_BODY_BYTE),
+        );
+        stream.deadline = stream.deadline.map(|deadline| deadline + slowest);
         match http::read_body(stream, head, length) {
-            Ok(body) => answer(stream, peer, &self.dictate.answer(&body, peer)),
-            Err(error) => unfinished(peer, &error),
+            Ok(body) => match endpoint {
+                Endpoint::Dictate => answer(stream, peer, &self.dictate.answer(&body, peer)),
+                Endpoint::Transcriptions => self.transcription(stream, peer, head, body),
+            },
+            Err(error) => {
+                let within = REQUEST_TIMEOUT + slowest;
+                unfinished(peer, &error, within);
+                if error.kind() == io::ErrorKind::TimedOut {
+                    answer(
+                        stream,
+                        peer,
+                        &failure::<Failure>(
+                            StatusCode::REQUEST_TIMEOUT,
+                            ErrorType::InvalidRequest,
+                            "request_timeout",
+                            format!(
+                                "the request did not end within {} seconds",
+                                within.as_secs()
+                            ),
+                        ),
+                    );
+                    drain(stream);
+                }
+            }
+        }
+    }
+
+    fn transcription(&self, stream: &mut DeadlineStream, peer: &str, head: &Head, body: Vec<u8>) {
+        let upload =
+            transcriptions::upload(head.content_type.as_deref(), &body, self.max_recording);
+        drop(body);
+        let Upload {
+            recording,
+            language,
+            response_format,
+        } = match upload {
+            Ok(upload) => upload,
+            Err(refusal) => {
+                refuse(stream, peer, &refusal);
+                return;
+            }
+        };
+        match self.final_text(recording, language.as_deref()) {
+            Ok(text) => match response_format {
+                ResponseFormat::Json => answer(
+                    stream,
+                    peer,
+                    &Answer {
+                        status: StatusCode::OK,
+                        body: Transcription { text },
+                    },
+                ),
+                ResponseFormat::Text => answer_text(
+                    stream,
+                    peer,
+                    &Answer {
+                        status: StatusCode::OK,
+                        body: text,
+                    },
+                ),
+            },
+            Err(not_transcribed) => answer(
+                stream,
+                peer,
+                &Answer {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    body: Failure {
+                        error: final_text_failed(peer, &not_transcribed),
+                    },
+                },
+            ),
         }
     }
 
@@ -265,13 +351,13 @@ impl Gateway {
             return;
         };
         thread::scope(|scope| {
-            let (jobs, queued) = mpsc::channel::<(String, Recording)>();
+            let (jobs, queued) = mpsc::channel::<(String, Recording, Option<String>)>();
             let (outgoing, incoming) = mpsc::channel();
             let worker = thread::Builder::new().spawn_scoped(scope, {
                 let outgoing = outgoing.clone();
                 move || {
-                    for (item_id, recording) in queued {
-                        let result = self.final_text(recording);
+                    for (item_id, recording, language) in queued {
+                        let result = self.final_text(recording, language.as_deref());
                         let _ = outgoing.send(Outgoing::Final { item_id, result });
                     }
                 }
@@ -343,9 +429,13 @@ impl Gateway {
         });
     }
 
-    fn final_text(&self, recording: Recording) -> Result<String, NotTranscribed> {
+    fn final_text(
+        &self,
+        recording: Recording,
+        language: Option<&str>,
+    ) -> Result<String, NotTranscribed> {
         match self.speech_detector.trimmed(recording) {
-            Some(speech) => self.final_server.transcribe(&speech),
+            Some(speech) => self.final_server.transcribe(&speech, language),
             None => Ok(String::new()),
         }
     }
@@ -418,7 +508,7 @@ fn handshake(stream: DeadlineStream, peer: &str) -> Option<WebSocket<DeadlineStr
     let mut socket = match tungstenite::accept(stream) {
         Ok(socket) => socket,
         Err(HandshakeError::Failure(tungstenite::Error::Io(error))) => {
-            unfinished(peer, &error);
+            unfinished(peer, &error, REQUEST_TIMEOUT);
             return None;
         }
         Err(error) => {
@@ -476,9 +566,46 @@ fn failure<B: From<Failure>>(
     }
 }
 
+enum Route {
+    Realtime,
+    Post(Endpoint),
+}
+
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Dictate,
+    Transcriptions,
+}
+
+impl Route {
+    fn of(head: &Head) -> Option<Self> {
+        match (head.upgrade, head.method.as_str(), head.path.as_str()) {
+            (true, _, REALTIME_PATH) => Some(Self::Realtime),
+            (false, "POST", CHAT_COMPLETIONS_PATH) => Some(Self::Post(Endpoint::Dictate)),
+            (false, "POST", TRANSCRIPTIONS_PATH) => Some(Self::Post(Endpoint::Transcriptions)),
+            _ => None,
+        }
+    }
+}
+
 struct Refusal {
     reason: String,
     answer: Answer<Failure>,
+}
+
+fn refuse_unread(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
+    refuse(stream, peer, refusal);
+    drain(stream);
+}
+
+/// Half-closes `stream` and reads on for a while, so that a client still sending gets the answer
+/// before the close of a connection with unread bytes resets it.
+fn drain(stream: &mut DeadlineStream) {
+    if stream.tcp.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    stream.deadline = Some(Instant::now() + DRAIN_TIME);
+    let _ = io::copy(&mut stream.take(DRAIN_BYTES), &mut io::sink());
 }
 
 fn refuse(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
@@ -490,16 +617,42 @@ fn refuse(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
 }
 
 fn answer(stream: &mut DeadlineStream, peer: &str, answer: &Answer<impl Serialize>) {
-    if let Err(error) = http::write_answer(stream, answer) {
+    answered(peer, http::write_answer(stream, answer));
+}
+
+fn answer_text(stream: &mut DeadlineStream, peer: &str, answer: &Answer<String>) {
+    answered(peer, http::write_text_answer(stream, answer));
+}
+
+fn answered(peer: &str, written: io::Result<()>) {
+    if let Err(error) = written {
         log::eprint(format_args!("cannot answer {peer}: {error}"));
     }
 }
 
-fn unfinished(peer: &str, error: &io::Error) {
+fn first_language<'a>(codes: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    codes
+        .into_iter()
+        .map(str::trim)
+        .find(|code| !code.is_empty())
+        .map(str::to_owned)
+}
+
+/// Logs why `peer` got no final text, and gives the error its client gets without the reason.
+fn final_text_failed(peer: &str, not_transcribed: &NotTranscribed) -> ErrorBody {
+    log::eprint(format_args!("no final text for {peer}: {not_transcribed}"));
+    ErrorBody {
+        kind: ErrorType::Server,
+        code: "final_text_failed",
+        message: "the final text failed; the gateway's log says why".to_owned(),
+    }
+}
+
+fn unfinished(peer: &str, error: &io::Error, within: Duration) {
     if error.kind() == io::ErrorKind::TimedOut {
         log::eprint(format_args!(
             "the request from {peer} did not end within {} seconds",
-            REQUEST_TIMEOUT.as_secs()
+            within.as_secs()
         ));
     } else {
         log::eprint(format_args!("the request from {peer} failed: {error}"));
@@ -511,7 +664,7 @@ fn talk(
     peer: &str,
     mut realtime: Realtime,
     live: &mut Option<(Live, HeldWords<String>)>,
-    jobs: &Sender<(String, Recording)>,
+    jobs: &Sender<(String, Recording, Option<String>)>,
     incoming: &Receiver<Outgoing>,
     pending: &mut usize,
 ) -> Result<(), tungstenite::Error> {
@@ -533,14 +686,7 @@ fn talk(
                     }
                     match result {
                         Ok(text) => realtime.completed(item_id, text),
-                        Err(failure) => {
-                            log::eprint(format_args!("no final text for {peer}: {failure}"));
-                            realtime.error(
-                                ErrorType::Server,
-                                "final_text_failed",
-                                "the final text failed; the gateway's log says why".to_owned(),
-                            )
-                        }
+                        Err(failure) => realtime.failed(final_text_failed(peer, &failure)),
                     }
                 }
             };
@@ -562,8 +708,12 @@ fn talk(
                         log::eprint(format_args!("refused an event from {peer}: {reason}"));
                         send(socket, &event)?;
                     }
-                    Action::Transcribe { item_id, recording } => {
-                        if jobs.send((item_id, recording)).is_ok() {
+                    Action::Transcribe {
+                        item_id,
+                        recording,
+                        language,
+                    } => {
+                        if jobs.send((item_id, recording, language)).is_ok() {
                             *pending += 1;
                         }
                     }

@@ -52,7 +52,12 @@ pub(crate) trait SpeechDetector: Send + Sync {
 pub(crate) const SPEECH_MARGIN: usize = Recording::SAMPLE_RATE as usize * 300 / 1000;
 
 pub(crate) trait FinalServer: Send + Sync {
-    fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed>;
+    /// `language` is the code of the language a client names; `None` sends none.
+    fn transcribe(
+        &self,
+        recording: &Recording,
+        language: Option<&str>,
+    ) -> Result<String, NotTranscribed>;
 }
 
 /// Corrects a final text with its context; the error says why it is not corrected.

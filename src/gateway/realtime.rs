@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dasp_sample::Sample;
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,7 +8,7 @@ use serde_json::Value;
 use crate::audio::resample::Resampler;
 use crate::dictation::Recording;
 
-use super::{ErrorBody, ErrorType};
+use super::{ErrorBody, ErrorType, first_language};
 
 /// The one audio format OpenAI's realtime API takes as PCM: 16-bit little-endian mono at 24 kHz.
 const PCM_RATE: u32 = 24_000;
@@ -38,7 +39,15 @@ struct AudioSettings {
 #[derive(Deserialize)]
 struct InputSettings {
     format: Option<Format>,
+    transcription: Option<TranscriptionSettings>,
     turn_detection: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct TranscriptionSettings {
+    language: Option<String>,
+    /// Where OpenAI's gpt-transcribe models take it, as a list.
+    languages: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +89,8 @@ pub(crate) enum Action {
     Transcribe {
         item_id: String,
         recording: Recording,
+        /// The code of the language the session names, if any.
+        language: Option<String>,
     },
     None,
 }
@@ -100,6 +111,7 @@ pub(crate) struct Realtime {
     /// The items committed or discarded.
     items: u64,
     events: u64,
+    language: Option<String>,
 }
 
 impl Realtime {
@@ -114,6 +126,7 @@ impl Realtime {
             discarded: false,
             items: 0,
             events: 0,
+            language: None,
         }
     }
 
@@ -167,13 +180,17 @@ impl Realtime {
         code: &'static str,
         message: String,
     ) -> ServerEvent {
+        self.failed(ErrorBody {
+            kind,
+            code,
+            message,
+        })
+    }
+
+    pub(crate) fn failed(&mut self, error: ErrorBody) -> ServerEvent {
         ServerEvent::Error {
             event_id: self.event_id(),
-            error: ErrorBody {
-                kind,
-                code,
-                message,
-            },
+            error,
         }
     }
 
@@ -211,7 +228,18 @@ impl Realtime {
                         ),
                 ))
             }
-            _ => Action::None,
+            _ => {
+                if let Some(transcription) = input.and_then(|input| input.transcription.as_ref()) {
+                    self.language = first_language(
+                        transcription
+                            .language
+                            .iter()
+                            .chain(transcription.languages.iter().flatten())
+                            .map(String::as_str),
+                    );
+                }
+                Action::None
+            }
         }
     }
 
@@ -233,7 +261,7 @@ impl Realtime {
         let mut pcm = Vec::new();
         while let Some(low) = bytes.next() {
             match bytes.next() {
-                Some(high) => pcm.push(f32::from(i16::from_le_bytes([low, high])) / 32_768.0),
+                Some(high) => pcm.push(i16::from_le_bytes([low, high]).to_sample::<f32>()),
                 None => self.odd_byte = Some(low),
             }
         }
@@ -281,6 +309,7 @@ impl Realtime {
             recording: Recording {
                 samples: std::mem::take(&mut self.samples),
             },
+            language: self.language.clone(),
         }
     }
 
@@ -351,9 +380,29 @@ mod tests {
             Action::Transcribe {
                 item_id,
                 recording: Recording { samples },
+                ..
             } => (item_id, samples),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn committed_language(realtime: &mut Realtime) -> Option<String> {
+        realtime.receive(&append(&pcm(2400)));
+        match commit(realtime) {
+            Action::Transcribe { language, .. } => language,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn transcription_update(transcription: &serde_json::Value) -> String {
+        json!({
+            "type": "session.update",
+            "session": {
+                "type": "transcription",
+                "audio": {"input": {"transcription": transcription, "turn_detection": null}}
+            }
+        })
+        .to_string()
     }
 
     fn error_code(action: Action) -> &'static str {
@@ -377,6 +426,49 @@ mod tests {
         ] {
             assert_eq!(realtime.receive(&update), Action::None, "{update}");
         }
+    }
+
+    #[test]
+    fn a_commit_carries_the_language_or_the_first_of_the_languages_the_session_names() {
+        let mut realtime = realtime();
+        assert_eq!(committed_language(&mut realtime), None, "before any update");
+
+        for (transcription, wanted) in [
+            (
+                json!({"model": "gpt-realtime-whisper", "language": "de"}),
+                Some("de"),
+            ),
+            (
+                json!({"model": "gpt-transcribe", "languages": ["en", "de"]}),
+                Some("en"),
+            ),
+            (
+                json!({"language": " ", "languages": ["", "fr"]}),
+                Some("fr"),
+            ),
+            (json!({"model": "gpt-realtime-whisper"}), None),
+        ] {
+            let update = transcription_update(&transcription);
+            assert_eq!(realtime.receive(&update), Action::None, "{update}");
+
+            assert_eq!(
+                committed_language(&mut realtime).as_deref(),
+                wanted,
+                "{transcription}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_without_a_transcription_keeps_the_sessions_language() {
+        let mut realtime = realtime();
+        realtime.receive(&transcription_update(&json!({"language": "de"})));
+
+        realtime.receive(&session_update(
+            &json!({"type": "audio/pcm", "rate": 24_000}),
+        ));
+
+        assert_eq!(committed_language(&mut realtime).as_deref(), Some("de"));
     }
 
     #[test]

@@ -17,7 +17,7 @@ text, which may still change.\
 _Avoid_: partial result, interim text
 
 **Agreed text**:\
-The front of the live text that no longer changes: with a transcription endpoint as the live server, the words two
+The front of the live text that no longer changes: with a transcriptions endpoint as the live server, the words two
 windows of the recording in a row agree on, and, as they stand, the oldest words of a tentative text that, with two
 seconds before it, or `context_ms` when that is shorter, no longer fits in one window.\
 _Avoid_: settled text, stable text
@@ -71,6 +71,11 @@ _Avoid_: Whisper server
 The existing chat server whose language model runs the correction. Its address in the configuration is the correction
 endpoint.\
 _Avoid_: LLM server
+
+**Transcriptions endpoint**:\
+OpenAI's `/v1/audio/transcriptions`, which takes a whole recording as a form upload and answers its text, on any server
+that offers it: the final server, a live server of that kind, and the gateway, which answers it with the final text.\
+_Avoid_: transcription endpoint, batch endpoint, upload endpoint
 
 **Gateway**:\
 copper-dictate's server that offers the client's orchestration of the existing servers to other clients, such as Dictate

@@ -804,7 +804,8 @@ fn a_dictation_gets_one_completed_with_the_final_servers_text_only_after_its_ans
 }
 
 #[test]
-fn the_final_request_carries_the_speech_at_16_khz_with_the_model_and_the_vocabulary_prompt() {
+fn the_final_request_carries_the_speech_at_16_khz_with_the_model_the_vocabulary_prompt_and_the_sessions_language()
+ {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, "request");
     let mut socket = gateway.connect(Some(KEY)).unwrap();
@@ -832,6 +833,10 @@ fn the_final_request_carries_the_speech_at_16_khz_with_the_model_and_the_vocabul
             "name=\"prompt\"\r\n\r\nThis dictation may mention Claude Code and Parakeet.\r\n"
         ),
         "the vocabulary prompt"
+    );
+    assert!(
+        text.contains("name=\"language\"\r\n\r\nde\r\n"),
+        "the session's language"
     );
     let riff = request
         .windows(4)
@@ -1017,6 +1022,17 @@ fn the_docs_describe_the_gateway() {
         doc("GLOSSARY.md").contains("**Dictate endpoint**:"),
         "GLOSSARY.md"
     );
+    assert!(
+        doc("GLOSSARY.md").contains("**Transcriptions endpoint**:"),
+        "GLOSSARY.md"
+    );
+    for path in ["README.md", "SECURITY.md", "CLAUDE.md"] {
+        let words = doc(path).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("the gateway's transcriptions endpoint"),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -1131,19 +1147,26 @@ fn the_final_server_gets_no_key_from_the_environment() {
 
 #[test]
 fn a_head_has_one_deadline_however_slowly_its_bytes_come() {
-    assert_one_deadline("deadline-head", "GET /v1/realtime HTTP/1.1\r\nX-Slow: ", "");
+    let answer = assert_one_deadline("deadline-head", "GET /v1/realtime HTTP/1.1\r\nX-Slow: ", "");
+
+    assert_eq!(answer, "", "an answer to a head that never ended");
 }
 
 #[test]
-fn a_body_has_one_deadline_with_its_head_however_slowly_its_bytes_come() {
-    assert_one_deadline(
+fn a_body_has_one_deadline_with_its_head_however_slowly_its_bytes_come_and_gets_a_408_at_it() {
+    let answer = assert_one_deadline(
         "deadline-body",
         "POST /v1/chat/completions HTTP/1.1\r\nX-Slow: ",
         &format!("\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 1000\r\n\r\n"),
     );
+
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert!(answer.contains(r#""code":"request_timeout""#), "{answer}");
 }
 
-fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) {
+/// Sends `start`, then a byte about every 500 ms and `after_5_s` once five seconds passed, and checks that
+/// the gateway answers or closes ten seconds after the start; the answer.
+fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) -> String {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, name);
     let started = Instant::now();
@@ -1153,8 +1176,9 @@ fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) {
         .unwrap();
     stream.write_all(start.as_bytes()).unwrap();
     let mut rest = Some(after_5_s);
+    let mut answer = Vec::new();
 
-    let closed = loop {
+    let ended = loop {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the gateway still waits for the request"
@@ -1165,23 +1189,32 @@ fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) {
         if stream.write_all(bytes).is_err() {
             break started.elapsed();
         }
-        match stream.read(&mut [0; 64]) {
+        let mut read = [0; 1024];
+        match stream.read(&mut read) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Ok(0) | Err(_) => break started.elapsed(),
-            Ok(_) => panic!("an answer to an unfinished request"),
+            Ok(count) => {
+                answer.extend_from_slice(&read[..count]);
+                break started.elapsed();
+            }
         }
         thread::sleep(Duration::from_millis(250));
     };
 
     assert!(
-        (Duration::from_secs(9)..Duration::from_secs(12)).contains(&closed),
-        "closed after {closed:?}"
+        (Duration::from_secs(9)..Duration::from_secs(12)).contains(&ended),
+        "ended after {ended:?}"
     );
     assert!(
         gateway
             .log_line(|line| line.contains("the request from"))
             .ends_with("did not end within 10 seconds")
     );
+    if !answer.is_empty() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = stream.read_to_end(&mut answer);
+    }
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// `MAX_CONNECTIONS` in src/gateway.rs, which a test under tests/ cannot import.
@@ -1272,20 +1305,18 @@ fn correction_settings(correction: &FakeServer, timeout_ms: u64) -> String {
 impl Gateway {
     /// The status and the JSON body of the answer to `request`, sent whole.
     fn exchange(&self, request: &[u8]) -> (u16, Value) {
+        let (status, content_type, body) = self.answered(request);
+        assert_eq!(content_type, "application/json", "{body}");
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    /// The status, the Content-Type and the body of the answer to `request`, sent whole; like
+    /// `OkHttp`, Dictate's HTTP client, it reads an answer that came while it was still sending.
+    fn answered(&self, request: &[u8]) -> (u16, String, String) {
         let mut stream = TcpStream::connect(&self.address).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        stream.write_all(request).unwrap();
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).unwrap();
-        let answer = String::from_utf8(answer).unwrap();
-        let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("\r\ncontent-type: application/json\r\n"),
-            "{head}"
-        );
-        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (status, serde_json::from_str(body).unwrap())
+        let _ = stream.write_all(request);
+        read_answer(stream)
     }
 
     /// Posts `body` to `path` as Dictate's client does.
@@ -1299,6 +1330,24 @@ impl Gateway {
         );
         self.exchange(&[head.as_bytes(), body].concat())
     }
+}
+
+/// The status, the Content-Type and the body of the answer `stream` reads.
+fn read_answer(mut stream: TcpStream) -> (u16, String, String) {
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
+    let content_type = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_owned())
+        })
+        .expect("a Content-Type");
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, content_type, body.to_owned())
 }
 
 #[test]
@@ -1561,6 +1610,10 @@ fn a_request_for_another_path_or_method_gets_404() {
             "GET /v1/realtime HTTP/1.1\r\n\r\n".to_owned(),
             "GET /v1/realtime",
         ),
+        (
+            format!("GET /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\n\r\n"),
+            "GET /v1/audio/transcriptions",
+        ),
     ] {
         let (status, error) = gateway.exchange(request.as_bytes());
 
@@ -1626,6 +1679,60 @@ fn a_request_for_another_path_or_without_the_key_is_refused_before_its_body_is_b
 }
 
 #[test]
+fn a_refused_client_still_sending_is_cut_off_about_2_seconds_after_its_answer() {
+    let closed = closed_after_refusal("drain-time", 0);
+
+    assert!(
+        (Duration::from_millis(1500)..Duration::from_millis(3500)).contains(&closed),
+        "closed {closed:?} after the answer"
+    );
+}
+
+#[test]
+fn a_refused_client_sending_over_64_kib_at_once_is_cut_off_before_2_seconds() {
+    let closed = closed_after_refusal("drain-bytes", 256 * 1024);
+
+    assert!(
+        closed < Duration::from_millis(1500),
+        "closed {closed:?} after the answer"
+    );
+}
+
+/// Sends a request with a wrong key, reads its `401`, then sends `burst` bytes of its body at once
+/// and 100 bytes every 100 ms; how long after the answer a write failed.
+fn closed_after_refusal(name: &str, burst: usize) -> Duration {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, name);
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream
+        .write_all(
+            b"POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\
+              Content-Length: 100000000\r\n\r\n",
+        )
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answered = Instant::now();
+    assert!(
+        answer.starts_with(b"HTTP/1.1 401 "),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+
+    let mut sent = stream.write_all(&vec![0; burst]);
+    while sent.is_ok() {
+        assert!(
+            answered.elapsed() < Duration::from_secs(10),
+            "the gateway still reads the refused body"
+        );
+        thread::sleep(Duration::from_millis(100));
+        sent = stream.write_all(&[0; 100]);
+    }
+    answered.elapsed()
+}
+
+#[test]
 fn a_body_with_a_transfer_coding_is_refused() {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, "dictate-411");
@@ -1666,5 +1773,435 @@ fn a_request_that_is_not_http_is_refused() {
         gateway
             .log_line(|line| line.contains("refused a request from"))
             .contains("it cannot be read as HTTP/1.1: ")
+    );
+}
+
+fn wav_of(sample_rate: u32, channels: u16, interleaved: &[i16]) -> Vec<u8> {
+    let data: Vec<u8> = interleaved
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    let length = u32::try_from(data.len()).unwrap();
+    let block = channels * 2;
+    [
+        &b"RIFF"[..],
+        &(36 + length).to_le_bytes(),
+        b"WAVEfmt ",
+        &16u32.to_le_bytes(),
+        &1u16.to_le_bytes(),
+        &channels.to_le_bytes(),
+        &sample_rate.to_le_bytes(),
+        &(sample_rate * u32::from(block)).to_le_bytes(),
+        &block.to_le_bytes(),
+        &16u16.to_le_bytes(),
+        b"data",
+        &length.to_le_bytes(),
+        &data,
+    ]
+    .concat()
+}
+
+/// The test clip at 16 kHz in one channel, as Dictate records it, between two seconds of silence.
+fn recorded_speech() -> Vec<u8> {
+    wav_of(
+        16_000,
+        1,
+        &[vec![0; 32_000], speech_clip(), vec![0; 32_000]].concat(),
+    )
+}
+
+const UPLOAD_BOUNDARY: &str = "5f0c2a9e-7d41-4b8e-9c3a-2e6f1d8b0a47";
+/// Dictate's style prompt and the end of the previous dictation.
+const DICTATES_PROMPT: &str = "Write with proper punctuation. Hallo Welt.";
+
+/// A transcription request's form as Dictate's client builds it: the file, then `model`,
+/// `response_format`, the language as `language` or `languages[]` when it names one, `prompt` and
+/// `temperature`.
+fn upload_form(file: &[u8], response_format: &str, language: Option<(&str, &str)>) -> Vec<u8> {
+    let mut fields = vec![("model", "whisper-1"), ("response_format", response_format)];
+    fields.extend(language);
+    fields.extend([("prompt", DICTATES_PROMPT), ("temperature", "0.0")]);
+    let mut body = format!(
+        "--{UPLOAD_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictate_audio.wav\"\r\n\
+         Content-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+        file.len()
+    )
+    .into_bytes();
+    body.extend_from_slice(file);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "\r\n--{UPLOAD_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\
+                 Content-Length: {}\r\n\r\n{value}",
+                value.len()
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("\r\n--{UPLOAD_BOUNDARY}--\r\n").as_bytes());
+    body
+}
+
+impl Gateway {
+    /// Posts a transcription request with `form` as Dictate's client does: the status, the
+    /// Content-Type and the body of its answer.
+    fn transcribe(&self, key: Option<&str>, form: &[u8]) -> (u16, String, String) {
+        self.answered(&self.transcription_request(key, form))
+    }
+
+    fn transcription_request(&self, key: Option<&str>, form: &[u8]) -> Vec<u8> {
+        let authorization = key.map_or_default(|key| format!("Authorization: Bearer {key}\r\n"));
+        let head = format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {}\r\n{authorization}\
+             Content-Type: multipart/form-data; boundary={UPLOAD_BOUNDARY}\r\nContent-Length: {}\r\n\r\n",
+            self.address,
+            form.len()
+        );
+        [head.as_bytes(), form].concat()
+    }
+
+    /// As [`Gateway::transcribe`], with a JSON answer.
+    fn transcribe_json(&self, key: Option<&str>, form: &[u8]) -> (u16, Value) {
+        let (status, content_type, body) = self.transcribe(key, form);
+        assert_eq!(content_type, "application/json", "{body}");
+        (status, serde_json::from_str(&body).unwrap())
+    }
+}
+
+#[test]
+fn a_wav_upload_with_speech_gets_the_final_servers_text_in_openais_json_shape() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-speech");
+
+    let (status, answer) =
+        gateway.transcribe_json(Some(KEY), &upload_form(&recorded_speech(), "json", None));
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer, json!({"text": "Once upon a midnight dreary"}));
+    final_server.requests.recv_timeout(WAIT).unwrap();
+}
+
+#[test]
+fn the_final_request_carries_the_uploads_speech_at_16_khz_with_the_vocabulary_prompt_and_its_language_not_its_prompt()
+ {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-request");
+    let clip = speech_clip();
+    let stereo_24_khz: Vec<i16> =
+        at_24_khz(&[vec![0; 32_000], clip.clone(), vec![0; 32_000]].concat())
+            .into_iter()
+            .flat_map(|sample| [sample, sample])
+            .collect();
+    let file = wav_of(24_000, 2, &stereo_24_khz);
+
+    for language in [None, Some(("language", "de")), Some(("languages[]", "de"))] {
+        let (status, answer) =
+            gateway.transcribe_json(Some(KEY), &upload_form(&file, "json", language));
+
+        assert_eq!(status, 200, "{answer}");
+        let request = final_server.requests.recv_timeout(WAIT).unwrap();
+        let text = String::from_utf8_lossy(&request);
+        assert!(
+            text.contains("name=\"model\"\r\n\r\nparakeet\r\n"),
+            "the model"
+        );
+        assert!(
+            text.contains(
+                "name=\"prompt\"\r\n\r\nThis dictation may mention Claude Code and Parakeet.\r\n"
+            ),
+            "the vocabulary prompt"
+        );
+        assert!(!text.contains(DICTATES_PROMPT), "Dictate's prompt");
+        match language {
+            Some((_, language)) => assert!(
+                text.contains(&format!("name=\"language\"\r\n\r\n{language}\r\n")),
+                "the language"
+            ),
+            None => assert!(!text.contains("name=\"language\""), "a language"),
+        }
+        let riff = request
+            .windows(4)
+            .position(|window| window == b"RIFF")
+            .expect("a WAV file");
+        let wav = &request[riff..];
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1, "mono");
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            16_000,
+            "the final server's sample rate"
+        );
+        let samples = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize / 2;
+        assert!(
+            (clip.len() * 9 / 10..clip.len() + 16_000).contains(&samples),
+            "{samples} samples: the clip's {} and less than a second of the four of silence",
+            clip.len()
+        );
+    }
+}
+
+#[test]
+fn a_wav_upload_without_speech_gets_an_empty_text_and_sends_nothing_to_the_final_server() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-silence");
+
+    let (status, answer) = gateway.transcribe_json(
+        Some(KEY),
+        &upload_form(&wav_of(16_000, 1, &vec![0; 48_000]), "json", None),
+    );
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer, json!({"text": ""}));
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn a_transcription_request_without_the_gateways_key_is_refused() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-refused");
+
+    let file = wav_of(16_000, 1, &vec![0; 200_000]);
+
+    for key in [None, Some("gw-wrong")] {
+        let (status, error) = gateway.transcribe_json(key, &upload_form(&file, "json", None));
+
+        assert_eq!(status, 401, "{key:?}: {error}");
+        assert_eq!(error["error"]["code"], "invalid_api_key", "{error}");
+        assert!(
+            gateway
+                .log_line(|line| line.contains("refused a request from"))
+                .ends_with("it carries no valid gateway key")
+        );
+    }
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn a_failing_final_server_answers_an_upload_with_an_error_and_the_log_says_why() {
+    let final_server = FakeServer::start(Answer {
+        status: 500,
+        body: "model crashed",
+        held: false,
+    });
+    let gateway = Gateway::start(&final_server, "upload-failing");
+
+    let (status, error) =
+        gateway.transcribe_json(Some(KEY), &upload_form(&recorded_speech(), "json", None));
+
+    assert_eq!(status, 422, "{error}");
+    assert_eq!(
+        error,
+        json!({"error": {
+            "message": "the final text failed; the gateway's log says why",
+            "type": "server_error",
+            "code": "final_text_failed"
+        }})
+    );
+    let logged = gateway.log_line(|line| line.contains("no final text"));
+    assert!(
+        logged.starts_with("copper-dictate: no final text for 127.0.0.1:")
+            && logged.ends_with(
+                ": the final server failed: the final server answered 500: model crashed"
+            ),
+        "{logged}"
+    );
+}
+
+#[test]
+fn an_upload_asking_for_text_gets_the_bare_text_and_another_response_format_an_error() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-text");
+
+    let (status, content_type, text) =
+        gateway.transcribe(Some(KEY), &upload_form(&recorded_speech(), "text", None));
+    let (refused, error) = gateway.transcribe_json(
+        Some(KEY),
+        &upload_form(&recorded_speech(), "verbose_json", None),
+    );
+
+    assert_eq!(
+        (status, content_type.as_str()),
+        (200, "text/plain; charset=utf-8"),
+        "{text}"
+    );
+    assert_eq!(text, "Once upon a midnight dreary");
+    assert_eq!(refused, 400, "{error}");
+    assert_eq!(
+        error["error"]["code"], "unsupported_response_format",
+        "{error}"
+    );
+    final_server.requests.recv_timeout(WAIT).unwrap();
+    assert!(
+        final_server.requests.try_recv().is_err(),
+        "a second final request"
+    );
+}
+
+#[test]
+fn an_upload_that_is_no_wav_gets_an_error_and_sends_nothing_to_the_final_server() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-m4a");
+    let m4a = b"\0\0\0\x20ftypM4A \0\0\0\0M4A isommp42\0\0\0\x08free";
+
+    let (status, error) = gateway.transcribe_json(Some(KEY), &upload_form(m4a, "json", None));
+
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["error"]["type"], "invalid_request_error", "{error}");
+    assert_eq!(
+        error["error"]["code"], "unsupported_audio_format",
+        "{error}"
+    );
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a request from"))
+            .ends_with("its file is no WAV of 16-bit PCM: it is no WAV file: no RIFF WAVE header")
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn an_upload_without_audio_gets_an_error_and_the_log_notes_it() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-empty");
+
+    let (status, error) = gateway.transcribe_json(
+        Some(KEY),
+        &upload_form(&wav_of(16_000, 1, &[]), "json", None),
+    );
+
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["error"]["code"], "audio_too_short", "{error}");
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a request from"))
+            .ends_with("its recording holds no audio")
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn an_upload_slower_than_10_seconds_within_its_grown_deadline_gets_its_text() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-slow");
+    let file = wav_of(
+        16_000,
+        1,
+        &[vec![0; 32_000], speech_clip(), vec![0; 240_000]].concat(),
+    );
+    let request = gateway.transcription_request(Some(KEY), &upload_form(&file, "json", None));
+    assert!(request.len() > 600_000, "{} bytes", request.len());
+    let started = Instant::now();
+
+    let (status, _, answer) = sent_slowly(&gateway, &request, Duration::from_millis(11_500));
+
+    assert!(started.elapsed() > Duration::from_secs(10));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer, r#"{"text":"Once upon a midnight dreary"}"#);
+}
+
+#[test]
+fn an_upload_past_its_grown_deadline_gets_a_408_and_the_log_says_when() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-408");
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let started = Instant::now();
+
+    stream
+        .write_all(
+            format!(
+                "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\n\
+                 Content-Type: multipart/form-data; boundary={UPLOAD_BOUNDARY}\r\n\
+                 Content-Length: 250000\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let (status, content_type, answer) = read_answer(stream);
+
+    let answered = started.elapsed();
+    assert!(
+        (Duration::from_millis(11_500)..Duration::from_millis(13_500)).contains(&answered),
+        "answered after {answered:?}"
+    );
+    assert_eq!((status, content_type.as_str()), (408, "application/json"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap(),
+        json!({"error": {
+            "type": "invalid_request_error",
+            "code": "request_timeout",
+            "message": "the request did not end within 12 seconds"
+        }})
+    );
+    assert!(
+        gateway
+            .log_line(|line| line.contains("the request from"))
+            .ends_with("did not end within 12 seconds")
+    );
+}
+
+/// Sends `request` in 100 pieces spread evenly over `time` and reads the answer.
+fn sent_slowly(gateway: &Gateway, request: &[u8], time: Duration) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let started = Instant::now();
+    for (index, piece) in (1..).zip(request.chunks(request.len().div_ceil(100))) {
+        stream.write_all(piece).unwrap();
+        thread::sleep((time * index / 100).saturating_sub(started.elapsed()));
+    }
+    read_answer(stream)
+}
+
+#[test]
+fn an_upload_past_the_recording_limit_gets_an_error_and_sends_nothing_to_the_final_server() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start_with(
+        &final_server,
+        "upload-limit",
+        &[],
+        "[recording]\nmax_seconds = 1\n",
+    );
+
+    let (status, error) =
+        gateway.transcribe_json(Some(KEY), &upload_form(&recorded_speech(), "json", None));
+
+    assert_eq!(status, 413, "{error}");
+    assert_eq!(error["error"]["code"], "recording_too_long", "{error}");
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a request from"))
+            .ends_with("its recording is longer than max_seconds = 1")
+    );
+    assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn a_transcription_body_longer_than_max_seconds_of_48_khz_stereo_and_a_mebibyte_more_is_refused_unread()
+ {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start_with(
+        &final_server,
+        "upload-413",
+        &[],
+        "[recording]\nmax_seconds = 1\n",
+    );
+    let request = |length: usize| {
+        format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\n\
+             Content-Type: multipart/form-data; boundary={UPLOAD_BOUNDARY}\r\nContent-Length: {length}\r\n\r\n"
+        )
+    };
+
+    let (status, error) = gateway.exchange(request(192_000 + MAX_BODY + 1).as_bytes());
+
+    assert_eq!(status, 413, "{error}");
+    assert_eq!(error["error"]["code"], "request_too_large", "{error}");
+    assert!(
+        gateway
+            .log_line(|line| line.contains("refused a request from"))
+            .ends_with(&format!(
+                "its body of {} bytes is longer than {}",
+                192_000 + MAX_BODY + 1,
+                192_000 + MAX_BODY
+            ))
     );
 }

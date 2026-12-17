@@ -48,24 +48,34 @@ orchestration of the existing servers to other clients, such as Dictate on Andro
 copper-dictate's configuration directory (or the file `--config` names), with every key from a file, listens at `listen`
 and serves OpenAI's realtime transcription WebSocket at `/v1/realtime` in plain `ws://` to requests carrying its own
 bearer key; at a client's `input_audio_buffer.commit` it trims the audio streamed since, at 24 kHz, to its speech, sends
-it at 16 kHz with the vocabulary prompt to the final server and answers one
-`conversation.item.input_audio_transcription.completed` with the final text, an empty one without speech, or an `error`
-event whose reason goes to its log; a commit without audio, audio past `max_seconds` in `[recording]` and a
-`turn_detection` that is not `null` get an `error` event too. With a `[live]` section in `gateway.toml`, the gateway
-follows each item's audio with the desktop's windowed live server at its interval until the commit and sends the client
-the words newly added to the agreed text as `conversation.item.input_audio_transcription.delta` events, one word each,
-the words of one answer spread evenly within the interval and those still held sent right before the item's `completed`
-or `error`, never tentative words, each after the first starting with the space before its word; a failing live server
-costs the live text and one log line per item. The gateway reads each request's head and routes a WebSocket upgrade to
-the realtime path and `POST /v1/chat/completions` to the Dictate endpoint for Dictate's rewording, both behind the same
-key; with a `[correction]` section in `gateway.toml`, that endpoint takes the text between `<text>` and `</text>` at the
-end of the request's last user message, runs the desktop's correction on it with the whole term list and its growing
-time limit, then the replacement list from `[text]` and the filter for a repeated last sentence, and answers a
-`chat.completion` with the result; a request without that frame, a failed or late correction and a gateway without
-`[correction]` get an error in OpenAI's shape and a log line. `deploy/gateway/` builds the gateway into a container
-image without the desktop parts and runs it as user 1000 beside the live server's reference deployment, on its Compose
-network, with `gateway.toml` and its key files mounted read-only at `/config`. Planned: the live text from a realtime
-WebSocket server.
+it at 16 kHz with the vocabulary prompt and the language the client's `session.update` names, if any, to the final
+server and answers one `conversation.item.input_audio_transcription.completed` with the final text, an empty one without
+speech, or an `error` event whose reason goes to its log; a commit without audio, audio past `max_seconds` in
+`[recording]` and a `turn_detection` that is not `null` get an `error` event too. A finished recording posted to the
+gateway's transcriptions endpoint, `POST /v1/audio/transcriptions`, as Dictate's voice keyboard sends one, goes the same
+way: the gateway reads the WAV of 16-bit PCM in the form's `file`, at any sample rate in one or two channels, trims it
+to its speech, sends it at 16 kHz with the vocabulary prompt and the `language` the form names, or else the first of its
+`languages[]`, if any, to the final server, never the form's `prompt`, and answers `{"text": …}`, or the bare text for
+`response_format` `text`, an empty text without speech; another container or `response_format`, a recording without
+audio or past `max_seconds` and a failing final server get an error in OpenAI's shape and a log line. With a `[live]`
+section in `gateway.toml`, the gateway follows each item's audio with the desktop's windowed live server at its interval
+until the commit and sends the client the words newly added to the agreed text as
+`conversation.item.input_audio_transcription.delta` events, one word each, the words of one answer spread evenly within
+the interval and those still held sent right before the item's `completed` or `error`, never tentative words, each after
+the first starting with the space before its word; a failing live server costs the live text and one log line per item.
+The gateway reads each request's head and routes a WebSocket upgrade to the realtime path,
+`POST /v1/audio/transcriptions` to its transcriptions endpoint and `POST /v1/chat/completions` to the Dictate endpoint
+for Dictate's rewording, all behind the same key; with a `[correction]` section in `gateway.toml`, that endpoint takes
+the text between `<text>` and `</text>` at the end of the request's last user message, runs the desktop's correction on
+it with the whole term list and its growing time limit, then the replacement list from `[text]` and the filter for a
+repeated last sentence, and answers a `chat.completion` with the result; a request without that frame, a failed or late
+correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line. A request has 10 seconds
+to come whole and as long again as its declared body takes at 1 Mbit/s; one whose head has not come by then is closed
+with a log line, and one whose body has not gets `408` first; one the gateway refuses before its body is read is
+answered, half-closed and read for at most 64 KiB or 2 seconds more. `deploy/gateway/` builds the gateway into a
+container image without the desktop parts and runs it as user 1000 beside the live server's reference deployment, on its
+Compose network, with `gateway.toml` and its key files mounted read-only at `/config`. Planned: the live text from a
+realtime WebSocket server.
 
 ## Where decisions live
 
@@ -106,8 +116,9 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   desktop's and the gateway's configuration share), `xdg.rs` and `log.rs` (every log line, which adds the
   `copper-dictate:` prefix) at the top; `src/gateway.rs` the gateway, with the realtime protocol's events in
   `gateway/realtime.rs`, an item's audio as the live server follows it and its deltas in `gateway/live.rs`, the Dictate
-  endpoint in `gateway/dictate.rs`, the reading of a request and the writing of an HTTP answer in `gateway/http.rs` and
-  its configuration in `gateway/config.rs`; `src/platform/` the platform parts (today the insertion on KDE Plasma, which
+  endpoint in `gateway/dictate.rs`, the transcriptions endpoint's upload in `gateway/transcriptions.rs`, the reading of
+  a request and its `multipart/form-data` form and the writing of an HTTP answer in `gateway/http.rs` and its
+  configuration in `gateway/config.rs`; `src/platform/` the platform parts (today the insertion on KDE Plasma, which
   `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside
   it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts
   together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup

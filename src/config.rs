@@ -59,7 +59,7 @@ pub(crate) struct CorrectionConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LiveServerKind {
-    /// A transcription endpoint the client sends windows of the recording to.
+    /// A transcriptions endpoint the client sends windows of the recording to.
     Transcription,
 }
 

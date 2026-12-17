@@ -549,7 +549,11 @@ mod desktop {
     }
 
     impl FinalServer for FakeFinalServer {
-        fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
+        fn transcribe(
+            &self,
+            recording: &Recording,
+            _language: Option<&str>,
+        ) -> Result<String, NotTranscribed> {
             self.received.lock().unwrap().push(recording.clone());
             if let Some(release) = &self.release {
                 release

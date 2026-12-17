@@ -14,9 +14,9 @@ pub(crate) use self::vocabulary_prompt::VocabularyPrompt;
 
 /// An OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 ///
-/// No `language` field: the API has no value for automatic detection, so leaving
-/// it out asks for it; a server with a default language of its own applies that
-/// instead.
+/// A `language` field only when the caller names one: the API has no value for
+/// automatic detection, so leaving it out asks for it; a server with a default
+/// language of its own applies that instead.
 pub(crate) struct HttpFinalServer {
     agent: Agent,
     config: FinalServerConfig,
@@ -78,10 +78,15 @@ fn unreachable(error: &impl ToString) -> ServerFailure {
 }
 
 impl FinalServer for HttpFinalServer {
-    fn transcribe(&self, recording: &Recording) -> Result<String, NotTranscribed> {
+    fn transcribe(
+        &self,
+        recording: &Recording,
+        language: Option<&str>,
+    ) -> Result<String, NotTranscribed> {
         let wav = wav::encode(&recording.samples)
             .map_err(|error| NotTranscribed::NotSent(error.to_string()))?;
         let mut fields = vec![("model", self.config.model.as_str())];
+        fields.extend(language.map(|language| ("language", language)));
         fields.extend(
             self.vocabulary_prompt
                 .sentence()
@@ -170,7 +175,7 @@ mod tests {
     ) -> Result<String, NotTranscribed> {
         let (sender, result) = mpsc::channel();
         thread::spawn(move || {
-            let _ = sender.send(server.transcribe(&recording));
+            let _ = sender.send(server.transcribe(&recording, None));
         });
         result
             .recv_timeout(limit)
@@ -192,9 +197,12 @@ mod tests {
         let samples: Vec<i16> = (-32..32).map(|n| n * 100).cycle().take(16_000).collect();
 
         let text = server(&fake.url, Some("sk-test"))
-            .transcribe(&Recording {
-                samples: samples.clone(),
-            })
+            .transcribe(
+                &Recording {
+                    samples: samples.clone(),
+                },
+                None,
+            )
             .unwrap();
 
         assert_eq!(text, "Hallo Welt");
@@ -221,6 +229,20 @@ mod tests {
     }
 
     #[test]
+    fn a_language_the_caller_names_goes_into_the_request() {
+        let fake = FakeHttpServer::start(vec![(200, r#"{"text":"Hallo"}"#.to_owned())]);
+
+        server(&fake.url, None)
+            .transcribe(&short_silence(), Some("de"))
+            .unwrap();
+
+        let parts = fake.requests.recv().unwrap().multipart();
+        let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["model", "language", "file"]);
+        assert_eq!(parts[1], text_part("language", "de"));
+    }
+
+    #[test]
     fn a_key_from_the_environment_reaches_the_request_when_no_key_file_is_configured() {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
         let env = |name: &str| {
@@ -228,9 +250,12 @@ mod tests {
         };
 
         HttpFinalServer::new(configured(&fake.url, "", &env), no_prompt())
-            .transcribe(&Recording {
-                samples: vec![0; 160],
-            })
+            .transcribe(
+                &Recording {
+                    samples: vec![0; 160],
+                },
+                None,
+            )
             .unwrap();
 
         assert_eq!(
@@ -244,9 +269,12 @@ mod tests {
         let fake = FakeHttpServer::start(vec![(200, r#"{"text":"ok"}"#.to_owned())]);
 
         server(&fake.url, None)
-            .transcribe(&Recording {
-                samples: vec![0; 160],
-            })
+            .transcribe(
+                &Recording {
+                    samples: vec![0; 160],
+                },
+                None,
+            )
             .unwrap();
 
         assert_eq!(fake.requests.recv().unwrap().header("authorization"), None);
@@ -257,9 +285,12 @@ mod tests {
         let fake = FakeHttpServer::start(vec![(401, r#"{"error":"bad key"}"#.to_owned())]);
 
         let error = server(&fake.url, Some("wrong"))
-            .transcribe(&Recording {
-                samples: vec![0; 160],
-            })
+            .transcribe(
+                &Recording {
+                    samples: vec![0; 160],
+                },
+                None,
+            )
             .unwrap_err();
 
         assert_eq!(error, status(401, r#"{"error":"bad key"}"#));
@@ -270,9 +301,12 @@ mod tests {
         let fake = FakeHttpServer::start(vec![(200, r#"{"segments":[]}"#.to_owned())]);
 
         let error = server(&fake.url, None)
-            .transcribe(&Recording {
-                samples: vec![0; 160],
-            })
+            .transcribe(
+                &Recording {
+                    samples: vec![0; 160],
+                },
+                None,
+            )
             .unwrap_err();
 
         assert!(
@@ -292,9 +326,12 @@ mod tests {
             &format!("http://{unused_port}/v1/audio/transcriptions"),
             None,
         )
-        .transcribe(&Recording {
-            samples: vec![0; 160],
-        });
+        .transcribe(
+            &Recording {
+                samples: vec![0; 160],
+            },
+            None,
+        );
 
         assert!(
             matches!(
@@ -343,7 +380,7 @@ mod tests {
         }]);
 
         let error = server(&fake.url, None)
-            .transcribe(&short_silence())
+            .transcribe(&short_silence(), None)
             .unwrap_err();
 
         assert_eq!(error, status(502, "\u{fffd}\u{fffd}x"));
@@ -354,7 +391,7 @@ mod tests {
         let fake = FakeHttpServer::start(vec![(500, "x".repeat(100_000))]);
 
         let error = server(&fake.url, None)
-            .transcribe(&short_silence())
+            .transcribe(&short_silence(), None)
             .unwrap_err();
 
         assert_eq!(error, status(500, &format!("{}…", "x".repeat(1000))));
@@ -514,7 +551,7 @@ mod tests {
             configured(&fake.url, "", &|_: &str| None),
             VocabularyPrompt::new(&config::terms(&terms).unwrap()),
         )
-        .transcribe(&short_silence())
+        .transcribe(&short_silence(), None)
         .unwrap();
 
         fake.requests.recv().unwrap()

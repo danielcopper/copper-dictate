@@ -28,7 +28,7 @@ const TIMEOUTS: Timeouts = Timeouts {
     request: Duration::from_secs(10),
 };
 
-/// A transcription endpoint the client sends windows of the recording's speech to, at the interval,
+/// A transcriptions endpoint the client sends windows of the recording's speech to, at the interval,
 /// one at a time, and only while speech comes or no answered window has yet held the last of it with
 /// `settled_after` after it, and once more after stop over the speech not yet answered when the
 /// recording's rest is given; the agreed text holds the words two windows in a row agree on and the
