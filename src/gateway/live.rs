@@ -115,20 +115,14 @@ pub(super) struct Live {
     items: Sender<Arc<LiveItem>>,
     outgoing: Sender<Outgoing>,
     item: Option<Arc<LiveItem>>,
-    pub(super) held: HeldWords,
 }
 
 impl Live {
-    pub(super) fn new(
-        items: Sender<Arc<LiveItem>>,
-        outgoing: Sender<Outgoing>,
-        interval: Duration,
-    ) -> Self {
+    pub(super) fn new(items: Sender<Arc<LiveItem>>, outgoing: Sender<Outgoing>) -> Self {
         Self {
             items,
             outgoing,
             item: None,
-            held: HeldWords::new(interval),
         }
     }
 
@@ -461,7 +455,7 @@ mod tests {
     fn an_item_ends_when_no_audio_is_for_it_and_new_audio_queues_a_new_one() {
         let (items, queued) = mpsc::channel::<Arc<LiveItem>>();
         let (sender, _outgoing) = mpsc::channel();
-        let mut live = Live::new(items, sender, Duration::ZERO);
+        let mut live = Live::new(items, sender);
 
         live.hear(Some(("item_1".to_owned(), &[1, 2])));
         live.hear(Some(("item_1".to_owned(), &[3])));
