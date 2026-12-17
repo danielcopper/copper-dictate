@@ -38,7 +38,7 @@ pub(crate) struct LiveServerConfig {
     pub(crate) endpoint: Uri,
     pub(crate) model: String,
     pub(crate) api_key: Option<ApiKey>,
-    /// How often the live text is brought up to date.
+    /// The least time between the starts of two windows; a slower answer delays the next.
     pub(crate) interval: Duration,
     /// How much speech, its pauses shortened, a window reaches back before the end of the agreed
     /// text.

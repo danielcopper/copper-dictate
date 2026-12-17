@@ -69,13 +69,13 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   and when the final text is on the way; it takes neither focus nor clicks, and a missing overlay never stops a
   dictation
 - **Live preview** — with a self-hosted live server configured (Parakeet TDT v3 on NeMo-Speech.cpp, see
-  [Live server](#live-server)), the client sends it a window of the recording's speech, its pauses shortened, at the set
-  interval (`interval_ms`, 300 ms by default) while you speak and until it has answered for your last words, and the
-  overlay shows the agreed text, the words two windows agree on and the oldest words of a tentative text that, with two
-  seconds before it, or `context_ms` when that is shorter, no longer fits in one window, in white and the tentative
-  text, the newest words, in grey, up to three lines above the wave; with a final server configured, the live text is
-  never inserted, and while the live server fails or cannot be reached, the overlay keeps the live text it shows, or
-  shows the recording alone before the first words
+  [Live server](#live-server)), the client sends it a window of the recording's speech, its pauses shortened, at most
+  every `interval_ms` while you speak and until it has answered for your last words, and the overlay shows the agreed
+  text, the words two windows agree on and the oldest words of a tentative text that, with two seconds before it, or
+  `context_ms` when that is shorter, no longer fits in one window, in white and the tentative text, the newest words, in
+  grey, up to three lines above the wave; with a final server configured, the live text is never inserted, and while the
+  live server fails or cannot be reached, the overlay keeps the live text it shows, or shows the recording alone before
+  the first words
 - **A gateway for other clients** — `copper-dictate gateway` runs on a server and speaks OpenAI's realtime transcription
   WebSocket as Dictate on Android does: it takes the audio a client streams, and at its commit trims the recording to
   its speech, sends it with the vocabulary prompt to the final server and answers with the final text, or with an empty
@@ -128,7 +128,7 @@ enabled = true # a notification per failed dictation, uncorrected text, text tha
 # endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
 # model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # api_key_file = "/home/me/.config/copper-dictate/live.key"
-# interval_ms = 300 # how often a window goes to the live server; 300 when left out
+# interval_ms = 300 # the least time between the starts of two windows; 300 when left out
 # context_ms = 10000 # the shortened speech a window reaches back before the end of the agreed text; 10000 when left out
 # window_ms = 15000 # the most shortened speech a window holds, more than context_ms; 15000 when left out
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out
@@ -151,20 +151,21 @@ daemon at start.
 
 `[live]` turns on the live preview. `kind`, `endpoint` and `model` are required. The one kind today is `transcription`:
 an OpenAI-compatible transcription endpoint that answers with the times of its words (`response_format=verbose_json`
-with `timestamp_granularities[]=word`), such as the one under [Live server](#live-server). Every `interval_ms` the
-client sends it a window of the recording, unless the last request is still open: the window holds only the speech the
-client detects, each pause in it shortened to 0.4 seconds of the recorded sound, reaches back `context_ms` before the
-end of the agreed text and holds at most `window_ms`, both counted in this shortened speech; a `context_ms` of 0, or one
-not less than `window_ms`, stops the daemon at start. When both do not fit, the context gives way, down to two seconds,
-or to `context_ms` when that is shorter; only the tentative words that would leave it less are agreed on as they stand.
-A window goes out only while new speech came since the last window the live server answered, and once more until an
-answered one has held the last speech with `settled_after_ms` of the recording after it; then the client waits for new
-speech, so a pause costs no request once the live server has answered. Without `[final]`, one last window goes out after
-the stop, as below. The last word two windows in a row agree on is agreed on once `settled_after_ms` of the recording
-follows it. The defaults suit Parakeet TDT v3, and the live server gets no term list. Its key comes from its own
-`api_key_file` or from `COPPER_DICTATE_LIVE_API_KEY`, never from the final server's, and is not read while
-`enabled = false`. A live server that fails or cannot be reached costs one line on stderr per dictation, and one more
-when the last window after the stop fails; with a final server, the dictation and its final text go on as without it.
+with `timestamp_granularities[]=word`), such as the one under [Live server](#live-server). The client sends it one
+window of the recording at a time, each no sooner than `interval_ms` after the last one went out, so an answer that
+takes longer delays the next window: the window holds only the speech the client detects, each pause in it shortened to
+0.4 seconds of the recorded sound, reaches back `context_ms` before the end of the agreed text and holds at most
+`window_ms`, both counted in this shortened speech; a `context_ms` of 0, or one not less than `window_ms`, stops the
+daemon at start. When both do not fit, the context gives way, down to two seconds, or to `context_ms` when that is
+shorter; only the tentative words that would leave it less are agreed on as they stand. A window goes out only while new
+speech came since the last window the live server answered, and once more until an answered one has held the last speech
+with `settled_after_ms` of the recording after it; then the client waits for new speech, so a pause costs no request
+once the live server has answered. Without `[final]`, one last window goes out after the stop, as below. The last word
+two windows in a row agree on is agreed on once `settled_after_ms` of the recording follows it. The defaults suit
+Parakeet TDT v3, and the live server gets no term list. Its key comes from its own `api_key_file` or from
+`COPPER_DICTATE_LIVE_API_KEY`, never from the final server's, and is not read while `enabled = false`. A live server
+that fails or cannot be reached costs one line on stderr per dictation, and one more when the last window after the stop
+fails; with a final server, the dictation and its final text go on as without it.
 
 Either server alone works, and one of `[final]` and a `[live]` that is not turned off is required. Without `[final]`,
 the live text is the dictation's text: once the microphone stops, the client sends the live server one last window over
@@ -476,7 +477,7 @@ model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
 # model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # api_key_file = "live.key"
-# interval_ms = 300 # how often a window goes to the live server; 300 when left out
+# interval_ms = 300 # the least time between the starts of two windows; 300 when left out
 # context_ms = 10000 # the shortened speech a window reaches back before the end of the agreed text; 10000 when left out
 # window_ms = 15000 # the most shortened speech a window holds, more than context_ms; 15000 when left out
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out
@@ -523,8 +524,8 @@ used: the final server gets the configured model and no language, so it detects 
 its own.
 
 With `[live]`, the gateway follows each item's audio as the client does a dictation's: it sends windows of its speech,
-its pauses shortened, to the live server every `interval_ms` while new speech comes and until the live server has
-answered for the last of it, and sends the client the words newly added to the agreed text (as under Usage) as a
+its pauses shortened, to the live server at most every `interval_ms` while new speech comes and until the live server
+has answered for the last of it, and sends the client the words newly added to the agreed text (as under Usage) as a
 `conversation.item.input_audio_transcription.delta` with the item's `item_id`. It never sends tentative words, since a
 client such as Dictate appends every delta and cannot take words back; a delta after the first starts with the space
 before its first word, so the deltas add up to the agreed text. The live text of an item ends at its commit: no delta
