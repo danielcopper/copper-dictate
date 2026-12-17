@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dasp_sample::Sample;
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -233,7 +234,7 @@ impl Realtime {
         let mut pcm = Vec::new();
         while let Some(low) = bytes.next() {
             match bytes.next() {
-                Some(high) => pcm.push(f32::from(i16::from_le_bytes([low, high])) / 32_768.0),
+                Some(high) => pcm.push(i16::from_le_bytes([low, high]).to_sample::<f32>()),
                 None => self.odd_byte = Some(low),
             }
         }

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dasp_sample::Sample;
 use serde::Serialize;
 use tungstenite::http::StatusCode;
 
@@ -111,10 +112,8 @@ pub(super) fn upload(
         });
     }
     let mut samples = Vec::new();
-    Resampler::new(pcm.sample_rate, pcm.channels).push(
-        pcm.samples().map(|sample| f32::from(sample) / 32_768.0),
-        &mut samples,
-    );
+    Resampler::new(pcm.sample_rate, pcm.channels)
+        .push(pcm.samples().map(Sample::to_sample::<f32>), &mut samples);
     let language = field("language")
         .map(|language| String::from_utf8_lossy(language).trim().to_owned())
         .filter(|language| !language.is_empty());
