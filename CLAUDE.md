@@ -29,41 +29,41 @@ limit, the final text on the way, and the dictation's end) as JSON lines on its 
 them on KDE Plasma on a layer-shell surface that takes neither focus nor clicks, in Rust
 (`docs/adr/0002-draw-the-overlay-in-rust.md`); a missing overlay costs a log line and the next dictation starts it
 again. With a `[live]` section in the configuration, the daemon sends a window of the recording's speech, its pauses
-shortened, to the live server at the set interval (`interval_ms`, one second by default) while new speech comes and
-until the live server has answered for the last of it, and the overlay shows the live text above its wave: the agreed
-text, the words two windows agree on and the oldest words of a tentative text that, with two seconds before it, or
-`context_ms` when that is shorter, no longer fits in one window, and the tentative text in grey; with a final server
-configured the live text is never inserted, and a failing live server costs one log line per dictation; without
-`[final]`, one last window after stop ends the live text, which is then corrected, filtered and inserted in place of a
-final text; when the live server failed on speech no later window covered, a notification says the text may miss words.
-`copper-dictate install-desktop` binds `toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon
-with the desktop session through a systemd user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket
-in `$XDG_RUNTIME_DIR/copper-dictate/`; the configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and each
-server's API key comes from its `api_key_file` or its variable (`COPPER_DICTATE_FINAL_API_KEY`,
-`COPPER_DICTATE_LIVE_API_KEY`, `COPPER_DICTATE_CORRECTION_API_KEY`), never from that file. The session logic in
-`src/session.rs` is platform-independent, with the audio source, the speech detection, the final server, the live
-server, the correction, the insertion, the copy to the clipboard, the kept recording, the notifications and the overlay
-behind traits. On a server, `copper-dictate gateway` offers the client's orchestration of the existing servers to other
-clients, such as Dictate on Android: it reads `gateway.toml` in copper-dictate's configuration directory (or the file
-`--config` names), with every key from a file, listens at `listen` and serves OpenAI's realtime transcription WebSocket
-at `/v1/realtime` in plain `ws://` to requests carrying its own bearer key; at a client's `input_audio_buffer.commit` it
-trims the audio streamed since, at 24 kHz, to its speech, sends it at 16 kHz with the vocabulary prompt to the final
-server and answers one `conversation.item.input_audio_transcription.completed` with the final text, an empty one without
-speech, or an `error` event whose reason goes to its log; a commit without audio, audio past `max_seconds` in
-`[recording]` and a `turn_detection` that is not `null` get an `error` event too. With a `[live]` section in
-`gateway.toml`, the gateway follows each item's audio with the desktop's windowed live server at its interval until the
-commit and sends the client the words newly added to the agreed text as
-`conversation.item.input_audio_transcription.delta` events, never tentative words, each after the first starting with
-the space before its first word; a failing live server costs the live text and one log line per item. The gateway reads
-each request's head and routes a WebSocket upgrade to the realtime path and `POST /v1/chat/completions` to the Dictate
-endpoint for Dictate's rewording, both behind the same key; with a `[correction]` section in `gateway.toml`, that
-endpoint takes the text between `<text>` and `</text>` at the end of the request's last user message, runs the desktop's
-correction on it with the whole term list and its growing time limit, then the replacement list from `[text]` and the
-filter for a repeated last sentence, and answers a `chat.completion` with the result; a request without that frame, a
-failed or late correction and a gateway without `[correction]` get an error in OpenAI's shape and a log line.
-`deploy/gateway/` builds the gateway into a container image without the desktop parts and runs it as user 1000 beside
-the live server's reference deployment, on its Compose network, with `gateway.toml` and its key files mounted read-only
-at `/config`. Planned: the live text from a realtime WebSocket server.
+shortened, to the live server at most every `interval_ms` while new speech comes and until the live server has answered
+for the last of it, and the overlay shows the live text above its wave: the agreed text, the words two windows agree on
+and the oldest words of a tentative text that, with two seconds before it, or `context_ms` when that is shorter, no
+longer fits in one window, and the tentative text in grey; with a final server configured the live text is never
+inserted, and a failing live server costs one log line per dictation; without `[final]`, one last window after stop ends
+the live text, which is then corrected, filtered and inserted in place of a final text; when the live server failed on
+speech no later window covered, a notification says the text may miss words. `copper-dictate install-desktop` binds
+`toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon with the desktop session through a systemd
+user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the
+configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and each server's API key comes from its `api_key_file`
+or its variable (`COPPER_DICTATE_FINAL_API_KEY`, `COPPER_DICTATE_LIVE_API_KEY`, `COPPER_DICTATE_CORRECTION_API_KEY`),
+never from that file. The session logic in `src/session.rs` is platform-independent, with the audio source, the speech
+detection, the final server, the live server, the correction, the insertion, the copy to the clipboard, the kept
+recording, the notifications and the overlay behind traits. On a server, `copper-dictate gateway` offers the client's
+orchestration of the existing servers to other clients, such as Dictate on Android: it reads `gateway.toml` in
+copper-dictate's configuration directory (or the file `--config` names), with every key from a file, listens at `listen`
+and serves OpenAI's realtime transcription WebSocket at `/v1/realtime` in plain `ws://` to requests carrying its own
+bearer key; at a client's `input_audio_buffer.commit` it trims the audio streamed since, at 24 kHz, to its speech, sends
+it at 16 kHz with the vocabulary prompt to the final server and answers one
+`conversation.item.input_audio_transcription.completed` with the final text, an empty one without speech, or an `error`
+event whose reason goes to its log; a commit without audio, audio past `max_seconds` in `[recording]` and a
+`turn_detection` that is not `null` get an `error` event too. With a `[live]` section in `gateway.toml`, the gateway
+follows each item's audio with the desktop's windowed live server at its interval until the commit and sends the client
+the words newly added to the agreed text as `conversation.item.input_audio_transcription.delta` events, never tentative
+words, each after the first starting with the space before its first word; a failing live server costs the live text and
+one log line per item. The gateway reads each request's head and routes a WebSocket upgrade to the realtime path and
+`POST /v1/chat/completions` to the Dictate endpoint for Dictate's rewording, both behind the same key; with a
+`[correction]` section in `gateway.toml`, that endpoint takes the text between `<text>` and `</text>` at the end of the
+request's last user message, runs the desktop's correction on it with the whole term list and its growing time limit,
+then the replacement list from `[text]` and the filter for a repeated last sentence, and answers a `chat.completion`
+with the result; a request without that frame, a failed or late correction and a gateway without `[correction]` get an
+error in OpenAI's shape and a log line. `deploy/gateway/` builds the gateway into a container image without the desktop
+parts and runs it as user 1000 beside the live server's reference deployment, on its Compose network, with
+`gateway.toml` and its key files mounted read-only at `/config`. Planned: the live text from a realtime WebSocket
+server.
 
 ## Where decisions live
 

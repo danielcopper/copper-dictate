@@ -16,7 +16,7 @@ const API_KEY_VARIABLE: &str = "COPPER_DICTATE_FINAL_API_KEY";
 const LIVE_API_KEY_VARIABLE: &str = "COPPER_DICTATE_LIVE_API_KEY";
 const CORRECTION_API_KEY_VARIABLE: &str = "COPPER_DICTATE_CORRECTION_API_KEY";
 const DEFAULT_CORRECTION_TIMEOUT_MS: u64 = 3000;
-const DEFAULT_LIVE_INTERVAL_MS: u64 = 1000;
+const DEFAULT_LIVE_INTERVAL_MS: u64 = 300;
 const DEFAULT_LIVE_CONTEXT_MS: u64 = 10_000;
 const DEFAULT_LIVE_WINDOW_MS: u64 = 15_000;
 const DEFAULT_LIVE_SETTLED_AFTER_MS: u64 = 1000;
@@ -38,7 +38,7 @@ pub(crate) struct LiveServerConfig {
     pub(crate) endpoint: Uri,
     pub(crate) model: String,
     pub(crate) api_key: Option<ApiKey>,
-    /// How often the live text is brought up to date.
+    /// The least time between the starts of two windows; a slower answer delays the next.
     pub(crate) interval: Duration,
     /// How much speech, its pauses shortened, a window reaches back before the end of the agreed
     /// text.
@@ -570,7 +570,7 @@ mod tests {
                     .unwrap(),
                 model: "parakeet-tdt-0.6b-v3.oss-align.q8_0".to_owned(),
                 api_key: None,
-                interval: Duration::from_secs(1),
+                interval: Duration::from_millis(300),
                 context: Duration::from_secs(10),
                 longest_window: Duration::from_secs(15),
                 settled_after: Duration::from_secs(1),
