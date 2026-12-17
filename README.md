@@ -25,10 +25,11 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 > live server configured, the live text while you speak. A long text goes in as several pastes, so that Claude Code
 > shows it in full instead of as "[Pasted text #N]". When the transcription server fails, a desktop notification says
 > why and the recording is kept for a retry. On a server, `copper-dictate gateway` serves the same final text to other
-> clients, such as Dictate on Android, over OpenAI's realtime transcription WebSocket, and, with a live server
-> configured, the agreed live text while they speak; with a correction configured, Dictate's rewording gets the text
-> corrected, with the term list and the replacement list; `deploy/gateway/` runs it in a container beside the live
-> server. A realtime WebSocket live server is planned.
+> clients, such as Dictate on Android, over OpenAI's realtime transcription WebSocket and, for a finished recording such
+> as Dictate's voice keyboard sends, its transcription endpoint, and, with a live server configured, the agreed live
+> text while they speak; with a correction configured, Dictate's rewording gets the text corrected, with the term list
+> and the replacement list; `deploy/gateway/` runs it in a container beside the live server. A realtime WebSocket live
+> server is planned.
 
 ---
 
@@ -79,12 +80,13 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
 - **A gateway for other clients** — `copper-dictate gateway` runs on a server and speaks OpenAI's realtime transcription
   WebSocket as Dictate on Android does: it takes the audio a client streams, and at its commit trims the recording to
   its speech, sends it with the vocabulary prompt to the final server and answers with the final text, or with an empty
-  text when the recording holds no speech; with a live server configured, it sends the client the words newly added to
-  the agreed text while it streams, one at a time, spread over the live interval; with a correction configured, its
-  Dictate endpoint, an OpenAI-compatible chat completions endpoint for Dictate's rewording, runs the correction, the
-  replacement list and the filter for a repeated last sentence on the text Dictate sends; only clients with the
-  gateway's own key get in (see [Gateway](#gateway)); `deploy/gateway/` builds it into a container image without the
-  desktop parts and runs it beside the live server (see [In a container](#in-a-container))
+  text when the recording holds no speech; it answers a finished WAV recording posted to OpenAI's transcription
+  endpoint, as Dictate's voice keyboard sends one, the same way; with a live server configured, it sends the client the
+  words newly added to the agreed text while it streams, one at a time, spread over the live interval; with a correction
+  configured, its Dictate endpoint, an OpenAI-compatible chat completions endpoint for Dictate's rewording, runs the
+  correction, the replacement list and the filter for a repeated last sentence on the text Dictate sends; only clients
+  with the gateway's own key get in (see [Gateway](#gateway)); `deploy/gateway/` builds it into a container image
+  without the desktop parts and runs it beside the live server (see [In a container](#in-a-container))
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -498,7 +500,7 @@ model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # replacements = [{ from = "Cloud Code", to = "Claude Code" }] # the replacement list for the Dictate endpoint
 
 [recording]
-# max_seconds = 900 # the most audio one commit may hold; 15 minutes when left out
+# max_seconds = 900 # the most audio one commit or upload may hold; 15 minutes when left out
 ```
 
 A relative key file counts from the configuration file's directory. The gateway reads every key from its file, none from
@@ -526,6 +528,20 @@ audio format, another event or a binary frame also gets an `error` event. The mo
 used: the final server gets the configured model and no language, so it detects the language unless it has a default of
 its own.
 
+Dictate's voice keyboard and its system voice input record without the realtime API and post the finished recording to
+`POST /v1/audio/transcriptions` on the same port and behind the same key, as OpenAI's Audio Transcriptions API takes it:
+a `multipart/form-data` form whose `file` is a WAV of 16-bit PCM in one or two channels at any sample rate, which
+Dictate uploads unless the recording is over 16 MiB (about 8 minutes at its 16 kHz). The gateway trims the recording to
+its speech, sends it as 16 kHz mono WAV with the vocabulary prompt to the final server, and answers `{"text": "…"}`, or,
+with `response_format` `text`, the bare text as `text/plain`; a recording without speech gets an empty text and sends
+nothing to the final server. A `language` the form names goes to the final server, which otherwise detects the language;
+the form's `prompt`, Dictate's style prompt and the end of the previous dictation, is not used, and neither is its
+`model`. Another container, such as the m4a Dictate packs a larger recording into, gets `400`
+(`unsupported_audio_format`), another `response_format` `400` and a recording longer than `max_seconds` `413`
+(`recording_too_long`), each with a line in the log; when the final server fails, the client gets `422`
+(`final_text_failed`) and the log says why. The body may hold `max_seconds` of 16-bit stereo at 48 kHz and 1 MiB more
+(about 173 MB at the default 15 minutes); a larger one gets `413` unread.
+
 With `[live]`, the gateway follows each item's audio as the client does a dictation's: it sends windows of its speech,
 its pauses shortened, to the live server at most every `interval_ms` while new speech comes and until the live server
 has answered for the last of it, and sends the client the words newly added to the agreed text (as under Usage), one
@@ -551,11 +567,12 @@ OpenAI's shape and the reason in the gateway's log; Dictate then keeps the text 
 and the replacement list does not run on it. Without `[correction]`, or with it turned off, the endpoint answers `404`
 and the log says the correction is not configured. Dictate does not send a request again after a `422` or a `404`, as it
 would after a `5xx`, so its notice comes at once and a failed correction is paid for only once. The gateway checks a
-request's path and key before it reads its body: one to the Dictate endpoint without the gateway's key gets `401`, and
-any other request that is not a WebSocket upgrade `404`. One whose body is over 1 MiB gets `413`, one with a transfer
-coding instead of a `Content-Length` `411`, one with a head over 16 KiB `431` and one that is not HTTP `400`. A request
-has 10 seconds to come whole, its body included. The gateway closes the connection after each of these refusals, so a
-client still sending a large body may see it reset instead.
+request's path and key before it reads its body: one to the Dictate endpoint or the transcription endpoint without the
+gateway's key gets `401`, and any other request that is not a WebSocket upgrade `404`. One to the Dictate endpoint whose
+body is over 1 MiB gets `413`, one with a transfer coding instead of a `Content-Length` `411`, one with a head over 16
+KiB `431` and one that is not HTTP `400`. A request has 10 seconds to come whole, its body included, an uploaded
+recording too. The gateway closes the connection after each of these refusals, so a client still sending a large body
+may see it reset instead.
 
 ### In a container
 
@@ -628,28 +645,28 @@ The client is one binary crate, its modules grouped by role. `src/session.rs` is
 logic of a dictation, with what it shares with the gateway (the recording and the interfaces of the speech detection,
 the final server, the correction and the live server) in `src/dictation.rs` and the replacement list and the filter for
 a repeated last sentence in `src/text.rs`. `src/audio/` holds the audio source (the microphone and its resampling to 16
-kHz mono), the speech detection that finds where to cut the silence, the WAV encoding and the file that keeps the
-recording of a dictation the final server failed, `src/servers/` the clients of the servers (the final server's, with
-its vocabulary prompt, the live server's, with the agreement of its windows, and the correction's), `src/platform/` the
-platform parts (today the insertion on KDE Plasma: the clipboard through `ext-data-control`, the remote-desktop portal
-and its emulated keyboard, and which clipboard contents are kept and when they come back; the desktop notifications of
-failures and their Retry action; the overlay on KDE Plasma: the layer-shell surface it draws on, the reading of the
-daemon's events, the scene and its motion, and the painting of the pill or card and its text; and the setup
-`install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the autostart's systemd user unit),
-and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle`, `cancel` and `retry`, and the framing
-of the overlay's standard input, in `src/daemon/protocol.rs`, the client of those three commands in
-`src/daemon/client.rs`, the overlay process it starts and feeds in `src/daemon/overlay.rs` and the desktop's
-configuration file in `src/daemon/config.rs`. The sections and keys the desktop's and the gateway's configuration share
-(`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top, and `src/gateway.rs` is the
-gateway, with the realtime protocol's events in `src/gateway/realtime.rs`, the audio of an item as the live server
-follows it and its deltas in `src/gateway/live.rs`, the Dictate endpoint in `src/gateway/dictate.rs`, the reading of a
-request's head and body and the writing of an HTTP answer in `src/gateway/http.rs` and its configuration in
-`src/gateway/config.rs`; `tests/gateway.rs` runs it as a process against a fake final server, a fake live server and a
-fake correction server, and `tests/ci.rs` checks that CI lints and builds with and without the `desktop` feature and
-that the gate lints, builds and tests without it. Beside the crate, `deploy/live-server/` holds the live server's
-reference deployment, which `tests/live_server.rs` tests, and `deploy/gateway/` the gateway's, which
-`tests/gateway_image.rs` tests and `scripts/check-gateway-image.sh` builds and runs as a container
-(`mise run
+kHz mono), the speech detection that finds where to cut the silence, the WAV encoding and the reading of an uploaded
+WAV, and the file that keeps the recording of a dictation the final server failed, `src/servers/` the clients of the
+servers (the final server's, with its vocabulary prompt, the live server's, with the agreement of its windows, and the
+correction's), `src/platform/` the platform parts (today the insertion on KDE Plasma: the clipboard through
+`ext-data-control`, the remote-desktop portal and its emulated keyboard, and which clipboard contents are kept and when
+they come back; the desktop notifications of failures and their Retry action; the overlay on KDE Plasma: the layer-shell
+surface it draws on, the reading of the daemon's events, the scene and its motion, and the painting of the pill or card
+and its text; and the setup `install-desktop` runs on KDE Plasma, which writes the shortcuts' desktop entry and the
+autostart's systemd user unit), and `src/daemon.rs` the daemon, with the socket protocol it shares with `toggle`,
+`cancel` and `retry`, and the framing of the overlay's standard input, in `src/daemon/protocol.rs`, the client of those
+three commands in `src/daemon/client.rs`, the overlay process it starts and feeds in `src/daemon/overlay.rs` and the
+desktop's configuration file in `src/daemon/config.rs`. The sections and keys the desktop's and the gateway's
+configuration share (`config.rs`), the XDG directories (`xdg.rs`) and the log lines (`log.rs`) sit at the top, and
+`src/gateway.rs` is the gateway, with the realtime protocol's events in `src/gateway/realtime.rs`, the audio of an item
+as the live server follows it and its deltas in `src/gateway/live.rs`, the Dictate endpoint in `src/gateway/dictate.rs`,
+the transcription endpoint's form and recording in `src/gateway/transcriptions.rs`, the reading of a request's head and
+body and the writing of an HTTP answer in `src/gateway/http.rs` and its configuration in `src/gateway/config.rs`;
+`tests/gateway.rs` runs it as a process against a fake final server, a fake live server and a fake correction server,
+and `tests/ci.rs` checks that CI lints and builds with and without the `desktop` feature and that the gate lints, builds
+and tests without it. Beside the crate, `deploy/live-server/` holds the live server's reference deployment, which
+`tests/live_server.rs` tests, and `deploy/gateway/` the gateway's, which `tests/gateway_image.rs` tests and
+`scripts/check-gateway-image.sh` builds and runs as a container (`mise run
 gateway-image`, CI's `gateway-image` job).
 
 ## License

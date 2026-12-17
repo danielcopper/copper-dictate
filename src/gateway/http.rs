@@ -15,6 +15,7 @@ pub(super) struct Head {
     pub(super) path: String,
     pub(super) upgrade: bool,
     pub(super) authorization: Option<Vec<u8>>,
+    pub(super) content_type: Option<Vec<u8>>,
     pub(super) body: BodyLength,
     /// Every byte read so far: the head, and whatever came after it.
     pub(super) read: Vec<u8>,
@@ -94,6 +95,7 @@ fn parsed(request: &httparse::Request<'_, '_>, body_start: usize) -> Result<Head
                 .any(|protocol| protocol.trim_ascii().eq_ignore_ascii_case(b"websocket"))
         }),
         authorization: header("authorization").map(<[u8]>::to_vec),
+        content_type: header("content-type").map(<[u8]>::to_vec),
         body,
         read: Vec::new(),
         body_start,
@@ -116,15 +118,135 @@ pub(super) struct Answer<B> {
     pub(super) body: B,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FormField<'a> {
+    pub(super) name: String,
+    pub(super) value: &'a [u8],
+}
+
+/// The fields of a `multipart/form-data` body with `content_type`; the error says why the body is
+/// none.
+pub(super) fn form_fields<'a>(
+    content_type: &[u8],
+    body: &'a [u8],
+) -> Result<Vec<FormField<'a>>, &'static str> {
+    let content_type =
+        std::str::from_utf8(content_type).map_err(|_| "its Content-Type is no text")?;
+    let (media_type, parameters) = content_type.split_once(';').unwrap_or((content_type, ""));
+    if !media_type
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        return Err("its Content-Type is not multipart/form-data");
+    }
+    let boundary = parameter(parameters, "boundary")
+        .filter(|boundary| !boundary.is_empty())
+        .ok_or("its Content-Type names no boundary")?;
+    let delimiter = [b"--", boundary.as_bytes()].concat();
+    let next = [b"\r\n", &delimiter[..]].concat();
+    let start = find(body, &delimiter).ok_or("it holds no boundary")?;
+    let mut rest = &body[start + delimiter.len()..];
+    let mut fields = Vec::new();
+    while !rest.starts_with(b"--") {
+        rest = rest
+            .strip_prefix(b"\r\n")
+            .ok_or("a boundary is not followed by a line break")?;
+        let end = find(rest, &next).ok_or("a part has no boundary after it")?;
+        let part = &rest[..end];
+        let (head, value) = if let Some(value) = part.strip_prefix(b"\r\n") {
+            (&b""[..], value)
+        } else {
+            let head_end = find(part, b"\r\n\r\n").ok_or("a part's headers do not end")?;
+            (&part[..head_end], &part[head_end + 4..])
+        };
+        fields.push(FormField {
+            name: field_name(head).ok_or("a part has no form-data name")?,
+            value,
+        });
+        rest = &rest[end + next.len()..];
+    }
+    Ok(fields)
+}
+
+fn field_name(head: &[u8]) -> Option<String> {
+    let head = std::str::from_utf8(head).ok()?;
+    let disposition = head.split("\r\n").find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-disposition")
+            .then_some(value)
+    })?;
+    let (kind, parameters) = disposition.split_once(';')?;
+    if !kind.trim().eq_ignore_ascii_case("form-data") {
+        return None;
+    }
+    parameter(parameters, "name")
+}
+
+/// The value of the parameter `wanted` among `parameters`, each `; name=value` or
+/// `; name="value"`.
+fn parameter(parameters: &str, wanted: &str) -> Option<String> {
+    let mut rest = parameters;
+    loop {
+        rest = rest.trim_start_matches([';', ' ', '\t']);
+        let (name, after) = rest.split_once('=')?;
+        let (value, after) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut value = String::new();
+            let mut characters = quoted.char_indices();
+            let end = loop {
+                match characters.next()? {
+                    (_, '\\') => value.push(characters.next()?.1),
+                    (index, '"') => break index + 1,
+                    (_, character) => value.push(character),
+                }
+            };
+            (value, &quoted[end..])
+        } else {
+            let end = after.find(';').unwrap_or(after.len());
+            (after[..end].trim_end().to_owned(), &after[end..])
+        };
+        if name.trim().eq_ignore_ascii_case(wanted) {
+            return Some(value);
+        }
+        rest = after;
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
 pub(super) fn write_answer(
     stream: &mut impl Write,
     answer: &Answer<impl Serialize>,
 ) -> io::Result<()> {
     let body = serde_json::to_string(&answer.body).map_err(io::Error::other)?;
+    write(stream, answer.status, "application/json", &body)
+}
+
+pub(super) fn write_text_answer(
+    stream: &mut impl Write,
+    answer: &Answer<String>,
+) -> io::Result<()> {
+    write(
+        stream,
+        answer.status,
+        "text/plain; charset=utf-8",
+        &answer.body,
+    )
+}
+
+fn write(
+    stream: &mut impl Write,
+    status: StatusCode,
+    content_type: &str,
+    body: &str,
+) -> io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        answer.status,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     stream.flush()
@@ -134,7 +256,91 @@ pub(super) fn write_answer(
 mod tests {
     use std::io::Cursor;
 
-    use super::{BodyLength, HeadError, MAX_HEAD, read_body, read_head};
+    use super::{BodyLength, FormField, HeadError, MAX_HEAD, form_fields, read_body, read_head};
+
+    fn field<'a>(name: &str, value: &'a [u8]) -> FormField<'a> {
+        FormField {
+            name: name.to_owned(),
+            value,
+        }
+    }
+
+    #[test]
+    fn a_form_holds_its_fields_by_name_with_their_values_as_sent() {
+        let body = b"preamble\r\n--b1\r\n\
+                     Content-Disposition: form-data; name=\"file\"; filename=\"a;b.wav\"\r\n\
+                     Content-Type: audio/wav\r\nContent-Length: 6\r\n\r\n\
+                     RI\r\nFF\r\n--b1\r\n\
+                     content-disposition: form-data; filename=x; name=model\r\n\r\n\
+                     whisper-1\r\n--b1\r\n\
+                     Content-Disposition: form-data; name=\"say \\\"hi\\\"\"\r\n\r\n\
+                     \r\n--b1--\r\nepilogue";
+
+        let fields = form_fields(b"multipart/form-data; charset=utf-8; boundary=\"b1\"", body);
+
+        assert_eq!(
+            fields,
+            Ok(vec![
+                field("file", b"RI\r\nFF"),
+                field("model", b"whisper-1"),
+                field("say \"hi\"", b""),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_no_form_says_why() {
+        let part = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n";
+        for (content_type, body, reason) in [
+            (
+                &b"application/json"[..],
+                &part[..],
+                "its Content-Type is not multipart/form-data",
+            ),
+            (
+                b"multipart/form-data",
+                part,
+                "its Content-Type names no boundary",
+            ),
+            (
+                b"multipart/form-data; boundary=\"\"",
+                part,
+                "its Content-Type names no boundary",
+            ),
+            (
+                b"multipart/form-data; boundary=c",
+                part,
+                "it holds no boundary",
+            ),
+            (
+                b"multipart/form-data; boundary=b",
+                b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n1",
+                "a part has no boundary after it",
+            ),
+            (
+                b"multipart/form-data; boundary=b",
+                b"--bx",
+                "a boundary is not followed by a line break",
+            ),
+            (
+                b"multipart/form-data; boundary=b",
+                b"--b\r\nContent-Disposition: form-data; name=a\r\n--b--",
+                "a part's headers do not end",
+            ),
+            (
+                b"multipart/form-data; boundary=b",
+                b"--b\r\nContent-Disposition: attachment; name=a\r\n\r\n1\r\n--b--",
+                "a part has no form-data name",
+            ),
+            (
+                b"multipart/form-data; boundary=b",
+                b"--b\r\nContent-Type: text/plain\r\n\r\n1\r\n--b--",
+                "a part has no form-data name",
+            ),
+        ] {
+            assert_eq!(form_fields(content_type, body), Err(reason), "{reason}");
+        }
+    }
 
     #[test]
     fn a_head_names_its_method_path_upgrade_key_and_body_length() {

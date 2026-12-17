@@ -1,7 +1,7 @@
 ---
 status: accepted
 decided: 2026-11-26
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Orchestrate existing servers instead of shipping a model server
@@ -9,8 +9,9 @@ updated: 2026-12-16
 Decided in the PRD, [#4](https://github.com/danielcopper/copper-dictate/issues/4) (D2), extended in
 [#44](https://github.com/danielcopper/copper-dictate/issues/44) (D1, D2, D19 and D20), and updated for the gateway in
 [#73](https://github.com/danielcopper/copper-dictate/issues/73) (D13),
-[#76](https://github.com/danielcopper/copper-dictate/issues/76) and
-[#77](https://github.com/danielcopper/copper-dictate/issues/77).
+[#76](https://github.com/danielcopper/copper-dictate/issues/76),
+[#77](https://github.com/danielcopper/copper-dictate/issues/77) and
+[#94](https://github.com/danielcopper/copper-dictate/issues/94).
 
 ## Context
 
@@ -31,10 +32,11 @@ configuration, not code.
 
 copper-dictate serves no model of its own. Besides the desktop client, `copper-dictate gateway` offers the same
 orchestration of the existing servers to other clients, such as Dictate on Android, over a protocol they already speak,
-OpenAI's realtime transcription WebSocket, and, for Dictate's rewording, an OpenAI-compatible chat completions endpoint
-that runs the client's correction, replacement list and filter for a repeated last sentence; it is a server only in that
-it serves that orchestration, and its live text, final text and correction come from the same live, final and correction
-servers the client uses (#73, D13; #76; #77).
+OpenAI's realtime transcription WebSocket and, for a finished recording, its audio transcriptions endpoint, and, for
+Dictate's rewording, an OpenAI-compatible chat completions endpoint that runs the client's correction, replacement list
+and filter for a repeated last sentence; it is a server only in that it serves that orchestration, and its live text,
+final text and correction come from the same live, final and correction servers the client uses (#73, D13; #76; #77;
+#94).
 
 ## Considered options
 

@@ -3,6 +3,7 @@ pub(crate) mod dictate;
 mod http;
 mod live;
 mod realtime;
+mod transcriptions;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -28,6 +29,7 @@ use self::dictate::{CHAT_COMPLETIONS_PATH, DictateEndpoint};
 use self::http::{Answer, BodyLength, Head, HeadError, MAX_BODY, MAX_HEAD};
 use self::live::{Live, LiveItem, Outgoing};
 use self::realtime::{Action, Realtime, ServerEvent};
+use self::transcriptions::{ResponseFormat, TRANSCRIPTIONS_PATH, Transcription, Upload};
 
 /// The path OpenAI's realtime API serves its WebSocket at.
 const REALTIME_PATH: &str = "/v1/realtime";
@@ -182,7 +184,8 @@ impl Gateway {
         let served = if head.upgrade {
             head.path == REALTIME_PATH
         } else {
-            head.method == "POST" && head.path == CHAT_COMPLETIONS_PATH
+            head.method == "POST"
+                && (head.path == CHAT_COMPLETIONS_PATH || head.path == TRANSCRIPTIONS_PATH)
         };
         if !served {
             let reason = if head.upgrade {
@@ -196,7 +199,7 @@ impl Gateway {
                     ErrorType::InvalidRequest,
                     "unknown_url",
                     format!(
-                        "{reason}: it serves POST {CHAT_COMPLETIONS_PATH} and a WebSocket at {REALTIME_PATH}"
+                        "{reason}: it serves POST {CHAT_COMPLETIONS_PATH}, POST {TRANSCRIPTIONS_PATH} and a WebSocket at {REALTIME_PATH}"
                     ),
                 ),
                 reason,
@@ -218,19 +221,25 @@ impl Gateway {
     }
 
     fn request(&self, stream: &mut DeadlineStream, peer: &str, head: &Head) {
+        let transcription = head.path == TRANSCRIPTIONS_PATH;
+        let max_body = if transcription {
+            transcriptions::max_body(self.max_recording)
+        } else {
+            MAX_BODY
+        };
         let length = match head.body {
-            BodyLength::Bytes(length) if length <= MAX_BODY => length,
+            BodyLength::Bytes(length) if length <= max_body => length,
             BodyLength::Bytes(length) => {
                 refuse(
                     stream,
                     peer,
                     &Refusal {
-                        reason: format!("its body of {length} bytes is longer than {MAX_BODY}"),
+                        reason: format!("its body of {length} bytes is longer than {max_body}"),
                         answer: failure(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             ErrorType::InvalidRequest,
                             "request_too_large",
-                            format!("the gateway reads a body of at most {MAX_BODY} bytes"),
+                            format!("the gateway reads a body of at most {max_body} bytes"),
                         ),
                     },
                 );
@@ -255,8 +264,59 @@ impl Gateway {
             }
         };
         match http::read_body(stream, head, length) {
+            Ok(body) if transcription => self.transcription(stream, peer, head, body),
             Ok(body) => answer(stream, peer, &self.dictate.answer(&body, peer)),
             Err(error) => unfinished(peer, &error),
+        }
+    }
+
+    fn transcription(&self, stream: &mut DeadlineStream, peer: &str, head: &Head, body: Vec<u8>) {
+        let upload =
+            transcriptions::upload(head.content_type.as_deref(), &body, self.max_recording);
+        drop(body);
+        let Upload {
+            recording,
+            language,
+            response_format,
+        } = match upload {
+            Ok(upload) => upload,
+            Err(refusal) => {
+                refuse(stream, peer, &refusal);
+                return;
+            }
+        };
+        let written = match self.final_text(recording, language.as_deref()) {
+            Ok(text) => match response_format {
+                ResponseFormat::Json => http::write_answer(
+                    stream,
+                    &Answer {
+                        status: StatusCode::OK,
+                        body: Transcription { text },
+                    },
+                ),
+                ResponseFormat::Text => http::write_text_answer(
+                    stream,
+                    &Answer {
+                        status: StatusCode::OK,
+                        body: text,
+                    },
+                ),
+            },
+            Err(not_transcribed) => {
+                log::eprint(format_args!("no final text for {peer}: {not_transcribed}"));
+                http::write_answer(
+                    stream,
+                    &failure::<Failure>(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        ErrorType::Server,
+                        "final_text_failed",
+                        "the final text failed; the gateway's log says why".to_owned(),
+                    ),
+                )
+            }
+        };
+        if let Err(error) = written {
+            log::eprint(format_args!("cannot answer {peer}: {error}"));
         }
     }
 
@@ -271,7 +331,7 @@ impl Gateway {
                 let outgoing = outgoing.clone();
                 move || {
                     for (item_id, recording) in queued {
-                        let result = self.final_text(recording);
+                        let result = self.final_text(recording, None);
                         let _ = outgoing.send(Outgoing::Final { item_id, result });
                     }
                 }
@@ -343,9 +403,13 @@ impl Gateway {
         });
     }
 
-    fn final_text(&self, recording: Recording) -> Result<String, NotTranscribed> {
+    fn final_text(
+        &self,
+        recording: Recording,
+        language: Option<&str>,
+    ) -> Result<String, NotTranscribed> {
         match self.speech_detector.trimmed(recording) {
-            Some(speech) => self.final_server.transcribe(&speech),
+            Some(speech) => self.final_server.transcribe(&speech, language),
             None => Ok(String::new()),
         }
     }

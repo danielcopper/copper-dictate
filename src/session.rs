@@ -553,7 +553,7 @@ impl Session {
         drop(shared);
         self.parts.notifier.retrying();
         let answer = final_server
-            .transcribe(&recording)
+            .transcribe(&recording, None)
             .map(|text| self.finished(&text, 0));
         let outcome = self.finish(id, || match answer {
             Ok(final_text) => {
@@ -991,7 +991,7 @@ impl Session {
             .speech_detector
             .trimmed(recording)
             .ok_or(Unanswered::NoText(NoText::NoSpeech))?;
-        match final_server.transcribe(&recording) {
+        match final_server.transcribe(&recording, None) {
             Ok(text) => Ok(text),
             Err(NotTranscribed::NotSent(reason)) => Err(Unanswered::NoText(NoText::Failed(
                 Failure::Recording(reason),
@@ -2456,7 +2456,11 @@ mod tests {
     struct Unsendable;
 
     impl FinalServer for Unsendable {
-        fn transcribe(&self, _recording: &Recording) -> Result<String, NotTranscribed> {
+        fn transcribe(
+            &self,
+            _recording: &Recording,
+            _language: Option<&str>,
+        ) -> Result<String, NotTranscribed> {
             Err(NotTranscribed::NotSent("too many samples".to_owned()))
         }
     }
