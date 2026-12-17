@@ -80,11 +80,11 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   WebSocket as Dictate on Android does: it takes the audio a client streams, and at its commit trims the recording to
   its speech, sends it with the vocabulary prompt to the final server and answers with the final text, or with an empty
   text when the recording holds no speech; with a live server configured, it sends the client the words newly added to
-  the agreed text while it streams; with a correction configured, its Dictate endpoint, an OpenAI-compatible chat
-  completions endpoint for Dictate's rewording, runs the correction, the replacement list and the filter for a repeated
-  last sentence on the text Dictate sends; only clients with the gateway's own key get in (see [Gateway](#gateway));
-  `deploy/gateway/` builds it into a container image without the desktop parts and runs it beside the live server (see
-  [In a container](#in-a-container))
+  the agreed text while it streams, one at a time, spread over the live interval; with a correction configured, its
+  Dictate endpoint, an OpenAI-compatible chat completions endpoint for Dictate's rewording, runs the correction, the
+  replacement list and the filter for a repeated last sentence on the text Dictate sends; only clients with the
+  gateway's own key get in (see [Gateway](#gateway)); `deploy/gateway/` builds it into a container image without the
+  desktop parts and runs it beside the live server (see [In a container](#in-a-container))
 - **Global shortcuts and autostart on KDE Plasma** — Meta+H starts and stops a dictation, Meta+Shift+H cancels it, both
   changeable in the desktop's shortcut settings, and the daemon starts with the desktop session as a systemd user unit
 - **Nothing but the dictation and your term list leaves your machine** — no telemetry, no network connection but the
@@ -525,12 +525,14 @@ its own.
 
 With `[live]`, the gateway follows each item's audio as the client does a dictation's: it sends windows of its speech,
 its pauses shortened, to the live server at most every `interval_ms` while new speech comes and until the live server
-has answered for the last of it, and sends the client the words newly added to the agreed text (as under Usage) as a
-`conversation.item.input_audio_transcription.delta` with the item's `item_id`. It never sends tentative words, since a
-client such as Dictate appends every delta and cannot take words back; a delta after the first starts with the space
-before its first word, so the deltas add up to the agreed text. The live text of an item ends at its commit: no delta
-follows its `completed`, whose final text replaces the live text. A failing live server costs the live text, not the
-final text, and one line per item in the log at the item's end, with the client's address.
+has answered for the last of it, and sends the client the words newly added to the agreed text (as under Usage), one
+word per `conversation.item.input_audio_transcription.delta` with the item's `item_id`: the words one answer adds go out
+at even steps within `interval_ms`, together with those still held, none held longer than `interval_ms`, so that the
+client's preview grows word by word. It never sends tentative words, since a client such as Dictate appends every delta
+and cannot take words back; a delta after the first starts with the space before its word, so the deltas add up to the
+agreed text. The live text of an item ends at its commit: the words still held go out right before its `completed` or
+`error`, no delta follows that event, and its final text replaces the live text. A failing live server costs the live
+text, not the final text, and one line per item in the log at the item's end, with the client's address.
 
 With `[correction]`, the gateway serves the Dictate endpoint for Dictate's rewording at `POST /v1/chat/completions` on
 the same port and behind the same key: point Dictate's rewording provider at the base URL `http://<host>:<port>/v1` with

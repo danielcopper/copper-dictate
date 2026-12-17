@@ -52,18 +52,19 @@ it at 16 kHz with the vocabulary prompt to the final server and answers one
 event whose reason goes to its log; a commit without audio, audio past `max_seconds` in `[recording]` and a
 `turn_detection` that is not `null` get an `error` event too. With a `[live]` section in `gateway.toml`, the gateway
 follows each item's audio with the desktop's windowed live server at its interval until the commit and sends the client
-the words newly added to the agreed text as `conversation.item.input_audio_transcription.delta` events, never tentative
-words, each after the first starting with the space before its first word; a failing live server costs the live text and
-one log line per item. The gateway reads each request's head and routes a WebSocket upgrade to the realtime path and
-`POST /v1/chat/completions` to the Dictate endpoint for Dictate's rewording, both behind the same key; with a
-`[correction]` section in `gateway.toml`, that endpoint takes the text between `<text>` and `</text>` at the end of the
-request's last user message, runs the desktop's correction on it with the whole term list and its growing time limit,
-then the replacement list from `[text]` and the filter for a repeated last sentence, and answers a `chat.completion`
-with the result; a request without that frame, a failed or late correction and a gateway without `[correction]` get an
-error in OpenAI's shape and a log line. `deploy/gateway/` builds the gateway into a container image without the desktop
-parts and runs it as user 1000 beside the live server's reference deployment, on its Compose network, with
-`gateway.toml` and its key files mounted read-only at `/config`. Planned: the live text from a realtime WebSocket
-server.
+the words newly added to the agreed text as `conversation.item.input_audio_transcription.delta` events, one word each,
+the words of one answer spread evenly within the interval and those still held sent right before the item's `completed`
+or `error`, never tentative words, each after the first starting with the space before its word; a failing live server
+costs the live text and one log line per item. The gateway reads each request's head and routes a WebSocket upgrade to
+the realtime path and `POST /v1/chat/completions` to the Dictate endpoint for Dictate's rewording, both behind the same
+key; with a `[correction]` section in `gateway.toml`, that endpoint takes the text between `<text>` and `</text>` at the
+end of the request's last user message, runs the desktop's correction on it with the whole term list and its growing
+time limit, then the replacement list from `[text]` and the filter for a repeated last sentence, and answers a
+`chat.completion` with the result; a request without that frame, a failed or late correction and a gateway without
+`[correction]` get an error in OpenAI's shape and a log line. `deploy/gateway/` builds the gateway into a container
+image without the desktop parts and runs it as user 1000 beside the live server's reference deployment, on its Compose
+network, with `gateway.toml` and its key files mounted read-only at `/config`. Planned: the live text from a realtime
+WebSocket server.
 
 ## Where decisions live
 
