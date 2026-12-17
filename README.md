@@ -72,10 +72,10 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   [Live server](#live-server)), the client sends it a window of the recording's speech, its pauses shortened, at most
   every `interval_ms` while you speak and until it has answered for your last words, and the overlay shows the agreed
   text, the words two windows agree on and the oldest words of a tentative text that, with two seconds before it, or
-  `context_ms` when that is shorter, no longer fits in one window, in white and the tentative text, the newest words, in
-  grey, up to three lines above the wave; with a final server configured, the live text is never inserted, and while the
-  live server fails or cannot be reached, the overlay keeps the live text it shows, or shows the recording alone before
-  the first words
+  `context_ms` when that is shorter, no longer fits in one window, in white, the words each answer adds turning white
+  one at a time, spread over `interval_ms`, and the tentative text, the newest words, in grey, up to three lines above
+  the wave; with a final server configured, the live text is never inserted, and while the live server fails or cannot
+  be reached, the overlay keeps the live text it shows, or shows the recording alone before the first words
 - **A gateway for other clients** — `copper-dictate gateway` runs on a server and speaks OpenAI's realtime transcription
   WebSocket as Dictate on Android does: it takes the audio a client streams, and at its commit trims the recording to
   its speech, sends it with the vocabulary prompt to the final server and answers with the final text, or with an empty
@@ -395,9 +395,12 @@ two minutes) they turn orange and the time left counts down beside them; at the 
 bars and "Limit reached" say that the microphone stopped; blue bars that swell from the middle say that the final text
 follows. With the live preview on, the pill grows into a card once the live server's first words arrive: up to three
 lines of live text, at most 720 px wide, stand above the bars, the newest at the bottom, the agreed text in white and
-the tentative text, which may still change, in grey. The live text stays until the dictation ends. The pill sinks out
-once the dictation ends: its text is on the way to the cursor, it held no speech, it is cancelled or it fails. It takes
-neither the keyboard focus nor a click, so typing and clicks reach the window beneath. A retry shows no overlay.
+the tentative text, which may still change, in grey. The words an answer of the live server adds to the agreed text turn
+white one at a time, at even steps within `interval_ms` and none later than `interval_ms` after their answer, so that
+the agreed text grows word by word; those still grey when the microphone stops turn white at once. The live text stays
+until the dictation ends. The pill sinks out once the dictation ends: its text is on the way to the cursor, it held no
+speech, it is cancelled or it fails. It takes neither the keyboard focus nor a click, so typing and clicks reach the
+window beneath. A retry shows no overlay.
 
 The overlay is a process of its own, `copper-dictate overlay`, that the daemon starts with itself and feeds the events
 [docs/overlay-protocol.md](docs/overlay-protocol.md) describes on its standard input; it ends with the daemon. When it

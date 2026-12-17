@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::dictation::{
-    BoxError, Correction, EndedLive, FinalServer, LiveRecording, LiveServer, LiveText,
+    BoxError, Correction, EndedLive, FinalServer, HeldWords, LiveRecording, LiveServer, LiveText,
     NotTranscribed, Recording, ServerFailure, SpeechDetector,
 };
 use crate::text::{Replacement, replaced_and_filtered};
@@ -297,6 +297,59 @@ struct Shared {
     /// The stopped recording of a dictation whose text is its live text, for the last window.
     stopped: Option<(u64, Arc<Vec<i16>>)>,
     live_text: Option<(u64, EndedLive)>,
+    shown_live: Option<ShownLive>,
+}
+
+/// A dictation's live text as the overlay shows it: the words its agreed text gains go there one
+/// by one and lead the tentative text until then.
+struct ShownLive {
+    id: u64,
+    held: HeldWords<u64>,
+    agreed: String,
+    /// The bytes of `agreed` the overlay shows as agreed.
+    revealed: usize,
+    tentative: String,
+}
+
+impl ShownLive {
+    fn new(id: u64, interval: Duration) -> Self {
+        Self {
+            id,
+            held: HeldWords::new(interval),
+            agreed: String::new(),
+            revealed: 0,
+            tentative: String::new(),
+        }
+    }
+
+    fn take(&mut self, live_text: &LiveText, now: Instant) {
+        if let Some(delta) = live_text
+            .agreed
+            .get(self.agreed.len()..)
+            .filter(|delta| !delta.is_empty())
+        {
+            self.held.hold(&self.id, delta, now);
+            self.agreed.push_str(delta);
+        }
+        self.tentative.clone_from(&live_text.tentative);
+    }
+
+    /// Whether any word was revealed.
+    fn reveal(&mut self, words: &[(u64, String)]) -> bool {
+        self.revealed += words.iter().map(|(_, word)| word.len()).sum::<usize>();
+        !words.is_empty()
+    }
+
+    fn event(&self) -> OverlayEvent {
+        let (agreed, held) = self
+            .agreed
+            .split_at_checked(self.revealed)
+            .unwrap_or((&self.agreed, ""));
+        OverlayEvent::LiveText {
+            agreed: shown_end(agreed, SHOWN_LIVE_TEXT),
+            tentative: shown_end(&format!("{held} {}", self.tentative), SHOWN_LIVE_TEXT),
+        }
+    }
 }
 
 impl Shared {
@@ -312,6 +365,17 @@ impl Shared {
             State::Recording { capture, .. } => capture.level(),
             _ => None,
         }
+    }
+
+    fn shown_live(&mut self, id: u64) -> Option<&mut ShownLive> {
+        self.shown_live.as_mut().filter(|shown| shown.id == id)
+    }
+
+    fn next_reveal(&self, id: u64) -> Option<Instant> {
+        self.shown_live
+            .as_ref()
+            .filter(|shown| shown.id == id)
+            .and_then(|shown| shown.held.next_due())
     }
 
     fn holds_stopped(&self, id: u64) -> bool {
@@ -396,6 +460,7 @@ impl Session {
                 next_id: 0,
                 stopped: None,
                 live_text: None,
+                shown_live: None,
             }),
             changed: Condvar::new(),
         })
@@ -596,6 +661,7 @@ impl Session {
                 let id = shared.next_id;
                 shared.next_id += 1;
                 shared.state = State::Recording { id, capture };
+                shared.shown_live = None;
                 self.parts.overlay.show(OverlayEvent::Recording);
                 drop(shared);
                 self.parts.insertion.prepare();
@@ -608,6 +674,7 @@ impl Session {
                             let ended = live_server.follow(&Followed {
                                 session: &session,
                                 id,
+                                interval: live_server.interval(),
                             });
                             session.ended_live(id, ended);
                         }
@@ -649,6 +716,7 @@ impl Session {
     }
 
     fn begin_transcribing(&self, shared: &mut Shared, id: u64) {
+        self.reveal_held(shared, id);
         shared.state = State::Transcribing {
             id,
             transcription: Transcription::Dictation,
@@ -662,6 +730,7 @@ impl Session {
             .checked_sub(countdown(self.max_recording))
             .unwrap_or(limit);
         let mut counting_down = false;
+        let mut level_due = Instant::now();
         let mut shared = self.lock();
         loop {
             if shared.recording_id() != Some(id) {
@@ -677,17 +746,25 @@ impl Session {
                     seconds: whole_seconds(limit - now),
                 });
             }
-            if let Some(dbfs) = shared.level() {
-                self.parts.overlay.show(OverlayEvent::Level { dbfs });
+            if now >= level_due {
+                if let Some(dbfs) = shared.level() {
+                    self.parts.overlay.show(OverlayEvent::Level { dbfs });
+                }
+                level_due = now + LEVEL_INTERVAL;
             }
-            let mut wake = (now + LEVEL_INTERVAL).min(limit);
+            self.reveal_due(&mut shared, id, now);
+            let reveal = shared.next_reveal(id);
+            let mut wake = level_due.min(limit);
             if !counting_down {
                 wake = wake.min(countdown_from);
             }
+            if let Some(reveal) = reveal {
+                wake = wake.min(reveal);
+            }
             shared = self
                 .changed
-                .wait_timeout_while(shared, wake - now, |shared| {
-                    shared.recording_id() == Some(id)
+                .wait_timeout_while(shared, wake.saturating_duration_since(now), |shared| {
+                    shared.recording_id() == Some(id) && shared.next_reveal(id) == reveal
                 })
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
@@ -698,6 +775,7 @@ impl Session {
                 if let Ok(stopped) = &stopped {
                     self.hand_to_live(&mut shared, id, stopped);
                 }
+                self.reveal_held(&mut shared, id);
                 shared.state = State::AtLimit { id, stopped };
                 self.parts.overlay.show(OverlayEvent::AtLimit);
                 drop(shared);
@@ -835,6 +913,25 @@ impl Session {
         })
     }
 
+    fn reveal_due(&self, shared: &mut Shared, id: u64, now: Instant) {
+        if let Some(shown) = shared.shown_live(id) {
+            let due = shown.held.due(now);
+            if shown.reveal(&due) {
+                self.parts.overlay.show(shown.event());
+            }
+        }
+    }
+
+    /// Shows the agreed words still held, as the live text no longer changes.
+    fn reveal_held(&self, shared: &mut Shared, id: u64) {
+        if let Some(shown) = shared.shown_live(id) {
+            let held = shown.held.release(&id);
+            if shown.reveal(&held) {
+                self.parts.overlay.show(shown.event());
+            }
+        }
+    }
+
     fn hand_to_live(&self, shared: &mut Shared, id: u64, stopped: &Stopped) {
         if self.text_is_live() && !shared.holds_stopped(id) && !shared.holds_live_text(id) {
             shared.stopped = Some((id, Arc::new(stopped.recording.samples.clone())));
@@ -903,6 +1000,7 @@ impl Session {
 struct Followed<'a> {
     session: &'a Session,
     id: u64,
+    interval: Duration,
 }
 
 impl Followed<'_> {
@@ -948,13 +1046,23 @@ impl LiveRecording for Followed<'_> {
     }
 
     fn show(&self, live_text: &LiveText) {
-        let shared = self.session.lock();
-        if self.records(&shared) {
-            self.session.parts.overlay.show(OverlayEvent::LiveText {
-                agreed: shown_end(&live_text.agreed, SHOWN_LIVE_TEXT),
-                tentative: shown_end(&live_text.tentative, SHOWN_LIVE_TEXT),
-            });
+        let mut shared = self.session.lock();
+        if !self.records(&shared) {
+            return;
         }
+        if shared.shown_live(self.id).is_none() {
+            shared.shown_live = Some(ShownLive::new(self.id, self.interval));
+        }
+        let Some(shown) = shared.shown_live(self.id) else {
+            return;
+        };
+        let now = Instant::now();
+        shown.take(live_text, now);
+        let due = shown.held.due(now);
+        shown.reveal(&due);
+        self.session.parts.overlay.show(shown.event());
+        drop(shared);
+        self.session.changed.notify_all();
     }
 }
 
@@ -3028,16 +3136,19 @@ mod tests {
         );
     }
 
-    struct FollowingWith<F>(F);
+    struct FollowingWith<F> {
+        follow: F,
+        interval: Duration,
+    }
 
     impl<F: Fn(&dyn LiveRecording) + Send + Sync> LiveServer for FollowingWith<F> {
         fn follow(&self, recording: &dyn LiveRecording) -> EndedLive {
-            (self.0)(recording);
+            (self.follow)(recording);
             EndedLive::default()
         }
 
         fn interval(&self) -> Duration {
-            NO_LIMIT
+            self.interval
         }
     }
 
@@ -3046,11 +3157,20 @@ mod tests {
         samples: Vec<i16>,
         max_recording: Duration,
     ) -> (Arc<Session>, FakeOverlay, Receiver<&'static str>) {
+        followed_at(NO_LIMIT, follow, samples, max_recording)
+    }
+
+    fn followed_at(
+        interval: Duration,
+        follow: impl Fn(&dyn LiveRecording) + Send + Sync + 'static,
+        samples: Vec<i16>,
+        max_recording: Duration,
+    ) -> (Arc<Session>, FakeOverlay, Receiver<&'static str>) {
         let (microphone, events) = FakeMicrophone::new(samples);
         let overlay = FakeOverlay::default();
         let session = Session::new(
             Parts {
-                live_server: Some(Box::new(FollowingWith(follow))),
+                live_server: Some(Box::new(FollowingWith { follow, interval })),
                 overlay: Box::new(overlay.clone()),
                 ..parts(
                     Box::new(microphone),
@@ -3206,14 +3326,127 @@ mod tests {
 
         session.toggle();
         shown.recv_timeout(WAIT).unwrap();
-        session.cancel();
+        session.toggle();
 
+        let states = states(&overlay);
         assert_eq!(
-            states(&overlay)[1],
+            states[states.len() - 3],
             shown_live_text(
                 &shown_end(&agreed, SHOWN_LIVE_TEXT),
                 &shown_end(&tentative, SHOWN_LIVE_TEXT)
             )
+        );
+    }
+
+    /// The live texts the overlay got, each with how long after `since` it came.
+    fn shown_live_texts(overlay: &FakeOverlay, since: Instant) -> Vec<(Duration, OverlayEvent)> {
+        overlay
+            .shown
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| matches!(event, OverlayEvent::LiveText { .. }))
+            .map(|(at, event)| (at.saturating_duration_since(since), event.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn the_words_the_agreed_text_gains_in_one_answer_reach_the_overlay_one_by_one_within_the_interval()
+     {
+        let interval = Duration::from_millis(300);
+        let (sender, shown) = mpsc::channel();
+        let (session, overlay, _events) = followed_at(
+            interval,
+            move |recording| {
+                sender.send(Instant::now()).unwrap();
+                recording.show(&live_text("eins zwei drei", "vier"));
+                while recording.records_until(Instant::now() + NO_LIMIT) {}
+            },
+            vec![1],
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        let before = shown.recv_timeout(WAIT).unwrap();
+        wait_until(|| shown_live_texts(&overlay, before).len() == 3);
+        session.toggle();
+
+        let shown = shown_live_texts(&overlay, before);
+        let events: Vec<OverlayEvent> = shown.iter().map(|(_, event)| event.clone()).collect();
+        assert_eq!(
+            events,
+            [
+                shown_live_text("eins", "zwei drei vier"),
+                shown_live_text("eins zwei", "drei vier"),
+                shown_live_text("eins zwei drei", "vier")
+            ]
+        );
+        let step = interval / 3;
+        for (index, (after, _)) in (0..).zip(&shown) {
+            assert!(
+                (step * index..step * (index + 1)).contains(after),
+                "word {index} came {after:?} after the answer"
+            );
+        }
+    }
+
+    #[test]
+    fn the_words_still_held_at_stop_show_before_the_final_text_is_on_the_way() {
+        let (sender, shown) = mpsc::channel();
+        let (session, overlay, _events) = followed(
+            move |recording| {
+                recording.show(&live_text("eins zwei drei", "vier"));
+                sender.send(()).unwrap();
+                while recording.records_until(Instant::now() + NO_LIMIT) {}
+            },
+            vec![1],
+            NO_LIMIT,
+        );
+
+        session.toggle();
+        shown.recv_timeout(WAIT).unwrap();
+        assert_eq!(session.toggle(), text("final"));
+
+        assert_eq!(
+            states(&overlay),
+            [
+                OverlayEvent::Recording,
+                shown_live_text("eins", "zwei drei vier"),
+                shown_live_text("eins zwei drei", "vier"),
+                OverlayEvent::Transcribing,
+                OverlayEvent::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn the_words_still_held_at_the_limit_show_before_it() {
+        let (sender, shown) = mpsc::channel();
+        let (session, overlay, _events) = followed(
+            move |recording| {
+                recording.show(&live_text("eins zwei", ""));
+                sender.send(()).unwrap();
+                while recording.records_until(Instant::now() + NO_LIMIT) {}
+            },
+            vec![1],
+            Duration::from_millis(500),
+        );
+
+        session.toggle();
+        shown.recv_timeout(WAIT).unwrap();
+        wait_until(|| session.waits_at_the_limit());
+
+        let states: Vec<OverlayEvent> = states(&overlay)
+            .into_iter()
+            .filter(|event| !matches!(event, OverlayEvent::LimitNear { .. }))
+            .collect();
+        assert_eq!(
+            states[1..],
+            [
+                shown_live_text("eins", "zwei"),
+                shown_live_text("eins zwei", ""),
+                OverlayEvent::AtLimit
+            ]
         );
     }
 
