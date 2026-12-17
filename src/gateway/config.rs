@@ -324,7 +324,7 @@ mod tests {
     const LIVE: &str = "[live]\nkind = \"transcription\"\nendpoint = \"http://gpu:8080/v1/audio/transcriptions\"\nmodel = \"parakeet\"\n";
 
     #[test]
-    fn the_live_interval_is_interval_ms_in_live_and_one_second_without_it() {
+    fn the_live_interval_is_interval_ms_in_live_and_300_ms_without_it() {
         let dir = TempDir::new();
         let set = write(&dir, &format!("{GATEWAY}{FINAL}{LIVE}interval_ms = 250\n"));
         let set = load(&set).unwrap().live_server.unwrap().interval;
@@ -332,7 +332,7 @@ mod tests {
         let unset = load(&unset).unwrap().live_server.unwrap().interval;
 
         assert_eq!(set, Duration::from_millis(250));
-        assert_eq!(unset, Duration::from_secs(1));
+        assert_eq!(unset, Duration::from_millis(300));
     }
 
     #[test]

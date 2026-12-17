@@ -70,7 +70,7 @@ Self-hosted live dictation for Linux desktops: live preview while you speak, an 
   dictation
 - **Live preview** — with a self-hosted live server configured (Parakeet TDT v3 on NeMo-Speech.cpp, see
   [Live server](#live-server)), the client sends it a window of the recording's speech, its pauses shortened, at the set
-  interval (`interval_ms`, one second by default) while you speak and until it has answered for your last words, and the
+  interval (`interval_ms`, 300 ms by default) while you speak and until it has answered for your last words, and the
   overlay shows the agreed text, the words two windows agree on and the oldest words of a tentative text that, with two
   seconds before it, or `context_ms` when that is shorter, no longer fits in one window, in white and the tentative
   text, the newest words, in grey, up to three lines above the wave; with a final server configured, the live text is
@@ -128,7 +128,7 @@ enabled = true # a notification per failed dictation, uncorrected text, text tha
 # endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
 # model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # api_key_file = "/home/me/.config/copper-dictate/live.key"
-# interval_ms = 1000 # how often a window goes to the live server; 1000 when left out
+# interval_ms = 300 # how often a window goes to the live server; 300 when left out
 # context_ms = 10000 # the shortened speech a window reaches back before the end of the agreed text; 10000 when left out
 # window_ms = 15000 # the most shortened speech a window holds, more than context_ms; 15000 when left out
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out
@@ -476,7 +476,7 @@ model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
 # model = "parakeet-tdt-0.6b-v3.oss-align.q8_0"
 # api_key_file = "live.key"
-# interval_ms = 1000 # how often a window goes to the live server; 1000 when left out
+# interval_ms = 300 # how often a window goes to the live server; 300 when left out
 # context_ms = 10000 # the shortened speech a window reaches back before the end of the agreed text; 10000 when left out
 # window_ms = 15000 # the most shortened speech a window holds, more than context_ms; 15000 when left out
 # settled_after_ms = 1000 # the recording after a last word before it is agreed on; 1000 when left out

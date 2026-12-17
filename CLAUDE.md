@@ -29,9 +29,9 @@ limit, the final text on the way, and the dictation's end) as JSON lines on its 
 them on KDE Plasma on a layer-shell surface that takes neither focus nor clicks, in Rust
 (`docs/adr/0002-draw-the-overlay-in-rust.md`); a missing overlay costs a log line and the next dictation starts it
 again. With a `[live]` section in the configuration, the daemon sends a window of the recording's speech, its pauses
-shortened, to the live server at the set interval (`interval_ms`, one second by default) while new speech comes and
-until the live server has answered for the last of it, and the overlay shows the live text above its wave: the agreed
-text, the words two windows agree on and the oldest words of a tentative text that, with two seconds before it, or
+shortened, to the live server at the set interval (`interval_ms`, 300 ms by default) while new speech comes and until
+the live server has answered for the last of it, and the overlay shows the live text above its wave: the agreed text,
+the words two windows agree on and the oldest words of a tentative text that, with two seconds before it, or
 `context_ms` when that is shorter, no longer fits in one window, and the tentative text in grey; with a final server
 configured the live text is never inserted, and a failing live server costs one log line per dictation; without
 `[final]`, one last window after stop ends the live text, which is then corrected, filtered and inserted in place of a
