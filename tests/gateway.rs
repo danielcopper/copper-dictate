@@ -1136,19 +1136,26 @@ fn the_final_server_gets_no_key_from_the_environment() {
 
 #[test]
 fn a_head_has_one_deadline_however_slowly_its_bytes_come() {
-    assert_one_deadline("deadline-head", "GET /v1/realtime HTTP/1.1\r\nX-Slow: ", "");
+    let answer = assert_one_deadline("deadline-head", "GET /v1/realtime HTTP/1.1\r\nX-Slow: ", "");
+
+    assert_eq!(answer, "", "an answer to a head that never ended");
 }
 
 #[test]
-fn a_body_has_one_deadline_with_its_head_however_slowly_its_bytes_come() {
-    assert_one_deadline(
+fn a_body_has_one_deadline_with_its_head_however_slowly_its_bytes_come_and_gets_a_408_at_it() {
+    let answer = assert_one_deadline(
         "deadline-body",
         "POST /v1/chat/completions HTTP/1.1\r\nX-Slow: ",
         &format!("\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 1000\r\n\r\n"),
     );
+
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert!(answer.contains(r#""code":"request_timeout""#), "{answer}");
 }
 
-fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) {
+/// Sends `start`, then a byte every 250 ms and `after_5_s` once five seconds passed, and checks that
+/// the gateway answers or closes ten seconds after the start; the answer.
+fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) -> String {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, name);
     let started = Instant::now();
@@ -1158,8 +1165,9 @@ fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) {
         .unwrap();
     stream.write_all(start.as_bytes()).unwrap();
     let mut rest = Some(after_5_s);
+    let mut answer = Vec::new();
 
-    let closed = loop {
+    let ended = loop {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the gateway still waits for the request"
@@ -1170,23 +1178,32 @@ fn assert_one_deadline(name: &str, start: &str, after_5_s: &str) {
         if stream.write_all(bytes).is_err() {
             break started.elapsed();
         }
-        match stream.read(&mut [0; 64]) {
+        let mut read = [0; 1024];
+        match stream.read(&mut read) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Ok(0) | Err(_) => break started.elapsed(),
-            Ok(_) => panic!("an answer to an unfinished request"),
+            Ok(count) => {
+                answer.extend_from_slice(&read[..count]);
+                break started.elapsed();
+            }
         }
         thread::sleep(Duration::from_millis(250));
     };
 
     assert!(
-        (Duration::from_secs(9)..Duration::from_secs(12)).contains(&closed),
-        "closed after {closed:?}"
+        (Duration::from_secs(9)..Duration::from_secs(12)).contains(&ended),
+        "ended after {ended:?}"
     );
     assert!(
         gateway
             .log_line(|line| line.contains("the request from"))
             .ends_with("did not end within 10 seconds")
     );
+    if !answer.is_empty() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = stream.read_to_end(&mut answer);
+    }
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// `MAX_CONNECTIONS` in src/gateway.rs, which a test under tests/ cannot import.
@@ -1282,25 +1299,13 @@ impl Gateway {
         (status, serde_json::from_str(&body).unwrap())
     }
 
-    /// The status, the Content-Type and the body of the answer to `request`, sent whole.
+    /// The status, the Content-Type and the body of the answer to `request`, sent whole; like
+    /// `OkHttp`, Dictate's HTTP client, it reads an answer that came while it was still sending.
     fn answered(&self, request: &[u8]) -> (u16, String, String) {
         let mut stream = TcpStream::connect(&self.address).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        stream.write_all(request).unwrap();
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).unwrap();
-        let answer = String::from_utf8(answer).unwrap();
-        let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
-        let content_type = head
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-type")
-                    .then(|| value.trim().to_owned())
-            })
-            .expect("a Content-Type");
-        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (status, content_type, body.to_owned())
+        let _ = stream.write_all(request);
+        read_answer(stream)
     }
 
     /// Posts `body` to `path` as Dictate's client does.
@@ -1314,6 +1319,24 @@ impl Gateway {
         );
         self.exchange(&[head.as_bytes(), body].concat())
     }
+}
+
+/// The status, the Content-Type and the body of the answer `stream` reads.
+fn read_answer(mut stream: TcpStream) -> (u16, String, String) {
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
+    let content_type = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_owned())
+        })
+        .expect("a Content-Type");
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, content_type, body.to_owned())
 }
 
 #[test]
@@ -1758,6 +1781,10 @@ impl Gateway {
     /// Posts a transcription request with `form` as Dictate's client does: the status, the
     /// Content-Type and the body of its answer.
     fn transcribe(&self, key: Option<&str>, form: &[u8]) -> (u16, String, String) {
+        self.answered(&self.transcription_request(key, form))
+    }
+
+    fn transcription_request(&self, key: Option<&str>, form: &[u8]) -> Vec<u8> {
         let authorization = key.map_or_default(|key| format!("Authorization: Bearer {key}\r\n"));
         let head = format!(
             "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {}\r\n{authorization}\
@@ -1765,7 +1792,7 @@ impl Gateway {
             self.address,
             form.len()
         );
-        self.answered(&[head.as_bytes(), form].concat())
+        [head.as_bytes(), form].concat()
     }
 
     /// As [`Gateway::transcribe`], with a JSON answer.
@@ -1867,8 +1894,7 @@ fn a_transcription_request_without_the_gateways_key_is_refused() {
     let final_server = FakeServer::start(ok_answer(false));
     let gateway = Gateway::start(&final_server, "upload-refused");
 
-    // A short one: the gateway closes without reading the body, which may reset a longer one.
-    let file = wav_of(16_000, 1, &[0; 160]);
+    let file = wav_of(16_000, 1, &vec![0; 200_000]);
 
     for key in [None, Some("gw-wrong")] {
         let (status, error) = gateway.transcribe_json(key, &upload_form(&file, "json", None));
@@ -1985,6 +2011,79 @@ fn an_upload_without_audio_gets_an_error_and_the_log_notes_it() {
             .ends_with("its recording holds no audio")
     );
     assert!(final_server.requests.try_recv().is_err(), "a final request");
+}
+
+#[test]
+fn an_upload_slower_than_10_seconds_within_its_grown_deadline_gets_its_text() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-slow");
+    let file = wav_of(
+        16_000,
+        1,
+        &[vec![0; 32_000], speech_clip(), vec![0; 240_000]].concat(),
+    );
+    let request = gateway.transcription_request(Some(KEY), &upload_form(&file, "json", None));
+    assert!(request.len() > 600_000, "{} bytes", request.len());
+    let started = Instant::now();
+
+    let (status, _, answer) = sent_slowly(&gateway, &request, Duration::from_millis(11_500));
+
+    assert!(started.elapsed() > Duration::from_secs(10));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer, r#"{"text":"Once upon a midnight dreary"}"#);
+}
+
+#[test]
+fn an_upload_past_its_grown_deadline_gets_a_408_and_the_log_says_when() {
+    let final_server = FakeServer::start(ok_answer(false));
+    let gateway = Gateway::start(&final_server, "upload-408");
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let started = Instant::now();
+
+    stream
+        .write_all(
+            format!(
+                "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\n\
+                 Content-Type: multipart/form-data; boundary={UPLOAD_BOUNDARY}\r\n\
+                 Content-Length: 250000\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let (status, content_type, answer) = read_answer(stream);
+
+    let answered = started.elapsed();
+    assert!(
+        (Duration::from_millis(11_500)..Duration::from_millis(13_500)).contains(&answered),
+        "answered after {answered:?}"
+    );
+    assert_eq!((status, content_type.as_str()), (408, "application/json"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap(),
+        json!({"error": {
+            "type": "invalid_request_error",
+            "code": "request_timeout",
+            "message": "the request did not end within 12 seconds"
+        }})
+    );
+    assert!(
+        gateway
+            .log_line(|line| line.contains("the request from"))
+            .ends_with("did not end within 12 seconds")
+    );
+}
+
+/// Sends `request` in 100 pieces spread evenly over `time` and reads the answer.
+fn sent_slowly(gateway: &Gateway, request: &[u8], time: Duration) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(&gateway.address).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let started = Instant::now();
+    for (index, piece) in (1..).zip(request.chunks(request.len().div_ceil(100))) {
+        stream.write_all(piece).unwrap();
+        thread::sleep((time * index / 100).saturating_sub(started.elapsed()));
+    }
+    read_answer(stream)
 }
 
 #[test]

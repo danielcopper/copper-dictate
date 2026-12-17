@@ -6,7 +6,7 @@ mod realtime;
 mod transcriptions;
 
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,6 +35,11 @@ use self::transcriptions::{ResponseFormat, TRANSCRIPTIONS_PATH, Transcription, U
 const REALTIME_PATH: &str = "/v1/realtime";
 /// How long a request may take to come, its body included, and a WebSocket's handshake to end.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A body may take this long per byte on top: it may come at 1 Mbit/s.
+const MICROS_PER_BODY_BYTE: u64 = 8;
+/// What the gateway reads at most of a request it refused, and for how long.
+const DRAIN_BYTES: u64 = 64 * 1024;
+const DRAIN_TIME: Duration = Duration::from_secs(2);
 /// Bounds the threads and sockets the gateway holds: one thread per request or handshake, two per
 /// WebSocket after it, three with a live server. A peer without the key can still hold every
 /// slot, one request deadline at a time.
@@ -131,11 +136,11 @@ impl Gateway {
         let head = match http::read_head(&mut stream) {
             Ok(head) => head,
             Err(HeadError::Io(error)) => {
-                unfinished(peer, &error);
+                unfinished(peer, &error, REQUEST_TIMEOUT);
                 return;
             }
             Err(HeadError::TooLarge) => {
-                refuse(
+                refuse_unread(
                     &mut stream,
                     peer,
                     &Refusal {
@@ -153,7 +158,7 @@ impl Gateway {
                 return;
             }
             Err(HeadError::Malformed(reason)) => {
-                refuse(
+                refuse_unread(
                     &mut stream,
                     peer,
                     &Refusal {
@@ -175,7 +180,7 @@ impl Gateway {
                 self.realtime(stream, peer);
             }
             Ok(Route::Post(endpoint)) => self.request(&mut stream, peer, &head, endpoint),
-            Err(refusal) => refuse(&mut stream, peer, &refusal),
+            Err(refusal) => refuse_unread(&mut stream, peer, &refusal),
         }
     }
 
@@ -226,7 +231,7 @@ impl Gateway {
         let length = match head.body {
             BodyLength::Bytes(length) if length <= max_body => length,
             BodyLength::Bytes(length) => {
-                refuse(
+                refuse_unread(
                     stream,
                     peer,
                     &Refusal {
@@ -242,7 +247,7 @@ impl Gateway {
                 return;
             }
             BodyLength::Unknown => {
-                refuse(
+                refuse_unread(
                     stream,
                     peer,
                     &Refusal {
@@ -259,12 +264,37 @@ impl Gateway {
                 return;
             }
         };
+        let slowest = Duration::from_micros(
+            u64::try_from(length)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(MICROS_PER_BODY_BYTE),
+        );
+        stream.deadline = stream.deadline.map(|deadline| deadline + slowest);
         match http::read_body(stream, head, length) {
             Ok(body) => match endpoint {
                 Endpoint::Dictate => answer(stream, peer, &self.dictate.answer(&body, peer)),
                 Endpoint::Transcriptions => self.transcription(stream, peer, head, body),
             },
-            Err(error) => unfinished(peer, &error),
+            Err(error) => {
+                let within = REQUEST_TIMEOUT + slowest;
+                unfinished(peer, &error, within);
+                if error.kind() == io::ErrorKind::TimedOut {
+                    answer(
+                        stream,
+                        peer,
+                        &failure::<Failure>(
+                            StatusCode::REQUEST_TIMEOUT,
+                            ErrorType::InvalidRequest,
+                            "request_timeout",
+                            format!(
+                                "the request did not end within {} seconds",
+                                within.as_secs()
+                            ),
+                        ),
+                    );
+                    drain(stream);
+                }
+            }
         }
     }
 
@@ -477,7 +507,7 @@ fn handshake(stream: DeadlineStream, peer: &str) -> Option<WebSocket<DeadlineStr
     let mut socket = match tungstenite::accept(stream) {
         Ok(socket) => socket,
         Err(HandshakeError::Failure(tungstenite::Error::Io(error))) => {
-            unfinished(peer, &error);
+            unfinished(peer, &error, REQUEST_TIMEOUT);
             return None;
         }
         Err(error) => {
@@ -562,6 +592,21 @@ struct Refusal {
     answer: Answer<Failure>,
 }
 
+fn refuse_unread(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
+    refuse(stream, peer, refusal);
+    drain(stream);
+}
+
+/// Half-closes `stream` and reads on for a while, so that a client still sending gets the answer
+/// before the close of a connection with unread bytes resets it.
+fn drain(stream: &mut DeadlineStream) {
+    if stream.tcp.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    stream.deadline = Some(Instant::now() + DRAIN_TIME);
+    let _ = io::copy(&mut stream.take(DRAIN_BYTES), &mut io::sink());
+}
+
 fn refuse(stream: &mut DeadlineStream, peer: &str, refusal: &Refusal) {
     log::eprint(format_args!(
         "refused a request from {peer}: {}",
@@ -602,11 +647,11 @@ fn final_text_failed(peer: &str, not_transcribed: &NotTranscribed) -> ErrorBody 
     }
 }
 
-fn unfinished(peer: &str, error: &io::Error) {
+fn unfinished(peer: &str, error: &io::Error, within: Duration) {
     if error.kind() == io::ErrorKind::TimedOut {
         log::eprint(format_args!(
             "the request from {peer} did not end within {} seconds",
-            REQUEST_TIMEOUT.as_secs()
+            within.as_secs()
         ));
     } else {
         log::eprint(format_args!("the request from {peer} failed: {error}"));
