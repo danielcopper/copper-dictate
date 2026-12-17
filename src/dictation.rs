@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::ops::Range;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -142,6 +143,11 @@ impl LiveText {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// The agreed text past its first `from` bytes, when there is any.
+    pub(crate) fn agreed_since(&self, from: usize) -> Option<&str> {
+        self.agreed.get(from..).filter(|delta| !delta.is_empty())
+    }
 }
 
 /// A recording as a live server follows it, from its start until it ends.
@@ -164,14 +170,203 @@ pub(crate) trait LiveServer: Send + Sync {
     /// recording ended, after one last window over the rest of the recording when
     /// [`LiveRecording::rest`] gives it.
     fn follow(&self, recording: &dyn LiveRecording) -> EndedLive;
+    /// The interval its windows go at, at most one each.
+    fn interval(&self) -> Duration;
+}
+
+/// The words newly agreed on, held back to go out one by one: the words of each delta, under the
+/// key of what they belong to, go out at even steps within the live interval, with those still
+/// held, and none later than one interval after it came.
+pub(crate) struct HeldWords<K> {
+    interval: Duration,
+    words: VecDeque<HeldWord<K>>,
+}
+
+struct HeldWord<K> {
+    key: K,
+    word: String,
+    due: Instant,
+    /// One interval after its delta came.
+    latest: Instant,
+}
+
+impl<K: Clone + PartialEq> HeldWords<K> {
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            words: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn hold(&mut self, key: &K, delta: &str, now: Instant) {
+        let latest = now + self.interval;
+        self.words
+            .extend(words(delta).into_iter().map(|word| HeldWord {
+                key: key.clone(),
+                word: word.to_owned(),
+                due: now,
+                latest,
+            }));
+        let step = self
+            .words
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(index, word)| word.latest.saturating_duration_since(now) / times(index))
+            .fold(self.interval / times(self.words.len()), Duration::min);
+        for (index, word) in self.words.iter_mut().enumerate() {
+            word.due = now + step * times(index);
+        }
+    }
+
+    pub(crate) fn next_due(&self) -> Option<Instant> {
+        self.words.front().map(|word| word.due)
+    }
+
+    pub(crate) fn due(&mut self, now: Instant) -> Vec<(K, String)> {
+        let due = self.words.iter().take_while(|word| word.due <= now).count();
+        self.take(due)
+    }
+
+    /// Every word held up to the last one under the key, whose text ends.
+    pub(crate) fn release(&mut self, key: &K) -> Vec<(K, String)> {
+        let held = self
+            .words
+            .iter()
+            .rposition(|word| word.key == *key)
+            .map_or(0, |last| last + 1);
+        self.take(held)
+    }
+
+    fn take(&mut self, count: usize) -> Vec<(K, String)> {
+        self.words
+            .drain(..count)
+            .map(|word| (word.key, word.word))
+            .collect()
+    }
+}
+
+fn times(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The words of a delta, each with the whitespace before it, so that they join into the delta.
+fn words(delta: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = 0;
+    let mut in_word = false;
+    for (index, character) in delta.char_indices() {
+        if character.is_whitespace() && in_word {
+            words.push(&delta[start..index]);
+            start = index;
+        }
+        in_word = !character.is_whitespace();
+    }
+    if start < delta.len() {
+        words.push(&delta[start..]);
+    }
+    words
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SPEECH_MARGIN;
+    use std::time::{Duration, Instant};
+
+    use super::{HeldWords, SPEECH_MARGIN};
 
     #[test]
     fn the_margin_is_three_hundred_milliseconds() {
         assert_eq!(SPEECH_MARGIN, 4800);
+    }
+
+    const INTERVAL: Duration = Duration::from_millis(300);
+
+    fn word<'a>(key: &'a str, word: &str) -> (&'a str, String) {
+        (key, word.to_owned())
+    }
+
+    fn millis(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    #[test]
+    fn a_deltas_words_go_out_one_by_one_at_even_steps_within_the_interval() {
+        let mut held = HeldWords::new(INTERVAL);
+        let start = Instant::now();
+
+        held.hold(&"item_1", " eins zwei  drei", start);
+
+        assert_eq!(held.due(start), [word("item_1", " eins")]);
+        assert_eq!(held.next_due(), Some(start + millis(100)));
+        assert_eq!(held.due(start + millis(99)), []);
+        assert_eq!(held.due(start + millis(100)), [word("item_1", " zwei")]);
+        assert_eq!(held.next_due(), Some(start + millis(200)));
+        assert_eq!(held.due(start + millis(250)), [word("item_1", "  drei")]);
+        assert_eq!(held.next_due(), None);
+    }
+
+    #[test]
+    fn the_first_word_of_an_items_first_delta_has_no_space_before_it() {
+        let mut held = HeldWords::new(INTERVAL);
+        let start = Instant::now();
+
+        held.hold(&"item_1", "eins zwei", start);
+
+        assert_eq!(
+            held.due(start + INTERVAL),
+            [word("item_1", "eins"), word("item_1", " zwei")]
+        );
+    }
+
+    #[test]
+    fn words_still_held_share_the_even_steps_of_the_next_delta() {
+        let mut held = HeldWords::new(INTERVAL);
+        let start = Instant::now();
+        held.hold(&"item_1", "eins zwei", start);
+        assert_eq!(held.due(start), [word("item_1", "eins")]);
+
+        held.hold(&"item_1", " drei vier", start + millis(100));
+
+        assert_eq!(held.next_due(), Some(start + millis(100)));
+        assert_eq!(held.due(start + millis(100)), [word("item_1", " zwei")]);
+        assert_eq!(held.next_due(), Some(start + millis(200)));
+        assert_eq!(held.due(start + millis(200)), [word("item_1", " drei")]);
+        assert_eq!(held.next_due(), Some(start + millis(300)));
+    }
+
+    #[test]
+    fn a_held_word_goes_out_at_most_one_interval_after_its_delta_came() {
+        let mut held = HeldWords::new(INTERVAL);
+        let start = Instant::now();
+        held.hold(&"item_1", "a b c d e f g h i j", start);
+        assert_eq!(held.due(start + millis(225)).len(), 8);
+
+        held.hold(&"item_1", " k", start + millis(225));
+
+        assert_eq!(held.due(start + millis(225)), [word("item_1", " i")]);
+        assert_eq!(held.next_due(), Some(start + INTERVAL), "j came at start");
+        assert_eq!(held.due(start + INTERVAL), [word("item_1", " j")]);
+        assert_eq!(held.next_due(), Some(start + millis(375)));
+    }
+
+    #[test]
+    fn an_items_final_text_releases_its_held_words_and_those_before_them() {
+        let mut held = HeldWords::new(INTERVAL);
+        let start = Instant::now();
+        held.hold(&"item_1", "eins zwei", start);
+        held.hold(&"item_2", "drei vier", start);
+        held.hold(&"item_3", "fünf", start);
+        assert_eq!(held.due(start), [word("item_1", "eins")]);
+
+        assert_eq!(
+            held.release(&"item_2"),
+            [
+                word("item_1", " zwei"),
+                word("item_2", "drei"),
+                word("item_2", " vier")
+            ]
+        );
+        assert_eq!(held.release(&"item_9"), []);
+        assert_eq!(held.due(start + INTERVAL), [word("item_3", "fünf")]);
     }
 }

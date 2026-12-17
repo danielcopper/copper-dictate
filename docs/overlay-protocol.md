@@ -18,7 +18,7 @@ table lists them. An overlay skips a line it cannot read and goes on with the ne
 | -------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `recording`    | none                          | A dictation starts: the microphone records.                                                                       |
 | `level`        | `dbfs`: number                | About 30 times a second while the microphone records (`recording`, `limit_near`).                                 |
-| `live_text`    | `agreed`, `tentative`: string | The live text changed while the microphone records; only with the live preview on.                                |
+| `live_text`    | `agreed`, `tentative`: string | The live text changed or an agreed word is revealed while the microphone records; only with the live preview on.  |
 | `limit_near`   | `seconds`: whole number       | The recording limit is near; `seconds` is the time left, rounded up.                                              |
 | `at_limit`     | none                          | The microphone stopped at the recording limit; the dictation waits for a `toggle` or a `cancel`.                  |
 | `transcribing` | none                          | A `toggle` ended the recording or its wait at the limit; its final text is on the way, unless it holds no speech. |
@@ -32,9 +32,15 @@ Without a final server, the live text at stop takes the final text's place in `t
 and digital silence is -120. The protocol carries the measurement; how the overlay draws it is the overlay's own.
 
 `live_text` carries the whole live text as far as the overlay shows it, so each one replaces the one before: `agreed` is
-the end of the agreed text, which stays, and `tentative` the tentative text after it, which may still change. Each is at
-most its last 400 characters, cut at the start of a word unless a single word is longer, without control characters, and
-with every run of whitespace one space (#15, D10).
+the end of the agreed text as far as it is revealed, which stays, and `tentative` the text after it: the agreed words
+not yet revealed, then the tentative text, which may still change. Each is at most its last 400 characters, cut at the
+start of a word unless a single word is longer, without control characters, and with every run of whitespace one space
+(#15, D10).
+
+The daemon reveals the words each answer of the live server adds to the agreed text one at a time, after the words still
+waiting from the answer before: the first word waiting at once, the others at even steps within the live interval
+(`interval_ms` in `[live]`), none later than one interval after its answer (#92). When the microphone stops, one last
+`live_text` before `at_limit` or `transcribing` reveals the words still waiting.
 
 `limit_near` comes one minute before the recording limit, or halfway for a limit under two minutes (#14, D7); the
 overlay counts the time left down by itself from there.

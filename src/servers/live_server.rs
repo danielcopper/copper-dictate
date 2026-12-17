@@ -137,6 +137,10 @@ impl LiveServer for WindowedLiveServer {
             failed: following.failed,
         }
     }
+
+    fn interval(&self) -> Duration {
+        self.config.interval
+    }
 }
 
 impl WindowedLiveServer {
@@ -453,6 +457,20 @@ mod tests {
 
     fn requests(fake: &FakeHttpServer) -> Vec<Request> {
         fake.requests.try_iter().collect()
+    }
+
+    #[test]
+    fn the_live_server_tells_its_interval() {
+        let server = WindowedLiveServer::unlogged(
+            live_server_config(
+                "http://127.0.0.1:1/v1/audio/transcriptions",
+                None,
+                Duration::from_millis(250),
+            ),
+            Box::new(FakeSpeechDetector),
+        );
+
+        assert_eq!(server.interval(), Duration::from_millis(250));
     }
 
     #[test]

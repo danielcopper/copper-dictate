@@ -41,9 +41,9 @@ use crate::daemon::protocol::{self, Request};
 #[cfg(feature = "desktop")]
 use crate::dictation::Correction;
 use crate::dictation::{BoxError, FinalServer, LiveServer, SpeechDetector};
+use crate::gateway::Gateway;
 use crate::gateway::config::GatewayConfig;
 use crate::gateway::dictate::{DictateEndpoint, ModelCorrection};
-use crate::gateway::{Gateway, GatewayLiveServer};
 #[cfg(feature = "desktop")]
 use crate::platform::SystemPrograms;
 use crate::servers::correction::HttpCorrection;
@@ -223,10 +223,7 @@ fn run_gateway(env: Env<'_>, config: Option<PathBuf>) -> Result<(), BoxError> {
     let gateway = Gateway::new(
         key,
         final_server(final_server_config, &terms),
-        live_server_config.map(|config| GatewayLiveServer {
-            interval: config.interval,
-            server: live_server(config, WindowedLiveServer::unlogged),
-        }),
+        live_server_config.map(|config| live_server(config, WindowedLiveServer::unlogged)),
         Box::new(EarshotDetector),
         max_recording,
         DictateEndpoint::new(

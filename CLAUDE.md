@@ -32,12 +32,13 @@ again. With a `[live]` section in the configuration, the daemon sends a window o
 shortened, to the live server at most every `interval_ms` while new speech comes and until the live server has answered
 for the last of it, and the overlay shows the live text above its wave: the agreed text, the words two windows agree on
 and the oldest words of a tentative text that, with two seconds before it, or `context_ms` when that is shorter, no
-longer fits in one window, and the tentative text in grey; with a final server configured the live text is never
-inserted, and a failing live server costs one log line per dictation; without `[final]`, one last window after stop ends
-the live text, which is then corrected, filtered and inserted in place of a final text; when the live server failed on
-speech no later window covered, a notification says the text may miss words. `copper-dictate install-desktop` binds
-`toggle` and `cancel` to global shortcuts on KDE Plasma and starts the daemon with the desktop session through a systemd
-user unit. `toggle`, `cancel`, `retry` and the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the
+longer fits in one window, its words turning white one at a time at even steps within the interval and those still grey
+at stop at once, and the tentative text in grey; with a final server configured the live text is never inserted, and a
+failing live server costs one log line per dictation; without `[final]`, one last window after stop ends the live text,
+which is then corrected, filtered and inserted in place of a final text; when the live server failed on speech no later
+window covered, a notification says the text may miss words. `copper-dictate install-desktop` binds `toggle` and
+`cancel` to global shortcuts on KDE Plasma and starts the daemon with the desktop session through a systemd user unit.
+`toggle`, `cancel`, `retry` and the daemon talk over a Unix socket in `$XDG_RUNTIME_DIR/copper-dictate/`; the
 configuration is `$XDG_CONFIG_HOME/copper-dictate/config.toml`, and each server's API key comes from its `api_key_file`
 or its variable (`COPPER_DICTATE_FINAL_API_KEY`, `COPPER_DICTATE_LIVE_API_KEY`, `COPPER_DICTATE_CORRECTION_API_KEY`),
 never from that file. The session logic in `src/session.rs` is platform-independent, with the audio source, the speech
@@ -92,34 +93,35 @@ opened by `> [!NOTE]` / `> Added by the maintainer.`
   and the live server's and the gateway's deployments' in `tests/`, the audio the tests read in `tests/data/`) ·
   **Lint** `mise run lint` (clippy, warnings as errors) · **Coverage** `mise run coverage` → `lcov.info`.
 - **Layout** by role, in one binary crate: `src/session.rs` is the core, with what it shares with the gateway (the
-  recording and the interfaces of the speech detection, the final server, the correction and the live server) in
-  `dictation.rs` and the replacement list and the filter for a repeated last sentence in `text.rs`, both at the top;
-  `src/audio/` the audio source, the speech detection and the kept recording of a failed dictation; `src/servers/` the
-  server clients (the final server's, which builds its vocabulary prompt in `servers/final_server/vocabulary_prompt.rs`,
-  the correction's in `servers/correction.rs`, and the live server's, which `servers/live_server.rs` puts together from
-  the windows of the recording's speech in `window.rs` and their agreement in `agreement.rs` in `servers/live_server/`);
-  `src/daemon.rs` the daemon, with `daemon/config.rs` (the desktop's configuration file), `daemon/protocol.rs` (the
-  socket path and the one-JSON-message-per-line framing, for the socket and the overlay's standard input),
-  `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and `daemon/overlay.rs` (the overlay process the
-  daemon starts and feeds); `config.rs` (the sections and keys the desktop's and the gateway's configuration share),
-  `xdg.rs` and `log.rs` (every log line, which adds the `copper-dictate:` prefix) at the top; `src/gateway.rs` the
-  gateway, with the realtime protocol's events in `gateway/realtime.rs`, an item's audio as the live server follows it
-  and its deltas in `gateway/live.rs`, the Dictate endpoint in `gateway/dictate.rs`, the reading of a request and the
-  writing of an HTTP answer in `gateway/http.rs` and its configuration in `gateway/config.rs`; `src/platform/` the
-  platform parts (today the insertion on KDE Plasma, which `platform/kde.rs` puts together from `contents.rs`,
-  `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside it; the desktop notifications in `notifications.rs`;
-  the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts together from `lines.rs`, `motion.rs`, `scene.rs`,
-  `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup of `install-desktop` on KDE Plasma, which
-  `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in `shortcuts.rs` and the autostart's unit in
-  `autostart.rs`). The desktop parts (`session.rs`, `daemon.rs` and `daemon/`, `platform.rs` and `platform/`,
-  `audio/microphone.rs`, `audio/kept.rs`, and the `desktop` modules inside `xdg.rs` and `test_support.rs`) sit behind
-  the `desktop` Cargo feature, on by default; without it the binary has only `gateway` and no ALSA, Wayland or D-Bus
-  crate, which `scripts/check-server-build.sh` checks (`mise run server`, CI's `server` job). A directory's module is
-  the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library (`lib.rs`) comes once a second binary or
-  a test under `tests/` needs the modules. Beside the crate, `deploy/live-server/` is the live server's reference
-  deployment (Dockerfile, compose file and its start step) and `deploy/gateway/` the gateway's (Dockerfile and compose
-  file; the image builds from the repository, which `.dockerignore` cuts to what the Dockerfile copies, and
-  `scripts/check-gateway-image.sh` builds and runs it: `mise run gateway-image`, CI's `gateway-image` job).
+  recording, the interfaces of the speech detection, the final server, the correction and the live server, and the
+  agreed words held back to go out one by one) in `dictation.rs` and the replacement list and the filter for a repeated
+  last sentence in `text.rs`, both at the top; `src/audio/` the audio source, the speech detection and the kept
+  recording of a failed dictation; `src/servers/` the server clients (the final server's, which builds its vocabulary
+  prompt in `servers/final_server/vocabulary_prompt.rs`, the correction's in `servers/correction.rs`, and the live
+  server's, which `servers/live_server.rs` puts together from the windows of the recording's speech in `window.rs` and
+  their agreement in `agreement.rs` in `servers/live_server/`); `src/daemon.rs` the daemon, with `daemon/config.rs` (the
+  desktop's configuration file), `daemon/protocol.rs` (the socket path and the one-JSON-message-per-line framing, for
+  the socket and the overlay's standard input), `daemon/client.rs` (the client of `toggle`, `cancel` and `retry`) and
+  `daemon/overlay.rs` (the overlay process the daemon starts and feeds); `config.rs` (the sections and keys the
+  desktop's and the gateway's configuration share), `xdg.rs` and `log.rs` (every log line, which adds the
+  `copper-dictate:` prefix) at the top; `src/gateway.rs` the gateway, with the realtime protocol's events in
+  `gateway/realtime.rs`, an item's audio as the live server follows it and its deltas in `gateway/live.rs`, the Dictate
+  endpoint in `gateway/dictate.rs`, the reading of a request and the writing of an HTTP answer in `gateway/http.rs` and
+  its configuration in `gateway/config.rs`; `src/platform/` the platform parts (today the insertion on KDE Plasma, which
+  `platform/kde.rs` puts together from `contents.rs`, `data_control.rs`, `keyboard.rs` and `remote_desktop.rs` beside
+  it; the desktop notifications in `notifications.rs`; the overlay on KDE Plasma, which `platform/kde_overlay.rs` puts
+  together from `lines.rs`, `motion.rs`, `scene.rs`, `paint.rs` and `text.rs` in `platform/kde_overlay/`; and the setup
+  of `install-desktop` on KDE Plasma, which `platform/kde_setup.rs` puts together from the shortcuts' desktop entry in
+  `shortcuts.rs` and the autostart's unit in `autostart.rs`). The desktop parts (`session.rs`, `daemon.rs` and
+  `daemon/`, `platform.rs` and `platform/`, `audio/microphone.rs`, `audio/kept.rs`, and the `desktop` modules inside
+  `xdg.rs` and `test_support.rs`) sit behind the `desktop` Cargo feature, on by default; without it the binary has only
+  `gateway` and no ALSA, Wayland or D-Bus crate, which `scripts/check-server-build.sh` checks (`mise run server`, CI's
+  `server` job). A directory's module is the file beside it (`audio.rs` next to `audio/`), never a `mod.rs`. A library
+  (`lib.rs`) comes once a second binary or a test under `tests/` needs the modules. Beside the crate,
+  `deploy/live-server/` is the live server's reference deployment (Dockerfile, compose file and its start step) and
+  `deploy/gateway/` the gateway's (Dockerfile and compose file; the image builds from the repository, which
+  `.dockerignore` cuts to what the Dockerfile copies, and `scripts/check-gateway-image.sh` builds and runs it:
+  `mise run gateway-image`, CI's `gateway-image` job).
 - **Toolchain** `rust-toolchain.toml` is the one source for the Rust version; CI, mise and rustup all read it. The cargo
   tools and deno are pinned in `mise.toml`, and CI installs them from there.
 - **Lints** are denied in `Cargo.toml` (`[lints]`), not only in CI: clippy `all` and `pedantic`, and no `unwrap` or
